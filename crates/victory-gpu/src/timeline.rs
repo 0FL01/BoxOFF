@@ -180,6 +180,17 @@ pub(crate) fn held() -> bool {
 /// Whether any queue has work still to run.
 pub(crate) fn active() -> bool {
     queues().iter().any(|q| !q.idle())
+        || !LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || {
+            #[cfg(windows)]
+            {
+                crate::host::has_in_flight()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
 }
 
 impl Timeline {
@@ -230,6 +241,11 @@ impl Timeline {
                             s.hold(true);
                             return moved;
                         }
+                        #[cfg(windows)]
+                        if crate::host::relay() {
+                            s.hold(true);
+                            return moved;
+                        }
                         if async_wait() {
                             s.hold(true);
                             drop(s);
@@ -256,6 +272,11 @@ impl Timeline {
                             s.hold(true);
                             return moved;
                         }
+                        #[cfg(windows)]
+                        if crate::host::relay() {
+                            s.hold(true);
+                            return moved;
+                        }
                         if async_wait() {
                             s.hold(true);
                             drop(s);
@@ -273,6 +294,17 @@ impl Timeline {
                 }
                 Some(Op::Signal(..) | Op::Work(_)) => match s.ops.pop_front() {
                     Some(Op::Signal(fence, value)) => Box::new(move || {
+                        #[cfg(windows)]
+                        if crate::host::relay() {
+                            match crate::host::late_signal(fence, value) {
+                                Ok(()) => return,
+                                Err((fence, value)) => {
+                                    crate::host::wait_in_flight_if_ready();
+                                    fence.signal(value);
+                                    return;
+                                }
+                            }
+                        }
                         if late() {
                             return signal_late(fence, value);
                         }

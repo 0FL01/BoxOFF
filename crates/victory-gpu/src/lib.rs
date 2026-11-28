@@ -18,6 +18,8 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod awake;
+#[cfg(windows)]
 mod card;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cold_skip;

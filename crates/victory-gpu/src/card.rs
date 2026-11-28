@@ -194,6 +194,8 @@ pub(crate) fn hash_table_bytes(size: u64) -> u64 {
 pub(crate) struct CardState {
     /// CPU-mapped staging mirror (`L0` WRITE_BACK; `Shadow::data` points here).
     pub(crate) staging: ID3D12Resource,
+    /// Host pointer to `staging` (`Shadow::data as usize`), read on `record_before_relay` snapshots.
+    pub(crate) staging_ptr: usize,
     /// Device-local VRAM buffer (`DEFAULT`, `ALLOW_UNORDERED_ACCESS`; same COM
     /// resource as `Shadow::buffer`).
     pub(crate) vram: ID3D12Resource,
@@ -207,8 +209,80 @@ pub(crate) struct CardState {
     /// that must be copied to `vram` (and re-hashed if `hashes_ready`) before
     /// the next GPU submission.
     dirty_up: Mutex<Vec<(usize, usize)>>,
+    /// In-flight CPU->VRAM uploads (`sent_as` order), so `merge_card_pieces_relay`
+    /// skips pieces uploaded by later flights after the current fetch fence.
+    sent: Mutex<SentRuns>,
     /// Deduplication flag for [`DIRTY_CARDS`].
     queued: AtomicBool,
+}
+
+#[derive(Default)]
+struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+
+impl SentRuns {
+    fn forget(&mut self, fetched_after: u64) {
+        self.0.retain(|(sent_as, _)| *sent_as > fetched_after);
+    }
+
+    fn note_joined(&mut self, sent_as: u64, ranges: Vec<(usize, usize)>) {
+        if !ranges.is_empty() {
+            self.0.push((sent_as, ranges));
+        }
+    }
+
+    fn near(&self, fetched_after: u64, from: usize, to: usize, skip: &mut Vec<(usize, usize)>) {
+        for (sent_as, ranges) in &self.0 {
+            if *sent_as <= fetched_after {
+                continue;
+            }
+            for &(a, b) in ranges {
+                if a < to && b > from {
+                    skip.push((a.max(from), b.min(to)));
+                }
+            }
+        }
+    }
+}
+
+struct SendBuffer {
+    resource: ID3D12Resource,
+    ptr: usize,
+    cap: u64,
+}
+// SAFETY: free-threaded D3D12 UPLOAD resource + mapping owned exclusively while pooled or by one plan.
+unsafe impl Send for SendBuffer {}
+
+static SEND_POOL: Mutex<Vec<SendBuffer>> = Mutex::new(Vec::new());
+
+fn take_send_buffer(host: &Host, bytes: u64) -> Option<SendBuffer> {
+    {
+        let mut pool = SEND_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pool.iter().position(|b| b.cap >= bytes) {
+            return Some(pool.swap_remove(i));
+        }
+        if pool.len() >= 8 {
+            let evicted = pool.swap_remove(0);
+            crate::host::retire(evicted.resource);
+        }
+    }
+    let cap = bytes.next_multiple_of(1 << 20);
+    let (resource, ptr) = host.upload_buffer_host(cap)?;
+    crate::host::name(&resource, || format!("card send upload {cap:#x}"));
+    Some(SendBuffer {
+        resource,
+        ptr: ptr as usize,
+        cap,
+    })
+}
+
+fn give_back_send_buffer(buf: SendBuffer) {
+    let mut pool = SEND_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let total: u64 = pool.iter().map(|b| b.cap).sum();
+    if pool.len() < 8 && total + buf.cap <= (128 << 20) {
+        pool.push(buf);
+    } else {
+        crate::host::retire(buf.resource);
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; mutable fields are synchronized.
@@ -230,7 +304,12 @@ impl Drop for CardState {
 impl CardState {
     /// Allocates a VRAM card buffer for `size` bytes (must be a multiple of
     /// `PAGE`) if enabled and within VRAM budget.
-    pub(crate) fn try_new(host: &Host, staging: &ID3D12Resource, size: u64) -> Option<Arc<Self>> {
+    pub(crate) fn try_new(
+        host: &Host,
+        staging: &ID3D12Resource,
+        staging_ptr: usize,
+        size: u64,
+    ) -> Option<Arc<Self>> {
         if !enabled() {
             return None;
         }
@@ -251,13 +330,14 @@ impl CardState {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
             return None;
         }
-        Self::new_unchecked(host, staging, size, true)
+        Self::new_unchecked(host, staging, staging_ptr, size, true)
     }
 
     /// Creates a `CardState` directly (used by `try_new` and WARP unit tests).
     pub(crate) fn new_unchecked(
         host: &Host,
         staging: &ID3D12Resource,
+        staging_ptr: usize,
         size: u64,
         counted: bool,
     ) -> Option<Arc<Self>> {
@@ -272,11 +352,13 @@ impl CardState {
         }
         Some(Arc::new(Self {
             staging: staging.clone(),
+            staging_ptr,
             vram,
             size,
             hashes: Mutex::new(None),
             hashes_ready: AtomicBool::new(false),
             dirty_up: Mutex::new(Vec::new()),
+            sent: Mutex::new(SentRuns::default()),
             queued: AtomicBool::new(false),
         }))
     }
@@ -321,6 +403,36 @@ impl CardState {
         let mut ranges = std::mem::take(&mut *dirty);
         merge_byte_ranges(&mut ranges);
         ranges
+    }
+
+    fn take_dirty_up_relay(&self, sent_as: u64, fetched_after: u64) -> Vec<(usize, usize)> {
+        self.queued.store(false, Ordering::Release);
+        let mut dirty = self.dirty_up.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = if dirty.is_empty() {
+            Vec::new()
+        } else {
+            let mut r = std::mem::take(&mut *dirty);
+            merge_byte_ranges(&mut r);
+            r
+        };
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.forget(fetched_after);
+        if !ranges.is_empty() {
+            sent.note_joined(sent_as, ranges.clone());
+        }
+        ranges
+    }
+
+    pub(crate) fn skip_ranges(&self, fetched_after: u64, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let dirty = self.dirty_up.lock().unwrap_or_else(|e| e.into_inner());
+        let mut skip: Vec<(usize, usize)> = dirty
+            .iter()
+            .filter(|&&(a, b)| a < to && b > from)
+            .map(|&(a, b)| (a.max(from), b.min(to)))
+            .collect();
+        let sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.near(fetched_after, from, to, &mut skip);
+        skip
     }
 
     pub(crate) fn total_pieces(&self) -> u32 {
@@ -389,6 +501,11 @@ fn byte_ranges_to_piece_runs(
 pub(crate) struct CardPlan {
     entries: Vec<CardWriteEntry>,
     total_pieces: u32,
+    out_base: u32,
+    pub(crate) skipped_compare: bool,
+    before_cmd: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    after_cmd: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    send_buf: Option<SendBuffer>,
 }
 
 struct CardWriteEntry {
@@ -408,9 +525,26 @@ impl CardPlan {
         self.total_pieces > 0
     }
 
-    pub(crate) fn clear_pending(self) {
+    pub(crate) fn has_before(&self) -> bool {
+        self.before_cmd.is_some()
+    }
+
+    pub(crate) fn finish_pending(&self) {
         for entry in &self.entries {
             entry.shadow.finish_card_pending(&entry.declared);
+        }
+    }
+
+    pub(crate) fn finish_relay_pending(&self) {
+        for entry in &self.entries {
+            entry.shadow.finish_card_pending_relay(&entry.declared);
+        }
+    }
+
+    pub(crate) fn clear_pending(self) {
+        self.finish_pending();
+        if let Some(buf) = self.send_buf {
+            give_back_send_buffer(buf);
         }
     }
 }
@@ -420,16 +554,16 @@ impl CardPlan {
 pub(crate) struct CardEngine {
     root_sig: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    before_alloc: ID3D12CommandAllocator,
-    before_list: ID3D12GraphicsCommandList,
-    after_alloc: ID3D12CommandAllocator,
-    after_list: ID3D12GraphicsCommandList,
+    before_pool: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    after_pool: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     fetch_alloc: ID3D12CommandAllocator,
     fetch_list: ID3D12GraphicsCommandList,
     differs_gpu: ID3D12Resource,
     differs_rb: (ID3D12Resource, usize, u64),
     dummy_uav: ID3D12Resource,
     fetch_rb: Option<(ID3D12Resource, usize, u64)>,
+    taken: u32,
+    out: u32,
 }
 
 // SAFETY: accessed only under `Host::submitted` lock or `CardEngine` mutex;
@@ -495,8 +629,8 @@ impl CardEngine {
                 Ok((alloc, list))
             }
         };
-        let (before_alloc, before_list) = make_pair()?;
-        let (after_alloc, after_list) = make_pair()?;
+        let before_pool = vec![make_pair()?];
+        let after_pool = vec![make_pair()?];
         let (fetch_alloc, fetch_list) = make_pair()?;
 
         let init_diff_bytes = 256 << 10; // 65,536 pieces (4 GiB of ranges)
@@ -516,22 +650,71 @@ impl CardEngine {
         Ok(Self {
             root_sig,
             pso,
-            before_alloc,
-            before_list,
-            after_alloc,
-            after_list,
+            before_pool,
+            after_pool,
             fetch_alloc,
             fetch_list,
             differs_gpu,
             differs_rb: (rb_res, rb_ptr as usize, init_diff_bytes),
             dummy_uav,
             fetch_rb: None,
+            taken: 0,
+            out: 0,
         })
+    }
+
+    fn make_cmd_pair(
+        host: &Host,
+    ) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        // SAFETY: plain direct command allocator and list creation.
+        unsafe {
+            let alloc: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .ok()?;
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .ok()?;
+            list.Close().ok()?;
+            Some((alloc, list))
+        }
+    }
+
+    pub(crate) fn results_low(&self) -> bool {
+        u64::from(self.taken) * 8 > self.differs_rb.2
+    }
+
+    pub(crate) fn card_done(&mut self, mut plan: CardPlan) {
+        if let Some(pair) = plan.before_cmd.take() {
+            if self.before_pool.len() < 16 {
+                self.before_pool.push(pair);
+            } else {
+                crate::host::retire(pair);
+            }
+        }
+        if let Some(pair) = plan.after_cmd.take() {
+            if self.after_pool.len() < 16 {
+                self.after_pool.push(pair);
+            } else {
+                crate::host::retire(pair);
+            }
+        }
+        if let Some(buf) = plan.send_buf.take() {
+            give_back_send_buffer(buf);
+        }
+        self.out = self.out.saturating_sub(1);
+        if !crate::host::relay() || self.out == 0 {
+            self.taken = 0;
+        }
     }
 
     fn ensure_differs_capacity(&mut self, host: &Host, needed_bytes: u64) -> bool {
         if needed_bytes <= self.differs_rb.2 {
             return true;
+        }
+        if self.out > 0 {
+            return false;
         }
         let size = needed_bytes.next_multiple_of(256 << 10);
         let Some(gpu) = host.uav_buffer(size) else {
@@ -607,13 +790,37 @@ impl CardEngine {
         host: &Host,
         writes: &[(Arc<crate::shadow::Shadow>, usize, usize)],
     ) -> (Option<ID3D12CommandList>, CardPlan) {
+        self.record_before_inner(host, writes, None)
+    }
+
+    pub(crate) fn record_before_relay(
+        &mut self,
+        host: &Host,
+        writes: &[(Arc<crate::shadow::Shadow>, usize, usize)],
+        sent_as: u64,
+        fetched_after: u64,
+    ) -> (Option<ID3D12CommandList>, CardPlan) {
+        self.record_before_inner(host, writes, Some((sent_as, fetched_after)))
+    }
+
+    fn record_before_inner(
+        &mut self,
+        host: &Host,
+        writes: &[(Arc<crate::shadow::Shadow>, usize, usize)],
+        relay: Option<(u64, u64)>,
+    ) -> (Option<ID3D12CommandList>, CardPlan) {
         // 1. Drain all card shadows with pending CPU -> VRAM uploads.
         let mut dirty_cards: Vec<(Arc<CardState>, Vec<(usize, usize)>)> = Vec::new();
         {
             let mut q = DIRTY_CARDS.lock().unwrap_or_else(|e| e.into_inner());
             for weak in q.drain(..) {
                 if let Some(card) = weak.upgrade() {
-                    let ranges = card.take_dirty_up();
+                    let ranges = match relay {
+                        Some((sent_as, fetched_after)) => {
+                            card.take_dirty_up_relay(sent_as, fetched_after)
+                        }
+                        None => card.take_dirty_up(),
+                    };
                     if !ranges.is_empty() {
                         dirty_cards.push((card, ranges));
                     }
@@ -649,6 +856,7 @@ impl CardEngine {
         }
 
         let piece = piece_bytes();
+        let out_base = if relay.is_some() { self.taken } else { 0 };
         for entry in &mut entries {
             let mut byte_ranges = Vec::with_capacity(entry.declared.len());
             for &(addr, len) in &entry.declared {
@@ -658,9 +866,21 @@ impl CardEngine {
                 }
             }
             entry.runs = byte_ranges_to_piece_runs(&byte_ranges, entry.card.total_pieces(), piece);
-            entry.out_start = total_pieces;
+            entry.out_start = out_base + total_pieces;
             total_pieces += entry.runs.iter().map(|&(_, c)| c).sum::<u32>();
         }
+        let mut skipped_compare = false;
+        if total_pieces > 0 {
+            let needed_bytes = u64::from(out_base + total_pieces) * 4;
+            if needed_bytes <= self.differs_rb.2 || (self.out == 0 && self.ensure_differs_capacity(host, needed_bytes)) {
+                if relay.is_some() {
+                    self.taken = out_base + total_pieces;
+                }
+            } else {
+                skipped_compare = true;
+            }
+        }
+        self.out += 1;
 
         // Also check which dirty-uploaded shadows already have hashes (so we
         // re-hash their newly uploaded pieces after CopyBufferRegion).
@@ -684,24 +904,54 @@ impl CardEngine {
             }
         }
 
-        let plan = CardPlan {
+        let mut plan = CardPlan {
             entries,
             total_pieces,
+            out_base,
+            skipped_compare,
+            before_cmd: None,
+            after_cmd: None,
+            send_buf: None,
         };
 
         if dirty_cards.is_empty() && need_full_hash.is_empty() {
             return (None, plan);
         }
 
-        // SAFETY: allocator & list are idle under `Host::submitted`.
-        let list = unsafe {
-            if self.before_alloc.Reset().is_err()
-                || self.before_list.Reset(&self.before_alloc, None).is_err()
-            {
-                return (None, plan);
-            }
-            &self.before_list
+        let Some((before_alloc, before_list)) = self
+            .before_pool
+            .pop()
+            .or_else(|| Self::make_cmd_pair(host))
+        else {
+            return (None, plan);
         };
+        // SAFETY: popped allocator & list are idle.
+        let reset_ok = unsafe {
+            before_alloc.Reset().is_ok() && before_list.Reset(&before_alloc, None).is_ok()
+        };
+        if !reset_ok {
+            self.before_pool.push((before_alloc, before_list));
+            return (None, plan);
+        }
+
+        // Snapshot dirty staging ranges into host-RAM SendBuffer when relaying so
+        // concurrent CPU merges never corrupt GPU CopyBufferRegion reads.
+        let mut upload_bytes = 0u64;
+        if relay.is_some() {
+            for (card, ranges) in &dirty_cards {
+                for &(from, to) in ranges {
+                    let from = (from as u64).min(card.size);
+                    let to = (to as u64).min(card.size);
+                    upload_bytes += to.saturating_sub(from);
+                }
+            }
+        }
+        let mut send_buf = if relay.is_some() && upload_bytes > 0 {
+            take_send_buffer(host, upload_bytes)
+        } else {
+            None
+        };
+        let mut send_cursor = 0u64;
 
         // Step A: Copy dirty staging ranges -> VRAM.
         for (card, ranges) in &dirty_cards {
@@ -711,15 +961,36 @@ impl CardEngine {
                 if from >= to {
                     continue;
                 }
-                // SAFETY: both buffers cover `[from, to)`; implicit COMMON promotion.
-                unsafe {
-                    list.CopyBufferRegion(
-                        &card.vram,
-                        from,
-                        &card.staging,
-                        from,
-                        to - from,
-                    );
+                let n = to - from;
+                if let Some(sb) = &send_buf {
+                    // SAFETY: `card.staging_ptr + from..+n` is mapped staging RAM and
+                    // `sb.ptr + send_cursor..+n <= sb.cap`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (card.staging_ptr + from as usize) as *const u8,
+                            (sb.ptr + send_cursor as usize) as *mut u8,
+                            n as usize,
+                        );
+                        before_list.CopyBufferRegion(
+                            &card.vram,
+                            from,
+                            &sb.resource,
+                            send_cursor,
+                            n,
+                        );
+                    }
+                    send_cursor += n;
+                } else {
+                    // SAFETY: both buffers cover `[from, to)`; implicit COMMON promotion.
+                    unsafe {
+                        before_list.CopyBufferRegion(
+                            &card.vram,
+                            from,
+                            &card.staging,
+                            from,
+                            n,
+                        );
+                    }
                 }
             }
         }
@@ -751,7 +1022,7 @@ impl CardEngine {
         }
         if !to_srv.is_empty() {
             // SAFETY: valid resource transitions.
-            unsafe { list.ResourceBarrier(&to_srv) };
+            unsafe { before_list.ResourceBarrier(&to_srv) };
             drop_barriers(to_srv);
         }
 
@@ -759,14 +1030,14 @@ impl CardEngine {
         if !need_full_hash.is_empty() || !rehash_uploads.is_empty() {
             // SAFETY: live root signature and PSO.
             unsafe {
-                list.SetComputeRootSignature(&self.root_sig);
-                list.SetPipelineState(&self.pso);
+                before_list.SetComputeRootSignature(&self.root_sig);
+                before_list.SetPipelineState(&self.pso);
             }
             for (card, hashes) in &need_full_hash {
                 // SAFETY: buffer is readable as SRV (either transitioned above or COMMON).
                 unsafe {
                     self.dispatch_hash(
-                        list,
+                        &before_list,
                         &card.vram,
                         hashes,
                         &self.dummy_uav,
@@ -784,7 +1055,7 @@ impl CardEngine {
                     // SAFETY: buffer is in NON_PIXEL_SHADER_RESOURCE.
                     unsafe {
                         self.dispatch_hash(
-                            list,
+                            &before_list,
                             &card.vram,
                             hashes,
                             &self.dummy_uav,
@@ -803,41 +1074,59 @@ impl CardEngine {
 
         if !to_common.is_empty() {
             // SAFETY: valid barriers.
-            unsafe { list.ResourceBarrier(&to_common) };
+            unsafe { before_list.ResourceBarrier(&to_common) };
             drop_barriers(to_common);
         }
 
         // SAFETY: close command list.
-        if unsafe { list.Close() }.is_err() {
+        if unsafe { before_list.Close() }.is_err() {
+            self.before_pool.push((before_alloc, before_list));
+            if let Some(sb) = send_buf.take() {
+                give_back_send_buffer(sb);
+            }
             return (None, plan);
         }
-        (list.cast().ok(), plan)
+        let cmd = before_list.cast().ok();
+        plan.before_cmd = Some((before_alloc, before_list));
+        plan.send_buf = send_buf;
+        (cmd, plan)
     }
 
     /// Records the post-submission GPU hash compare (`compare = 2`) and copies
     /// the tiny `differs` array to `differs_rb` (runs in the same GPU wait!).
-    pub(crate) fn record_after(&mut self, host: &Host, plan: &CardPlan) -> Option<ID3D12CommandList> {
-        if plan.total_pieces == 0 {
+    pub(crate) fn record_after(
+        &mut self,
+        host: &Host,
+        plan: &mut CardPlan,
+    ) -> Option<ID3D12CommandList> {
+        if plan.total_pieces == 0 || plan.skipped_compare {
             return None;
         }
         let needed_bytes = u64::from(plan.total_pieces) * 4;
-        if !self.ensure_differs_capacity(host, needed_bytes) {
+        let byte_off = u64::from(plan.out_base) * 4;
+        if byte_off + needed_bytes > self.differs_rb.2 {
             return None;
         }
-        // SAFETY: allocator & list are idle under `Host::submitted`.
+        let (after_alloc, after_list) = self
+            .after_pool
+            .pop()
+            .or_else(|| Self::make_cmd_pair(host))?;
+        // SAFETY: popped allocator & list are idle.
         unsafe {
-            self.after_alloc.Reset().ok()?;
-            self.after_list.Reset(&self.after_alloc, None).ok()?;
+            if after_alloc.Reset().is_err() || after_list.Reset(&after_alloc, None).is_err() {
+                self.after_pool.push((after_alloc, after_list));
+                return None;
+            }
             // Global UAV barrier ensures all shader writes from `runs` are visible.
-            self.after_list.ResourceBarrier(&[uav_barrier()]);
-            self.after_list.SetComputeRootSignature(&self.root_sig);
-            self.after_list.SetPipelineState(&self.pso);
+            after_list.ResourceBarrier(&[uav_barrier()]);
+            after_list.SetComputeRootSignature(&self.root_sig);
+            after_list.SetPipelineState(&self.pso);
 
             for entry in &plan.entries {
                 let mut out_idx = entry.out_start;
                 for &(first, count) in &entry.runs {
                     self.dispatch_hash(
-                        &self.after_list,
+                        &after_list,
                         &entry.card.vram,
                         &entry.hashes,
                         &self.differs_gpu,
@@ -856,14 +1145,14 @@ impl CardEngine {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )];
-            self.after_list.ResourceBarrier(&to_copy);
+            after_list.ResourceBarrier(&to_copy);
             drop_barriers(to_copy);
 
-            self.after_list.CopyBufferRegion(
+            after_list.CopyBufferRegion(
                 &self.differs_rb.0,
-                0,
+                byte_off,
                 &self.differs_gpu,
-                0,
+                byte_off,
                 needed_bytes,
             );
 
@@ -872,12 +1161,89 @@ impl CardEngine {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )];
-            self.after_list.ResourceBarrier(&back_common);
+            after_list.ResourceBarrier(&back_common);
             drop_barriers(back_common);
 
-            self.after_list.Close().ok()?;
-            self.after_list.cast().ok()
+            if after_list.Close().is_err() {
+                self.after_pool.push((after_alloc, after_list));
+                return None;
+            }
+            let cmd = after_list.cast().ok();
+            plan.after_cmd = Some((after_alloc, after_list));
+            cmd
         }
+    }
+
+    pub(crate) fn collect_relay_pieces(
+        &self,
+        plans: &[&CardPlan],
+    ) -> (Vec<(Arc<crate::shadow::Shadow>, Arc<CardState>, u32, u32, u64)>, u64) {
+        let piece = piece_bytes() as u64;
+        // (shadow_ptr, piece_idx) -> (Shadow, CardState)
+        let mut wanted: std::collections::BTreeMap<(usize, u32), (&CardWriteEntry, u32)> =
+            std::collections::BTreeMap::new();
+        for &plan in plans {
+            if plan.entries.is_empty() {
+                continue;
+            }
+            // SAFETY: GPU finished writing `differs_rb` up to `plan.out_base + plan.total_pieces`.
+            let differs: &[u32] = if !plan.skipped_compare && plan.total_pieces > 0 {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        (self.differs_rb.1 + (plan.out_base as usize) * 4) as *const u32,
+                        plan.total_pieces as usize,
+                    )
+                }
+            } else {
+                &[]
+            };
+            for entry in &plan.entries {
+                if !plan.skipped_compare && crate::wc::skip_back(&entry.declared, piece) {
+                    // Check full piece size only if whole declared range would be skipped;
+                    // `skip_back` depends only on address & len >= min, still guard conservative.
+                }
+                let mut out_rel = entry.out_start.saturating_sub(plan.out_base) as usize;
+                for &(first, count) in &entry.runs {
+                    for k in 0..count {
+                        let piece_idx = first + k;
+                        let dirty = plan.skipped_compare
+                            || differs.get(out_rel).copied().unwrap_or(0) != 0;
+                        if dirty {
+                            let sptr = Arc::as_ptr(&entry.shadow) as usize;
+                            wanted.entry((sptr, piece_idx)).or_insert((entry, piece_idx));
+                        }
+                        out_rel += 1;
+                    }
+                }
+            }
+        }
+        let mut runs: Vec<(Arc<crate::shadow::Shadow>, Arc<CardState>, u32, u32, u64)> =
+            Vec::new();
+        let mut total_bytes = 0u64;
+        for ((sptr, piece_idx), (entry, _)) in wanted {
+            let off = u64::from(piece_idx) * piece;
+            let bytes = piece.min(entry.card.size.saturating_sub(off));
+            if bytes == 0 {
+                continue;
+            }
+            if let Some(last) = runs.last_mut()
+                && Arc::as_ptr(&last.0) as usize == sptr
+                && last.2 + last.3 == piece_idx
+            {
+                last.3 += 1;
+                total_bytes += bytes;
+            } else {
+                runs.push((
+                    entry.shadow.clone(),
+                    entry.card.clone(),
+                    piece_idx,
+                    1,
+                    total_bytes,
+                ));
+                total_bytes += bytes;
+            }
+        }
+        (runs, total_bytes)
     }
 
     /// Reads the `differs` results after the submission fence completes, fetches
@@ -889,7 +1255,9 @@ impl CardEngine {
         plan: CardPlan,
         submitted: &mut u64,
     ) -> usize {
-        if plan.entries.is_empty() {
+        if plan.entries.is_empty() || plan.skipped_compare {
+            plan.finish_pending();
+            self.card_done(plan);
             return 0;
         }
         // SAFETY: GPU finished writing `differs_rb` before the fence returned.
@@ -1016,10 +1384,11 @@ impl CardEngine {
             }
         }
 
-        // Clear all declared pending ranges on each card shadow.
+        // Clear all declared pending ranges on each card shadow and return pooled resources.
         for entry in &plan.entries {
             entry.shadow.finish_card_pending(&entry.declared);
         }
+        self.card_done(plan);
         written
     }
 }
@@ -1146,7 +1515,8 @@ mod tests {
         let base = title.as_ptr() as usize;
 
         let (staging, staging_ptr) = host.shared_buffer(size).expect("staging buffer");
-        let card = CardState::new_unchecked(&host, &staging, size, false).expect("card buffer");
+        let card = CardState::new_unchecked(&host, &staging, staging_ptr as usize, size, false)
+            .expect("card buffer");
         let shadow = crate::shadow::Shadow::new_card_test(
             card.clone(),
             staging_ptr,
@@ -1158,10 +1528,11 @@ mod tests {
         // Phase 1: Initial CPU copy -> upload to VRAM + Wave64 hash, no GPU writes.
         shadow.copy_for_test(base, base + size as usize);
         shadow.writing(base, size as usize);
-        let (before, plan) = engine.record_before(&host, &[(shadow.clone(), base, size as usize)]);
+        let (before, mut plan) =
+            engine.record_before(&host, &[(shadow.clone(), base, size as usize)]);
         assert!(before.is_some(), "initial upload + hash must emit before list");
         assert_eq!(plan.total_pieces, total_pieces as u32);
-        let after = engine.record_after(&host, &plan).expect("after list");
+        let after = engine.record_after(&host, &mut plan).expect("after list");
         host.execute_and_wait_locked(before.unwrap(), &mut submitted);
         host.execute_and_wait_locked(after, &mut submitted);
 
@@ -1197,10 +1568,10 @@ mod tests {
             let cmd: ID3D12CommandList = list.cast().expect("cast");
             // Execute immediately after record_before while alloc stays alive.
             shadow.writing(base, size as usize);
-            let (before2, plan2) =
+            let (before2, mut plan2) =
                 engine.record_before(&host, &[(shadow.clone(), base, size as usize)]);
             assert!(before2.is_none(), "no CPU dirty uploads expected in phase 2");
-            let after2 = engine.record_after(&host, &plan2).expect("after2");
+            let after2 = engine.record_after(&host, &mut plan2).expect("after2");
             // Simulate concurrent CPU modification on page 2 while GPU runs.
             title[2 * PAGE + 256..2 * PAGE + 260].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
             host.execute_and_wait_locked(cmd, &mut submitted);
@@ -1220,13 +1591,13 @@ mod tests {
             // Phase 3: Next submission uploads merged concurrent CPU write on page 2
             // back to VRAM and re-hashes page 2 so subsequent compare reports 0 diffs.
             shadow.writing(base, size as usize);
-            let (before3, plan3) =
+            let (before3, mut plan3) =
                 engine.record_before(&host, &[(shadow.clone(), base, size as usize)]);
             assert!(
                 before3.is_some(),
                 "concurrent CPU write must queue page 2 for re-upload and re-hash"
             );
-            let after3 = engine.record_after(&host, &plan3).expect("after3");
+            let after3 = engine.record_after(&host, &mut plan3).expect("after3");
             host.execute_and_wait_locked(before3.unwrap(), &mut submitted);
             host.execute_and_wait_locked(after3, &mut submitted);
             let written_3 = engine.finish_back(&host, plan3, &mut submitted);

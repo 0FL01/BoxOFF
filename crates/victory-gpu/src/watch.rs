@@ -593,6 +593,13 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
     }
     drop(ww);
     if pieces.len() == 1 {
+        if last - first >= 32
+            && !(known_view(first * PAGE) && known_view((last - 1) * PAGE))
+        {
+            let mid = first + (last - first) / 2;
+            ask_run(&[(first, mid)], covered);
+            ask_run(&[(mid, last)], covered);
+        }
         return;
     }
     let mid = pieces.len() / 2;
@@ -636,7 +643,9 @@ pub(crate) fn ask_once(spans: &[(usize, usize, usize)]) {
     ask_once_end();
     let page_spans: Vec<(usize, usize)> = spans
         .iter()
-        .filter(|&&(_, start, end)| start < end && !known_view(start))
+        .filter(|&&(_, start, end)| {
+            start < end && !(known_view(start) && known_view(end.saturating_sub(1)))
+        })
         .map(|&(_, start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if page_spans.is_empty() {
@@ -669,7 +678,7 @@ pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
         spans
             .iter()
             .filter_map(|&(_, start, end)| {
-                if start >= end || known_view(start) {
+                if start >= end || (known_view(start) && known_view(end.saturating_sub(1))) {
                     return None;
                 }
                 let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -721,6 +730,26 @@ pub(crate) fn ask_once_end() {
             .ranges
             .clear();
     }
+}
+
+/// If `[start, end)` is covered by the active [`ask_once`] window, returns
+/// `(asked, journal_marks)` without issuing a write-watch syscall.
+pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    if !AHEAD_ACTIVE.load(Ordering::Acquire) || start >= end {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
+        return None;
+    }
+    let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+    let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
+    if idx > 0 && ahead.ranges[idx - 1].1 >= last {
+        let asked = ahead.asked;
+        drop(ahead);
+        return Some((asked, journal_read_range_marked(first, last, None)));
+    }
+    None
 }
 
 /// [`writes`] that also records per-2 MiB chunk marks into `marks` under
@@ -1061,6 +1090,10 @@ struct Guards {
     /// the kernel does not fault into our handler, it fails. Until then
     /// they are not made read-only, and every check reports them written.
     pins: Vec<(usize, usize, std::time::Instant)>,
+    /// Blocks recently opened by a write fault (`VICTORY_GUARD_REST` cooldown)
+    /// left writable briefly so title producers finish writing without
+    /// fault <-> `VirtualProtect` ping-pong.
+    opened: BTreeMap<usize, std::time::Instant>,
 }
 
 static GUARDS: RwLock<Guards> = RwLock::new(Guards {
@@ -1072,7 +1105,20 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     aliased: BTreeSet::new(),
     remap_epoch: 0,
     pins: Vec::new(),
+    opened: BTreeMap::new(),
 });
+
+/// How long blocks stay writable after a guard fault (`VICTORY_GUARD_REST`, in ms; default 3 ms).
+fn guard_rest() -> std::time::Duration {
+    static REST: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *REST.get_or_init(|| {
+        let ms = std::env::var("VICTORY_GUARD_REST")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3);
+        std::time::Duration::from_millis(ms)
+    })
+}
 
 /// How long blocks stay writable after [`writing`].
 const PIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1431,7 +1477,7 @@ fn publish_clean(first: usize, last: usize) {
     };
     if !has_pin && g.is_covered(first, last) && g.dirty.range(first..last).next().is_none() {
         for block in first..last {
-            if g.clean.contains(&block) {
+            if g.clean.contains(&block) || g.holes.contains(&block) {
                 PUBLISHED.set(block);
             }
         }
@@ -1456,9 +1502,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     {
         let mut g = guards_mut();
         if g.is_covered(first, last) {
-            if !g.pins.is_empty() {
+            if !g.pins.is_empty() || !g.opened.is_empty() {
                 let now = std::time::Instant::now();
-                g.pins.retain(|&(_, _, until)| until > now);
+                if !g.pins.is_empty() {
+                    g.pins.retain(|&(_, _, until)| until > now);
+                }
+                if !g.opened.is_empty() {
+                    g.opened.retain(|_, &mut until| until > now);
+                }
             }
             let dirty: Vec<usize> = g.dirty.range(first..last).copied().collect();
             if dirty.is_empty() {
@@ -1467,7 +1518,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             let mut written = Vec::new();
             let mut to_arm = Vec::new();
             for block in dirty {
-                if !g.pins.is_empty() && g.pinned(block) {
+                if (!g.pins.is_empty() && g.pinned(block)) || g.opened.contains_key(&block) {
                     written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
                     bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
                 } else if g.holes.contains(&block) || g.clean.contains(&block) {
@@ -2007,6 +2058,10 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         PUBLISHED.clear(first);
         g.clean.remove(&first);
         g.dirty.insert(first);
+        let rest = guard_rest();
+        if !rest.is_zero() {
+            g.opened.insert(first, std::time::Instant::now() + rest);
+        }
         let mut old = 0;
         // SAFETY: block we made read-only; only its protection changes.
         unsafe {
@@ -2019,11 +2074,16 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
     if blocks.is_empty() {
         return false;
     }
+    let rest = guard_rest();
+    let until = (!rest.is_zero()).then(|| std::time::Instant::now() + rest);
     for &block in &blocks {
         PUBLISHED.clear(block);
         g.protected.remove(&block);
         g.clean.remove(&block);
         g.dirty.insert(block);
+        if let Some(until) = until {
+            g.opened.insert(block, until);
+        }
     }
     // Runs of blocks next to each other in one call (fewer kernel
     // transitions and TLB shootdowns). One call cannot span two views: the
@@ -2337,6 +2397,12 @@ fn remapped_locked(g: &mut Guards, at: usize, end: usize, protect_blocks: bool) 
     for block in aliased {
         g.aliased.remove(&block);
     }
+    if !g.opened.is_empty() {
+        let opened: Vec<usize> = g.opened.range(first..last).map(|(&b, _)| b).collect();
+        for block in opened {
+            g.opened.remove(&block);
+        }
+    }
     g.remap_epoch = g.remap_epoch.wrapping_add(1);
     if changed {
         bump_region_epochs(at, end);
@@ -2370,8 +2436,20 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// The title committed memory `[at, at + len)` it had reserved.
 pub fn title_memory_committed(at: usize, len: usize) {
     if len != 0 {
-        PUBLISHED.clear_range(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        clear_cached_unmapped(at, at.saturating_add(len));
+        let end = at.saturating_add(len);
+        let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+        PUBLISHED.clear_range(first, last);
+        clear_cached_unmapped(at, end);
+        clear_cached_guardable(first, last);
+        if KNOWN_HOLES.load(Ordering::Relaxed) > 0 {
+            let mut g = guards_mut();
+            let holes: Vec<usize> = g.holes.range(first..last).copied().collect();
+            if !holes.is_empty() {
+                g.clear_holes(holes);
+                g.uncover(first, last);
+                bump_region_epochs(at, end);
+            }
+        }
         crate::shadow::filled(at as u64, (at + len) as u64);
     }
 }
@@ -2416,6 +2494,10 @@ pub(crate) fn try_open_guarded(at: usize) -> bool {
             PUBLISHED.clear(block);
             g.clean.remove(&block);
             g.dirty.insert(block);
+            let rest = guard_rest();
+            if !rest.is_zero() {
+                g.opened.insert(block, std::time::Instant::now() + rest);
+            }
             drop(g);
             let mut old = 0;
             // SAFETY: `block` was guarded `PAGE_READONLY` and is serialized by `_stripe`.
@@ -2660,6 +2742,7 @@ mod tests {
             covered: BTreeMap::new(),
             dirty: BTreeSet::new(),
             aliased: BTreeSet::new(),
+            opened: BTreeMap::new(),
             remap_epoch: 0,
             pins: vec![
                 (10, 12, until),

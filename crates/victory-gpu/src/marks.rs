@@ -85,6 +85,7 @@ fn mark_range_in(m: &Marks, address: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let _gate = CLEAR_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let start_page = address & !((1 << PAGE_SHIFT) - 1);
     let end = address.saturating_add(len);
     let mut touched = Vec::new();
@@ -111,6 +112,7 @@ fn mark_range_in(m: &Marks, address: usize, len: usize) {
 }
 
 fn clear_pending_in(m: &Marks) {
+    let _gate = CLEAR_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let words = {
         let mut dirty = DIRTY_WORDS.lock().unwrap_or_else(|e| e.into_inner());
         if dirty.is_empty() {
@@ -176,6 +178,65 @@ pub(crate) fn clear_pending() {
         return;
     };
     clear_pending_in(m);
+}
+
+static ACTIVE_SUBMISSIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CLEAR_GATE: Mutex<()> = Mutex::new(());
+
+pub(crate) struct MarkPreparingGuard(bool);
+
+impl MarkPreparingGuard {
+    pub(crate) fn enter() -> Self {
+        ACTIVE_SUBMISSIONS.fetch_add(1, Ordering::AcqRel);
+        Self(true)
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = false;
+    }
+}
+
+impl Drop for MarkPreparingGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_SUBMISSIONS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+pub(crate) fn leave_submission(n: usize) {
+    if n > 0 {
+        ACTIVE_SUBMISSIONS.fetch_sub(n, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn clear_if_idle() {
+    if !enabled() || ACTIVE_SUBMISSIONS.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Some(m) = init() else {
+        return;
+    };
+    let _gate = CLEAR_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if ACTIVE_SUBMISSIONS.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let words = {
+        let mut dirty = DIRTY_WORDS.lock().unwrap_or_else(|e| e.into_inner());
+        if dirty.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *dirty)
+    };
+    for word_idx in words {
+        let idx = word_idx as usize;
+        if idx < WORDS {
+            // SAFETY: `idx < WORDS` and no GPU submission or preparation is active.
+            unsafe { (m.data as *mut u32).add(idx).write_volatile(0) };
+        }
+    }
+    std::sync::atomic::fence(Ordering::Release);
 }
 
 #[cfg(test)]

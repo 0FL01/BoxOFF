@@ -514,6 +514,11 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
 }
 
 impl Staging {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn memory(&self) -> (usize, usize) {
+        (self.memory as usize, self.layout.reach(self.skip) as usize)
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all). Returns `true` when the
     /// staging buffer received new contents that must be copied to the host
