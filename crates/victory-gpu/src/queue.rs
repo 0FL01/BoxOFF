@@ -355,7 +355,7 @@ extern "system" fn present(
     // After the work the queue holds back.
     queue(this)
         .timeline
-        .submit(Op::Work(Box::new(move || show(shown, over))));
+        .submit(Op::Present(Box::new(move || show(shown, over))));
     S_OK
 }
 

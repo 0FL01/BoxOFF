@@ -39,6 +39,7 @@ pub(crate) enum Op {
     Signal(Held, u64),
     Lists(Box<dyn Lists>),
     Work(Box<dyn FnOnce() + Send>),
+    Present(Box<dyn FnOnce() + Send>),
 }
 
 #[derive(Default)]
@@ -193,6 +194,158 @@ pub(crate) fn active() -> bool {
         }
 }
 
+/// Submissions and presents queued for the `victory-submit` worker thread.
+struct SubmitState {
+    asked: u64,
+    served: u64,
+    pending_runs: usize,
+    pending_presents: usize,
+    woke: bool,
+}
+
+static SUBMIT_STATE: Mutex<SubmitState> = Mutex::new(SubmitState {
+    asked: 0,
+    served: 0,
+    pending_runs: 0,
+    pending_presents: 0,
+    woke: false,
+});
+static SUBMIT_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static SUBMIT_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    static ON_SUBMIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn submit_depth() -> usize {
+    static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(1)
+    })
+}
+
+fn submit_frames() -> usize {
+    static FRAMES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// Whether timeline work runs on a dedicated `victory-submit` worker thread
+/// so title recording overlaps host submission `preparing` (`VICTORY_SUBMIT_THREAD=0` disables).
+pub(crate) fn submit_off_thread() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            if !crate::host::relay() {
+                return false;
+            }
+            let enabled = std::env::var_os("VICTORY_SUBMIT_THREAD").is_none_or(|v| v != "0");
+            if enabled {
+                start_submit_worker()
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn start_submit_worker() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let worker = || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            // SAFETY: sets priority on this newly spawned worker thread only.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            ON_SUBMIT_THREAD.with(|c| c.set(true));
+            loop {
+                let asked = {
+                    let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    while s.asked == s.served && !s.woke {
+                        if !held() {
+                            s = SUBMIT_WAKE.wait(s).unwrap_or_else(|e| e.into_inner());
+                        } else {
+                            let (g, out) = SUBMIT_WAKE
+                                .wait_timeout(s, Duration::from_micros(500))
+                                .unwrap_or_else(|e| e.into_inner());
+                            s = g;
+                            if out.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                    s.woke = false;
+                    s.asked
+                };
+                let mut moved = false;
+                loop {
+                    let all = {
+                        let mut q = queues();
+                        q.retain(|q| Arc::strong_count(q) > 1 || !q.idle());
+                        q.clone()
+                    };
+                    let mut step_moved = false;
+                    for queue in &all {
+                        step_moved |= queue.step(false);
+                    }
+                    if !step_moved {
+                        break;
+                    }
+                    moved = true;
+                    crate::fence::wake();
+                }
+                if !moved && held() {
+                    force();
+                }
+                let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                s.served = s.served.max(asked);
+                SUBMIT_MOVED.notify_all();
+            }
+        };
+        match std::thread::Builder::new()
+            .name("victory-submit".into())
+            .spawn(worker)
+        {
+            Ok(_) => {
+                tracing::info!(
+                    depth = submit_depth(),
+                    frames = submit_frames(),
+                    "submissions prepared on dedicated victory-submit thread (VICTORY_SUBMIT_THREAD=1)"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not spawn victory-submit thread; falling back to inline submit");
+                false
+            }
+        }
+    })
+}
+
+fn wake_submit() {
+    let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.woke = true;
+    SUBMIT_WAKE.notify_one();
+}
+
 impl Timeline {
     pub(crate) fn new() -> Arc<Timeline> {
         let timeline = Arc::new(Timeline::default());
@@ -204,8 +357,40 @@ impl Timeline {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Adds work to the queue and runs what can run, on every queue.
+    /// Adds work to the queue and runs what can run, on every queue (or
+    /// wakes `victory-submit` when off-thread submission is active).
     pub(crate) fn submit(&self, op: Op) {
+        let is_run = matches!(op, Op::Lists(_));
+        let is_present = matches!(op, Op::Present(_));
+        if submit_off_thread() {
+            self.lock().ops.push_back(op);
+            let on_worker = ON_SUBMIT_THREAD.with(|c| c.get());
+            let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if is_run {
+                s.pending_runs += 1;
+            }
+            if is_present {
+                s.pending_presents += 1;
+            }
+            s.asked += 1;
+            let asked = s.asked;
+            s.woke = true;
+            SUBMIT_WAKE.notify_one();
+            if !on_worker {
+                if is_run {
+                    let depth = submit_depth();
+                    while s.pending_runs > depth && s.served < asked {
+                        s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                } else if is_present {
+                    let frames = submit_frames();
+                    while s.pending_presents > frames && (!held() || s.served < asked) {
+                        s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+            return;
+        }
         self.lock().ops.push_back(op);
         pump();
     }
@@ -225,118 +410,151 @@ impl Timeline {
             if s.busy {
                 return moved;
             }
-            let work: Box<dyn FnOnce()> = match s.ops.front_mut() {
-                None => {
-                    s.hold(false);
-                    return moved;
-                }
-                Some(Op::Wait(fence, value)) => {
-                    let met = fence.reached(*value) || {
-                        #[cfg(windows)]
-                        {
-                            crate::host::relay() && fence.queued_reached(*value)
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            false
-                        }
-                    };
-                    if !met && !force {
-                        // What it waits for may be what an unwaited
-                        // submission still owes (its bottom-of-pipe writes):
-                        // that one is finished first, then this is looked
-                        // at again. Without this the queue stood until the
-                        // wait was forced, two seconds a frame.
-                        if !finishing() {
-                            s.hold(true);
-                            return moved;
-                        }
-                        #[cfg(windows)]
-                        if crate::host::relay() {
-                            s.hold(true);
-                            return moved;
-                        }
-                        if async_wait() {
-                            s.hold(true);
-                            drop(s);
-                            finisher::ask();
-                            return moved;
-                        }
-                        Box::new(finish)
-                    } else {
-                        let op = s.ops.pop_front();
-                        Box::new(move || drop(op))
+            let (popped_lists, is_present_op, work): (bool, bool, Box<dyn FnOnce()>) =
+                match s.ops.front_mut() {
+                    None => {
+                        s.hold(false);
+                        return moved;
                     }
-                }
-                Some(Op::Lists(lists)) => {
-                    let (ready, len) = (lists.ready(), lists.len());
-                    let n = if force { ready.max(1) } else { ready }.min(len);
-                    if n == 0 && len > 0 {
-                        if lists.early() {
-                            progress();
-                            moved = true;
-                            continue;
+                    Some(Op::Wait(fence, value)) => {
+                        let met = fence.reached(*value) || {
+                            #[cfg(windows)]
+                            {
+                                crate::host::relay() && fence.queued_reached(*value)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                false
+                            }
+                        };
+                        if !met && !force {
+                            // What it waits for may be what an unwaited
+                            // submission still owes (its bottom-of-pipe writes):
+                            // that one is finished first, then this is looked
+                            // at again. Without this the queue stood until the
+                            // wait was forced, two seconds a frame.
+                            if !finishing() {
+                                s.hold(true);
+                                return moved;
+                            }
+                            #[cfg(windows)]
+                            if crate::host::relay() {
+                                s.hold(true);
+                                return moved;
+                            }
+                            if async_wait() {
+                                s.hold(true);
+                                drop(s);
+                                finisher::ask();
+                                return moved;
+                            }
+                            (false, false, Box::new(finish))
+                        } else {
+                            let op = s.ops.pop_front();
+                            (false, false, Box::new(move || drop(op)))
                         }
-                        // As for a fence above.
-                        if !finishing() {
-                            s.hold(true);
-                            return moved;
-                        }
-                        #[cfg(windows)]
-                        if crate::host::relay() {
-                            s.hold(true);
-                            return moved;
-                        }
-                        if async_wait() {
-                            s.hold(true);
-                            drop(s);
-                            finisher::ask();
-                            return moved;
-                        }
-                        Box::new(finish)
-                    } else {
-                        let work = lists.take(n);
-                        if n == len {
-                            s.ops.pop_front();
-                        }
-                        work
                     }
-                }
-                Some(Op::Signal(..) | Op::Work(_)) => match s.ops.pop_front() {
-                    Some(Op::Signal(fence, value)) => Box::new(move || {
-                        #[cfg(windows)]
-                        if crate::host::relay() {
-                            match crate::host::late_signal(fence, value) {
-                                Ok(()) => return,
-                                Err((fence, value)) => {
+                    Some(Op::Lists(lists)) => {
+                        let (ready, len) = (lists.ready(), lists.len());
+                        let n = if force { ready.max(1) } else { ready }.min(len);
+                        if n == 0 && len > 0 {
+                            if lists.early() {
+                                progress();
+                                moved = true;
+                                continue;
+                            }
+                            // As for a fence above.
+                            if !finishing() {
+                                s.hold(true);
+                                return moved;
+                            }
+                            #[cfg(windows)]
+                            if crate::host::relay() {
+                                s.hold(true);
+                                return moved;
+                            }
+                            if async_wait() {
+                                s.hold(true);
+                                drop(s);
+                                finisher::ask();
+                                return moved;
+                            }
+                            (false, false, Box::new(finish))
+                        } else {
+                            let work = lists.take(n);
+                            let popped = n == len;
+                            if popped {
+                                s.ops.pop_front();
+                            }
+                            (popped, false, work)
+                        }
+                    }
+                    Some(Op::Signal(..) | Op::Work(_) | Op::Present(_)) => {
+                        match s.ops.pop_front() {
+                            Some(Op::Signal(fence, value)) => (
+                                false,
+                                false,
+                                Box::new(move || {
+                                    #[cfg(windows)]
+                                    if crate::host::relay() {
+                                        match crate::host::late_signal(fence, value) {
+                                            Ok(()) => return,
+                                            Err((fence, value)) => {
+                                                crate::host::wait_in_flight_if_ready();
+                                                fence.signal(value);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    if late() {
+                                        return signal_late(fence, value);
+                                    }
+                                    #[cfg(windows)]
                                     crate::host::wait_in_flight_if_ready();
                                     fence.signal(value);
-                                    return;
-                                }
-                            }
+                                }),
+                            ),
+                            Some(Op::Work(work)) => (
+                                false,
+                                false,
+                                Box::new(move || {
+                                    #[cfg(windows)]
+                                    if !crate::host::relay() {
+                                        crate::host::wait_in_flight_if_ready();
+                                    }
+                                    work();
+                                }),
+                            ),
+                            Some(Op::Present(work)) => (
+                                false,
+                                true,
+                                Box::new(move || {
+                                    #[cfg(windows)]
+                                    if !crate::host::relay() {
+                                        crate::host::wait_in_flight_if_ready();
+                                    }
+                                    work();
+                                }),
+                            ),
+                            _ => return moved,
                         }
-                        if late() {
-                            return signal_late(fence, value);
-                        }
-                        #[cfg(windows)]
-                        crate::host::wait_in_flight_if_ready();
-                        fence.signal(value);
-                    }),
-                    Some(Op::Work(work)) => Box::new(move || {
-                        #[cfg(windows)]
-                        if !crate::host::relay() {
-                            crate::host::wait_in_flight_if_ready();
-                        }
-                        work();
-                    }),
-                    _ => return moved,
-                },
-            };
+                    }
+                };
             s.hold(false);
             s.busy = true;
             drop(s);
             work();
             self.lock().busy = false;
+            if (popped_lists || is_present_op) && submit_off_thread() {
+                let mut st = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if popped_lists {
+                    st.pending_runs = st.pending_runs.saturating_sub(1);
+                }
+                if is_present_op {
+                    st.pending_presents = st.pending_presents.saturating_sub(1);
+                }
+                SUBMIT_MOVED.notify_all();
+            }
             progress();
             (moved, force) = (true, false);
         }
@@ -402,6 +620,10 @@ static WAKE_LOCK: Mutex<bool> = Mutex::new(false);
 static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
 pub(crate) fn wake() {
+    if submit_off_thread() {
+        wake_submit();
+        return;
+    }
     if held() {
         *WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = true;
         WAKE_CV.notify_one();
@@ -411,6 +633,9 @@ pub(crate) fn wake() {
 /// Starts the thread that looks at what holds queues back: values the CPU
 /// writes to memory wake nothing.
 fn watch() {
+    if submit_off_thread() {
+        return;
+    }
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::Relaxed) {
         return;
@@ -478,6 +703,7 @@ fn force() {
                     Op::Wait(_, v) => format!("fence wait {v}"),
                     Op::Signal(_, v) => format!("signal {v}"),
                     Op::Work(_) => "work".into(),
+                    Op::Present(_) => "present".into(),
                 };
                 tracing::info!("queue {i} op {k}: {text}");
             }

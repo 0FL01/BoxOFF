@@ -460,7 +460,7 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 /// through it; a root UAV it only reads needs no snapshot and no compare.
 fn root_view(list: &HostList, address: u64, kind: u8, writes: bool) -> Option<u64> {
     let reach = if kind == 0 { 1 << 16 } else { 1 << 20 };
-    let shadow = crate::shadow::find_reaching(address, reach)?;
+    let (shadow, buf_end) = crate::shadow::find_reaching_with_end(address, reach)?;
     let mut len = shadow.left(address).min(reach);
     // In a sparse copy only the tiles asked for are there, and a shader that
     // reads a root view past them faults (the structure builders' views have
@@ -469,7 +469,7 @@ fn root_view(list: &HostList, address: u64, kind: u8, writes: bool) -> Option<u6
     // shortcut: 64 MiB at most; a longer buffer is cut there.
     if kind != 0
         && shadow.is_sparse()
-        && let Some(end) = crate::shadow::buffer_end(address)
+        && let Some(end) = buf_end
     {
         len = len.max((end - address).min(64 << 20)).min(shadow.left(address));
     }

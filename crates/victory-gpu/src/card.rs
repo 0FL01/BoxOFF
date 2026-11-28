@@ -160,6 +160,33 @@ fn limits() -> (u64, u64) {
     })
 }
 
+pub(crate) fn min_bytes() -> u64 {
+    limits().0
+}
+
+pub(crate) fn can_place(host: &Host, size: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let (min_bytes, max_bytes) = limits();
+    if size < min_bytes || size >= (1 << 30) || size % PAGE as u64 != 0 {
+        return false;
+    }
+    if !host.card_ready() {
+        return false;
+    }
+    if let Some([(used, budget), _]) = crate::host::video_memory()
+        && budget > 0
+        && used.saturating_add(size) > budget * 88 / 100
+    {
+        return false;
+    }
+    CARD_BYTES[0]
+        .load(Ordering::Relaxed)
+        .saturating_add(size)
+        <= max_bytes
+}
+
 /// Configured card-compare piece size in bytes (`VICTORY_CARD_PIECE_KB=4|16|64`,
 /// default 64 KiB [`PAGE`]).
 pub(crate) fn piece_bytes() -> usize {
@@ -310,22 +337,10 @@ impl CardState {
         staging_ptr: usize,
         size: u64,
     ) -> Option<Arc<Self>> {
-        if !enabled() {
+        if !can_place(host, size) {
             return None;
         }
-        let (min_bytes, max_bytes) = limits();
-        if size < min_bytes || size >= (1 << 30) || size % PAGE as u64 != 0 {
-            return None;
-        }
-        if !host.card_ready() {
-            return None;
-        }
-        if let Some([(used, budget), _]) = crate::host::video_memory()
-            && budget > 0
-            && used.saturating_add(size) > budget * 75 / 100
-        {
-            return None;
-        }
+        let (_, max_bytes) = limits();
         if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > max_bytes {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
             return None;

@@ -310,16 +310,28 @@ impl Drop for Shadow {
     }
 }
 
-/// Sentinel stored in `page_epochs` when a page inside a `WATCHED_GUARDED`
-/// sparse chunk was found to be `MEM_PRIVATE` write-watched memory rather than
-/// guardable `MEM_MAPPED` view memory (`VICTORY_SPARSE_EPOCHS=1`).
-const PAGE_EPOCH_WRITE_WATCHED: u64 = u64::MAX;
+/// High bit stored in `page_epochs` when a page (e.g. `MEM_PRIVATE` inside a
+/// `WATCHED_GUARDED` sparse chunk or `watched == 1` shadow) is tracked via
+/// `GetWriteWatch` rather than guard protection (`VICTORY_SPARSE_EPOCHS=1`).
+/// The low 63 bits hold `watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK` from
+/// the last `ask_once` / `writes_marked` pass so unchanged private pages skip
+/// kernel `GetWriteWatch` and journal locks completely.
+const PAGE_FLAG_WW: u64 = 1 << 63;
+const PAGE_EPOCH_MASK: u64 = !PAGE_FLAG_WW;
 
-/// Whether sparse shadows stamp `MEM_PRIVATE` pages with `PAGE_EPOCH_WRITE_WATCHED`
+/// Whether sparse shadows stamp `MEM_PRIVATE` pages with `PAGE_FLAG_WW | epoch`
 /// and cache partial-edge spans in `Shadow::ranged` (`VICTORY_SPARSE_EPOCHS=0` off; default ON).
 pub(crate) fn sparse_epochs_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_EPOCHS").is_none_or(|v| v != "0"))
+}
+
+/// Whether registered title buffers in `BUFFERS` route through 2 GiB sparse L0 chunks
+/// (`VICTORY_SPARSE_BUFFERS=1` default) or per-buffer shadows / GDDR6 `CardState` VRAM
+/// (`VICTORY_SPARSE_BUFFERS=0`).
+fn sparse_buffers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_BUFFERS").is_none_or(|v| v != "0"))
 }
 
 static PREPARED: AtomicU64 = AtomicU64::new(0);
@@ -1076,13 +1088,15 @@ impl Shadow {
                 if let Some(slot) = copied.get_mut(page.wrapping_sub(base)) {
                     *slot = (*slot).max(now);
                 }
-                if mode == WATCHED_GUARDED
+                if (mode == WATCHED_GUARDED || self.sparse.is_some())
                     && page >= base
                     && page < max_p
-                    && (!sparse_known_view_only || crate::watch::known_view(page * PAGE))
                 {
-                    self.page_epochs[page - base]
-                        .store(crate::watch::block_epoch(page * PAGE), Ordering::Release);
+                    let live = crate::watch::block_epoch(page * PAGE) & PAGE_EPOCH_MASK;
+                    let is_view = (!sparse_known_view_only && mode == WATCHED_GUARDED && self.sparse.is_none())
+                        || crate::watch::known_view(page * PAGE);
+                    let val = if is_view { live } else { PAGE_FLAG_WW | live };
+                    self.page_epochs[page - base].store(val, Ordering::Release);
                 }
             }
         }
@@ -1529,13 +1543,12 @@ impl Shadow {
                 if let Some(slot) = copied.get_mut(p.wrapping_sub(base)) {
                     *slot = (*slot).max(now);
                 }
-                if (mode == WATCHED_GUARDED || self.sparse.is_some())
-                    && p >= base
-                    && p < max_p
-                    && (self.sparse.is_none() || crate::watch::known_view(p * PAGE))
-                {
-                    self.page_epochs[p - base]
-                        .store(crate::watch::block_epoch(p * PAGE), Ordering::Release);
+                if (mode == WATCHED_GUARDED || self.sparse.is_some()) && p >= base && p < max_p {
+                    let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
+                    let is_view = (mode == WATCHED_GUARDED && self.sparse.is_none())
+                        || crate::watch::known_view(p * PAGE);
+                    let val = if is_view { live } else { PAGE_FLAG_WW | live };
+                    self.page_epochs[p - base].store(val, Ordering::Release);
                 }
             }
         };
@@ -2038,6 +2051,37 @@ impl Shadow {
                 .map(|&(from, to)| self.update_lazily(from, to - from, lazy))
                 .sum();
         }
+        if !self.page_epochs.is_empty()
+            && clamped
+                .iter()
+                .all(|&(from, to)| {
+                    let p0 = from / PAGE;
+                    let p1 = (to - 1) / PAGE;
+                    crate::watch::ahead_covers(from, to).is_some()
+                        && (from >= (p0 * PAGE).max(start) && to <= ((p1 + 1) * PAGE).min(end))
+                        && p1 < self.page_epochs.len() + start / PAGE
+                        && (p0..=p1).all(|p| {
+                            let ep = self.page_epochs[p - start / PAGE].load(Ordering::Acquire);
+                            (ep & PAGE_FLAG_WW) != 0
+                                && (ep & PAGE_EPOCH_MASK) != 0
+                                && (ep & PAGE_EPOCH_MASK)
+                                    == (crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK)
+                        })
+                })
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                for &(from, to) in &clamped {
+                    let n = (to - from) as u64;
+                    add(C::Checked, n);
+                    add(C::Unchanged, n);
+                    add(C::Skipped, 1);
+                    add(C::SkippedBytes, n);
+                }
+            }
+            return 0;
+        }
         let mut copied = 0usize;
         let mut i = 0;
         while i < clamped.len() {
@@ -2060,6 +2104,12 @@ impl Shadow {
             } else {
                 let skip = cold_skip();
                 let mut marks = Vec::new();
+                let (cp0, cp1) = (c_start / PAGE, (c_end - 1) / PAGE);
+                let pre: Vec<u64> = if !self.page_epochs.is_empty() {
+                    (cp0..=cp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect()
+                } else {
+                    Vec::new()
+                };
                 if let Some((now, written)) =
                     crate::watch::writes_marked(c_start, c_end, false, skip.then_some(&mut marks))
                 {
@@ -2081,6 +2131,19 @@ impl Shadow {
                             marks,
                         );
                         copied += n;
+                        if !pre.is_empty() {
+                            let lo_p = from / PAGE;
+                            let hi_p = (to - 1) / PAGE;
+                            let off = lo_p - cp0;
+                            self.stamp_page_epochs_with(
+                                from,
+                                to,
+                                lo_p,
+                                hi_p,
+                                &pre[off..=hi_p - cp0],
+                                PAGE_FLAG_WW,
+                            );
+                        }
                         #[cfg(feature = "diagnostics")]
                         {
                             use crate::copystat::{C, add};
@@ -2201,6 +2264,39 @@ impl Shadow {
         } else if mode != NOT_WATCHED {
             let skip = cold_skip();
             let mut marks = Vec::new();
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let base = start / PAGE;
+            let (p0, p1) = (from / PAGE, (to - 1) / PAGE);
+            if mode == 1
+                && !self.page_epochs.is_empty()
+                && p1 < base + self.page_epochs.len()
+                && (p0 * PAGE).max(start) >= from
+                && ((p1 + 1) * PAGE).min(end) <= to
+                && crate::watch::ahead_covers(from, to).is_some()
+                && (p0..=p1).all(|p| {
+                    let ep = self.page_epochs[p - base].load(Ordering::Acquire);
+                    (ep & PAGE_FLAG_WW) != 0
+                        && (ep & PAGE_EPOCH_MASK) != 0
+                        && (ep & PAGE_EPOCH_MASK)
+                            == (crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK)
+                })
+            {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    let n = (to - from) as u64;
+                    add(C::Checked, n);
+                    add(C::Unchanged, n);
+                    add(C::Skipped, 1);
+                    add(C::SkippedBytes, n);
+                }
+                return 0;
+            }
+            let pre: Vec<u64> = if !self.page_epochs.is_empty() {
+                (p0..=p1).map(|p| crate::watch::block_epoch(p * PAGE)).collect()
+            } else {
+                Vec::new()
+            };
             // Probe write-watch first; if that fails and guard succeeds, mark
             // this shadow as guarded so subsequent calls skip GetWriteWatch.
             if let Some((now, written)) =
@@ -2210,6 +2306,9 @@ impl Shadow {
                 let subs = crate::watch::subpages(from, to);
                 let copied =
                     self.copy_stale(from, to, now, &written, &subs, skip.then_some(marks.as_slice()));
+                if !pre.is_empty() {
+                    self.stamp_page_epochs_with(from, to, p0, p1, &pre, PAGE_FLAG_WW);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -2218,12 +2317,6 @@ impl Shadow {
                 }
                 return copied;
             }
-            let (p0, p1) = (from / PAGE, (to - 1) / PAGE);
-            let pre: Vec<u64> = if !self.page_epochs.is_empty() {
-                (p0..=p1).map(|p| crate::watch::block_epoch(p * PAGE)).collect()
-            } else {
-                Vec::new()
-            };
             let ge = crate::watch::region_epoch(from, to);
             let mut g_marks = Vec::new();
             if let Some((now, written)) =
@@ -2262,10 +2355,59 @@ impl Shadow {
         self.update_unwatched(from, to, lazy)
     }
 
+    /// Collects write-watch spans in `[address, address + len)` that still
+    /// need `ask_once` queries (skipping `known_view` guarded pages inside
+    /// `WATCHED_GUARDED` 2 GiB sparse chunks while batching `MEM_PRIVATE` pages).
+    pub(crate) fn push_ask_spans(
+        &self,
+        address: usize,
+        len: usize,
+        out: &mut Vec<(usize, usize, usize)>,
+    ) {
+        if len == 0 || self.is_direct() {
+            return;
+        }
+        if let Some((root, _)) = self.sparse_root() {
+            if root.is_guarded_known() {
+                return;
+            }
+            let Some(end) = address.checked_add(len) else {
+                return;
+            };
+            let (rstart, rend) = (root.start as usize, (root.start + root.len) as usize);
+            let (from, to) = (address.max(rstart), end.min(rend));
+            if from < to && !(crate::watch::known_view(from) && crate::watch::known_view(to - 1)) {
+                out.push((root.root_key(), from, to));
+            }
+            return;
+        }
+        let Some(end) = address.checked_add(len) else {
+            return;
+        };
+        if !self.is_guarded_known()
+            && !(crate::watch::known_view(address)
+                && crate::watch::known_view(end.saturating_sub(1)))
+        {
+            out.push((self.root_key(), address, end));
+        }
+    }
+
     /// Stamps `page_epochs` for whole pages in `p0..=p1` whose live block epoch
     /// still matches `pre` after `copy_stale` finishes (partial-page refreshes
     /// leave the uncopied part of the page unstamped).
     fn stamp_page_epochs(&self, from: usize, to: usize, p0: usize, p1: usize, pre: &[u64]) {
+        self.stamp_page_epochs_with(from, to, p0, p1, pre, 0);
+    }
+
+    fn stamp_page_epochs_with(
+        &self,
+        from: usize,
+        to: usize,
+        p0: usize,
+        p1: usize,
+        pre: &[u64],
+        flag: u64,
+    ) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let base = start / PAGE;
         let max_p = base + self.page_epochs.len();
@@ -2274,26 +2416,36 @@ impl Shadow {
                 && ((p + 1) * PAGE).min(end) <= to
                 && let Some(&expected) = pre.get(i)
                 && expected != 0
-                && crate::watch::block_epoch(p * PAGE) == expected
             {
-                self.page_epochs[p - base].store(expected, Ordering::Release);
+                let masked = expected & PAGE_EPOCH_MASK;
+                if masked != 0
+                    && (crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK) == masked
+                {
+                    self.page_epochs[p - base].store(flag | masked, Ordering::Release);
+                }
             }
         }
     }
 
     /// Lock-free per-64 KiB page epoch scan: skips `writes_guarded` completely
-    /// for clean pages, coalescing only pages whose `watch::block_epoch`
+    /// for clean pages (including `ask_once`-verified `MEM_PRIVATE` pages via
+    /// `PAGE_FLAG_WW`), coalescing only pages whose `watch::block_epoch`
     /// advanced since this shadow last checked them.
     fn update_guarded_pages(&self, from: usize, to: usize, lazy: bool) -> usize {
         let base = self.start as usize / PAGE;
         let max_p = base + self.page_epochs.len();
         let (p0, p1) = (from / PAGE, ((to - 1) / PAGE).min(max_p.saturating_sub(1)));
         let use_sparse_epochs = sparse_epochs_enabled() && self.sparse.is_some();
+        let ahead_covered = use_sparse_epochs && crate::watch::ahead_covers(from, to).is_some();
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let mut ww_runs: Vec<(usize, usize)> = Vec::new();
         for p in p0..=p1 {
             let ep = self.page_epochs[p - base].load(Ordering::Acquire);
-            if use_sparse_epochs && ep == PAGE_EPOCH_WRITE_WATCHED {
+            if use_sparse_epochs && (ep & PAGE_FLAG_WW) != 0 {
+                let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
+                if ahead_covered && (ep & PAGE_EPOCH_MASK) != 0 && (ep & PAGE_EPOCH_MASK) == live {
+                    continue;
+                }
                 if let Some((_, last_p)) = ww_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
                     *last_p = p;
                 } else {
@@ -2301,7 +2453,7 @@ impl Shadow {
                 }
                 continue;
             }
-            let live = crate::watch::block_epoch(p * PAGE);
+            let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
             if ep != live {
                 if let Some((_, last_p)) = dirty_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
                     *last_p = p;
@@ -2332,12 +2484,16 @@ impl Shadow {
             let rs = (rp0 * PAGE).max(from);
             let re = ((rp1 + 1) * PAGE).min(to);
             marks.clear();
+            let pre: Vec<u64> = (rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect();
             if let Some((now, written)) =
                 crate::watch::writes_marked(rs, re, false, skip.then_some(&mut marks))
             {
                 let subs = crate::watch::subpages(rs, re);
                 let n = self.copy_stale(rs, re, now, &written, &subs, skip.then_some(marks.as_slice()));
                 copied += n;
+                if use_sparse_epochs {
+                    self.stamp_page_epochs_with(rs, re, rp0, rp1, &pre, PAGE_FLAG_WW);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -2350,12 +2506,7 @@ impl Shadow {
                 ww_runs.push((mid + 1, rp1));
                 ww_runs.push((rp0, mid));
             } else {
-                let _ = self.page_epochs[rp0 - base].compare_exchange(
-                    PAGE_EPOCH_WRITE_WATCHED,
-                    0,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+                self.page_epochs[rp0 - base].store(0, Ordering::Release);
                 dirty_runs.push((rp0, rp1));
             }
         }
@@ -2425,9 +2576,7 @@ impl Shadow {
                 let n = self.copy_stale(rs, re, now, &written, &subs, skip.then_some(marks.as_slice()));
                 copied += n;
                 if use_sparse_epochs {
-                    for p in rp0..=rp1.min(max_p.saturating_sub(1)) {
-                        self.page_epochs[p - base].store(PAGE_EPOCH_WRITE_WATCHED, Ordering::Release);
-                    }
+                    self.stamp_page_epochs_with(rs, re, rp0, rp1, &pre, PAGE_FLAG_WW);
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2665,13 +2814,17 @@ impl Shadow {
             marks.map(|marks| crate::cold_skip::Chunks::new(&mut verified, pages, marks));
         let mut writes = written.iter().peekable();
         let mut sub_iter = subs.iter().peekable();
-        let (mut bytes, mut run): (usize, Option<usize>) = (0, None);
+        let (mut to_copy, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
         let (mut walked, mut passed) = (0usize, 0usize);
         let last = (to - 1) / PAGE;
         for span in crate::cold_skip::spans(from / PAGE, last) {
             if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
                 if let Some(first) = run.take() {
-                    bytes += self.copy((first * PAGE).max(from), (span.start * PAGE).min(to));
+                    let a = (first * PAGE).max(from);
+                    let b = (span.start * PAGE).min(to);
+                    if a < b {
+                        to_copy.push((a, b));
+                    }
                 }
                 passed += span.len();
                 continue;
@@ -2714,7 +2867,11 @@ impl Shadow {
                         && bits != u16::MAX
                     {
                         if let Some(first) = run.take() {
-                            bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                            let a = (first * PAGE).max(from);
+                            let b = (page * PAGE).min(to);
+                            if a < b {
+                                to_copy.push((a, b));
+                            }
                         }
                         let mut k = 0usize;
                         while k < PAGE / KERNEL_PAGE {
@@ -2729,14 +2886,18 @@ impl Shadow {
                             let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(from);
                             let sub_to = (page * PAGE + k * KERNEL_PAGE).min(to);
                             if sub_from < sub_to {
-                                bytes += self.copy(sub_from, sub_to);
+                                to_copy.push((sub_from, sub_to));
                             }
                         }
                     } else {
                         run.get_or_insert(page);
                     }
                 } else if let Some(first) = run.take() {
-                    bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                    let a = (first * PAGE).max(from);
+                    let b = (page * PAGE).min(to);
+                    if a < b {
+                        to_copy.push((a, b));
+                    }
                 }
             }
             if let Some(chunks) = chunks.as_mut() {
@@ -2745,7 +2906,11 @@ impl Shadow {
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            let a = (first * PAGE).max(from);
+            let b = ((last + 1) * PAGE).min(to);
+            if a < b {
+                to_copy.push((a, b));
+            }
         }
         if use_ranged {
             let mut r = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -2753,6 +2918,13 @@ impl Shadow {
             if to - from >= r[1].1 - r[1].0 {
                 r[1] = (from, to, now);
             }
+        }
+        drop(chunks);
+        drop(verified);
+        drop(copied);
+        let mut bytes = 0usize;
+        for (a, b) in to_copy {
+            bytes += self.copy(a, b);
         }
         if marks.is_some() {
             COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
@@ -3310,6 +3482,14 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<Arc<Shado
         return shadow.sparse_on_element(address, element);
     }
     if !shadow.is_direct() {
+        if !sparse_buffers_enabled()
+            && element != 0
+            && (address - shadow.start) % element != 0
+            && let Some(end) = address.checked_add(len.max(1))
+            && let Some(copy) = sparse(address, end)
+        {
+            return copy.sparse_on_element(address, element);
+        }
         return Some(shadow);
     }
     shadow.on_element(address, element).or_else(|| {
@@ -4768,7 +4948,10 @@ impl BufferMap {
     /// copy already exists so inner sub-buffers share an enclosing copy.
     fn containing_prefer_made(&self, address: u64, end: u64) -> Option<(u64, usize)> {
         let last = (address, usize::MAX);
+        let hybrid = !sparse_buffers_enabled() && crate::card::enabled();
+        let min_card = if hybrid { crate::card::min_bytes() } else { u64::MAX };
         let mut first = None;
+        let mut first_cardable = None;
         let mut earlier = self.entries.range(..=last).rev();
         if let Some((k, e)) = earlier.next()
             && e.end >= end
@@ -4777,6 +4960,9 @@ impl BufferMap {
                 return Some(*k);
             }
             first = Some(*k);
+            if hybrid && (e.end - k.0).next_multiple_of(1 << 16) >= min_card {
+                first_cardable = Some(*k);
+            }
         }
         let nearby = end.saturating_sub(SHORT_BUFFER);
         for (k, e) in earlier.take_while(|(k, _)| k.0 >= nearby) {
@@ -4786,6 +4972,12 @@ impl BufferMap {
                 }
                 if e.shadow.is_some() {
                     return Some(*k);
+                }
+                if hybrid
+                    && first_cardable.is_none()
+                    && (e.end - k.0).next_multiple_of(1 << 16) >= min_card
+                {
+                    first_cardable = Some(*k);
                 }
             }
         }
@@ -4805,9 +4997,15 @@ impl BufferMap {
                 if e.shadow.is_some() {
                     return Some(*k);
                 }
+                if hybrid
+                    && first_cardable.is_none()
+                    && (e.end - k.0).next_multiple_of(1 << 16) >= min_card
+                {
+                    first_cardable = Some(*k);
+                }
             }
         }
-        first
+        first_cardable.or(first)
     }
 }
 
@@ -4840,8 +5038,37 @@ impl Default for FindCache {
     }
 }
 
+const REACHING_CACHE_LEN: usize = 1024;
+
+#[derive(Clone)]
+struct ReachingSlot {
+    address: u64,
+    reach: u64,
+    generation: u64,
+    end: Option<u64>,
+    shadow: Weak<Shadow>,
+}
+
+impl Default for ReachingSlot {
+    fn default() -> Self {
+        Self {
+            address: 0,
+            reach: 0,
+            generation: u64::MAX,
+            end: None,
+            shadow: Weak::new(),
+        }
+    }
+}
+
 thread_local! {
     static FIND_CACHE: RefCell<FindCache> = RefCell::new(FindCache::default());
+    static REACHING_CACHE: RefCell<Box<[ReachingSlot]>> = RefCell::new(
+        std::iter::repeat_with(ReachingSlot::default)
+            .take(REACHING_CACHE_LEN)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
 }
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BufferMap> {
@@ -4905,10 +5132,16 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(window) = direct(address, end) {
         return Some(window);
     }
-    if let Some(copy) = sparse(address, end) {
-        return Some(copy);
+    if sparse_buffers_enabled() {
+        if let Some(copy) = sparse(address, end) {
+            return Some(copy);
+        }
+        return cached_lookup(address, len);
     }
-    cached_lookup(address, len)
+    if let Some(shadow) = cached_lookup(address, len) {
+        return Some(shadow);
+    }
+    sparse(address, end)
 }
 
 fn cached_lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -4954,18 +5187,35 @@ fn find_copy(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 fn find_copy_inner(address: u64, len: u64) -> Option<(Arc<Shadow>, bool)> {
     let end = address.checked_add(len.max(1))?;
-    if let Some(copy) = sparse(address, end) {
+    if sparse_buffers_enabled()
+        && let Some(copy) = sparse(address, end)
+    {
         return Some((copy, false));
     }
+    let hybrid = !sparse_buffers_enabled() && crate::card::enabled();
     // Shared read fast path: most lookups hit an already-allocated shadow.
     {
         let map = buffers_read();
-        let Some(key) = map.containing_prefer_made(address, end) else {
-            drop(map);
-            return loose(address, end).map(|s| (s, false));
-        };
-        if let Some(shadow) = map.entries.get(&key).and_then(|e| e.shadow.clone()) {
-            return Some((shadow, true));
+        match map.containing_prefer_made(address, end) {
+            Some(key) => {
+                if let Some(entry) = map.entries.get(&key) {
+                    if let Some(shadow) = &entry.shadow {
+                        return Some((shadow.clone(), true));
+                    }
+                    if hybrid
+                        && (entry.end - key.0).next_multiple_of(1 << 16) < crate::card::min_bytes()
+                    {
+                        drop(map);
+                        if let Some(copy) = sparse(address, end) {
+                            return Some((copy, false));
+                        }
+                    }
+                }
+            }
+            None => {
+                drop(map);
+                return loose(address, end).map(|s| (s, false));
+            }
         }
     }
     let mut map = buffers();
@@ -4974,6 +5224,18 @@ fn find_copy_inner(address: u64, len: u64) -> Option<(Arc<Shadow>, bool)> {
         drop(map);
         return loose(address, end).map(|s| (s, false));
     };
+    let entry_len = map.entries.get(&key)?.end - key.0;
+    let size = entry_len.next_multiple_of(1 << 16);
+    if map.entries.get(&key)?.shadow.is_none()
+        && hybrid
+        && !crate::card::can_place(host()?, size)
+    {
+        drop(map);
+        if let Some(copy) = sparse(address, end) {
+            return Some((copy, false));
+        }
+        map = buffers();
+    }
     let entry = map.entries.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -4995,6 +5257,14 @@ fn find_copy_inner(address: u64, len: u64) -> Option<(Arc<Shadow>, bool)> {
                 (vram, Some(card))
             }
             None => {
+                if hybrid && !cfg!(test) && (end - 1) / CHUNK == address / CHUNK {
+                    drop(map);
+                    crate::host::retire(staging);
+                    if let Some(copy) = sparse(address, end) {
+                        return Some((copy, false));
+                    }
+                    return None;
+                }
                 if len >= 16 << 20 {
                     tracing::info!(
                         start = format_args!("{:#x}", key.0),
@@ -5022,25 +5292,55 @@ fn find_copy_inner(address: u64, len: u64) -> Option<(Arc<Shadow>, bool)> {
 /// the host does not bound): in memory outside buffers, one with at least
 /// `reach` bytes after `address`. A window ending sooner than the data read
 /// through the view is a GPU page fault.
-/// Where the innermost title buffer holding `address` ends, if one does.
-pub(crate) fn buffer_end(address: u64) -> Option<u64> {
-    let end = address.checked_add(1)?;
-    buffers_read().containing(address, end).map(|(_, e)| e.end)
-}
-
-pub(crate) fn find_reaching(address: u64, reach: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn find_reaching_with_end(address: u64, reach: u64) -> Option<(Arc<Shadow>, Option<u64>)> {
+    if address == 0 {
+        return None;
+    }
+    let use_cache = lookup_cache();
+    let idx = (((address >> 4) ^ (address >> 16) ^ reach) as usize) & (REACHING_CACHE_LEN - 1);
+    let generation = if use_cache { buffer_generation() } else { 0 };
+    if use_cache {
+        let hit = REACHING_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let slot = &cache[idx];
+            if slot.generation == generation && slot.address == address && slot.reach == reach {
+                slot.shadow.upgrade().map(|s| (s, slot.end))
+            } else {
+                None
+            }
+        });
+        if hit.is_some() && buffer_generation() == generation {
+            return hit;
+        }
+    }
     // To the end of the innermost buffer holding it: a window ending sooner
     // faults.
     let end = address
         .checked_add(1)
         .and_then(|e| buffers_read().containing(address, e).map(|(_, entry)| entry.end));
-    if let Some(end) = end {
-        return direct(address, end).or_else(|| find_copy(address, 1));
+    let shadow = if let Some(end) = end {
+        direct(address, end).or_else(|| find_copy(address, 1))?
+    } else {
+        let limit = address.checked_add(reach)?;
+        direct(address, limit).or_else(|| loose(address, limit))?
+    };
+    if use_cache && buffer_generation() == generation {
+        REACHING_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache[idx] = ReachingSlot {
+                address,
+                reach,
+                generation,
+                end,
+                shadow: Arc::downgrade(&shadow),
+            };
+        });
     }
-    if let Some(window) = direct(address, address.checked_add(reach)?) {
-        return Some(window);
-    }
-    loose(address, address.checked_add(reach)?)
+    Some((shadow, end))
+}
+
+pub(crate) fn find_reaching(address: u64, reach: u64) -> Option<Arc<Shadow>> {
+    find_reaching_with_end(address, reach).map(|(s, _)| s)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (Grand

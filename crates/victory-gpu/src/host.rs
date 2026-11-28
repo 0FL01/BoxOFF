@@ -128,8 +128,8 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
-static PREP_STAGE_US: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static PREP_STAGE_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 struct Flight {
     number: u64,
@@ -159,6 +159,7 @@ enum Late {
 
 struct Line {
     line: std::collections::VecDeque<Late>,
+    in_hand: Vec<(usize, crate::queue::Written, usize)>,
     written: Vec<(usize, usize)>,
     lists: usize,
     settling: bool,
@@ -170,6 +171,7 @@ impl Line {
     const fn new() -> Self {
         Self {
             line: std::collections::VecDeque::new(),
+            in_hand: Vec::new(),
             written: Vec::new(),
             lists: 0,
             settling: false,
@@ -304,15 +306,13 @@ pub(crate) fn late_met_known(wait: &crate::memwait::Wait) -> bool {
     }
     let end = wait.address.saturating_add(wait.bytes);
     let line = LINE.lock().unwrap_or_else(|e| e.into_inner());
-    if line.line.is_empty() {
+    if line.line.is_empty() && line.in_hand.is_empty() {
         return false;
     }
     for item in line.line.iter().rev() {
         match item {
             Late::Run(f) => {
-                if touches(&f.written_ranges, wait.address, end)
-                    || f.back.iter().any(|(_, r)| touches(r, wait.address, end))
-                {
+                if touches(&f.written_ranges, wait.address, end) {
                     return false;
                 }
             }
@@ -327,6 +327,16 @@ pub(crate) fn late_met_known(wait: &crate::memwait::Wait) -> bool {
                 }
             }
             Late::Signal(..) => {}
+        }
+    }
+    for &(at, what, n) in line.in_hand.iter().rev() {
+        let w_end = at.saturating_add(n);
+        if at < end && w_end > wait.address {
+            return matches!(
+                what,
+                crate::queue::Written::Value(v)
+                    if at == wait.address && n >= wait.bytes && wait.met(v)
+            );
         }
     }
     false
@@ -409,7 +419,14 @@ fn relay_worker() {
                 continue;
             }
             line.settling = true;
-            line.line.drain(..n).collect()
+            let drained: Vec<Late> = line.line.drain(..n).collect();
+            line.in_hand.clear();
+            for item in &drained {
+                if let Late::Write(at, what, bytes) = item {
+                    line.in_hand.push((*at, *what, *bytes));
+                }
+            }
+            drained
         };
         if let Some(Some(host)) = HOST.get() {
             host.relay_land(items, &mut fetch);
@@ -2312,6 +2329,51 @@ impl Host {
     }
 
     fn execute_present(&self, list: &std::sync::Arc<HostList>) -> u64 {
+        #[cfg(feature = "diagnostics")]
+        let each = timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let each = false;
+        if relay() && !each && let Ok(cmd) = list.list.cast::<ID3D12CommandList>() {
+            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            relay_wait(WHY_MOST, |l| l.lists < late_most());
+            let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+            *submitted += 1;
+            // SAFETY: closed present copy command list.
+            unsafe { self.queue.ExecuteCommandLists(&[Some(cmd)]) };
+            crate::awake::sent(&self.device);
+            *submitted += 1;
+            let fence_val = *submitted;
+            // SAFETY: `self.fence` is ours.
+            if let Err(e) = unsafe { self.queue.Signal(&self.fence, fence_val) } {
+                tracing::warn!(error = %e, "host async present not signalled");
+                drop(submitted);
+                self.wait_fence(fence_val);
+                FINISHED.fetch_max(this_submission, Ordering::AcqRel);
+                return this_submission;
+            }
+            list.last_fence.store(fence_val, Ordering::Release);
+            late_threads();
+            let flight = Flight {
+                number: this_submission,
+                fence: fence_val,
+                lists: vec![list.clone()],
+                _early_copies: Vec::new(),
+                _early_list: None,
+                _plans: Vec::new(),
+                back: Vec::new(),
+                late: Vec::new(),
+                late_refresh: Vec::new(),
+                written_ranges: Vec::new(),
+                card_plan: None,
+            };
+            {
+                let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+                line.lists += 1;
+                line.line.push_back(Late::Run(flight));
+            }
+            RELAY_MOVED.notify_one();
+            return this_submission;
+        }
         let r = list.as_ref();
         self.execute_inner(&[r], Some(std::slice::from_ref(list)));
         STARTED.load(Ordering::Acquire)
@@ -2471,45 +2533,17 @@ impl Host {
             for list in runs {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && *len > 0
-                        && !shadow.is_guarded_known()
-                        && !(crate::watch::known_view(*address)
-                            && crate::watch::known_view(
-                                address.saturating_add(*len).saturating_sub(1),
-                            ))
-                    {
-                        spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
+                    if let Step::Refresh(shadow, address, len) = step {
+                        shadow.push_ask_spans(*address, *len, &mut spans);
                     }
                 }
             }
             for plan in &batch.ahead {
                 for (shadow, address, len) in plan.reads.iter() {
-                    if *len > 0
-                        && !shadow.is_guarded_known()
-                        && !(crate::watch::known_view(*address)
-                            && crate::watch::known_view(
-                                address.saturating_add(*len).saturating_sub(1),
-                            ))
-                    {
-                        spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
-                    }
+                    shadow.push_ask_spans(*address, *len, &mut spans);
                 }
             }
-            if spans.len() > 1 {
-                spans.sort_unstable();
-                let mut write = 0usize;
-                for i in 1..spans.len() {
-                    let (k, a, b) = spans[i];
-                    if k == spans[write].0 && a <= spans[write].2.saturating_add(64 << 10) {
-                        spans[write].2 = spans[write].2.max(b);
-                    } else {
-                        write += 1;
-                        spans[write] = (k, a, b);
-                    }
-                }
-                spans.truncate(write + 1);
-            }
+            coalesce_ask_spans(&mut spans);
             spans
         } else {
             Vec::new()
@@ -2622,7 +2656,9 @@ impl Host {
             lists[at] = prelude;
         }
         PREP_STAGE_US[2].fetch_add(dp_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let bl_started = std::time::Instant::now();
         batch.prepare_bindless();
+        PREP_STAGE_US[3].fetch_add(bl_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let late_early_started = std::time::Instant::now();
         if !runs.is_empty() {
             early.take(&mut batch, runs, true);
@@ -2707,7 +2743,7 @@ impl Host {
             } else {
                 (None, None, None)
             };
-        PREP_STAGE_US[3].fetch_add(card_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREP_STAGE_US[4].fetch_add(card_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let prepared = std::time::Instant::now();
         // Each run (prelude and list) is a submission of its own: the host
         // resets the device when one submission runs for about 2 s, and
@@ -5232,32 +5268,10 @@ fn independent_fills(fills: &[Fill]) -> bool {
 /// memory). Returns the threads used.
 fn run_fills(fills: &[Fill], workers: usize) -> usize {
     let jobs = workers.min(fills.len() / FILLS_PER_JOB);
-    if jobs > 1
-        && independent_fills(fills)
-        && let Some(pool) = fill_pool()
-    {
-        let mut chunks = fills.chunks(fills.len().div_ceil(jobs));
-        let mine = chunks.next().unwrap_or_default();
-        let left = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
-        for chunk in chunks {
-            *left.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-            let (chunk, left) = (chunk.to_vec(), left.clone());
-            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
-                // Counted done when dropped: after the share, or while a
-                // panic in it unwinds (the submitting thread waits on it).
-                let _done = ShareDone(left);
-                chunk.into_iter().for_each(Fill::run);
-            });
-            if let Err(std::sync::mpsc::SendError(job)) = pool.send(job) {
-                // No pool thread left: the share is done here.
-                job();
-            }
-        }
-        mine.iter().copied().for_each(Fill::run);
-        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *n > 0 {
-            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-        }
+    if jobs > 1 && independent_fills(fills) {
+        in_parallel(fills, FILLS_PER_JOB, |chunk| {
+            chunk.iter().copied().for_each(Fill::run);
+        });
         jobs
     } else {
         fills.iter().copied().for_each(Fill::run);
@@ -5508,7 +5522,7 @@ unsafe impl Send for Prelude {}
 // SAFETY: only read across worker threads while recording distinct lists' preludes.
 unsafe impl Sync for Prelude {}
 
-const PARALLEL_PRELUDE_BARRIERS: usize = 2048;
+const PARALLEL_PRELUDE_BARRIERS: usize = 64;
 
 fn merge_groups() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -5540,7 +5554,7 @@ fn parallel_preludes(runs: &[&HostList]) -> bool {
 
 fn record_preludes(later: &[LaterPrelude<'_>]) -> Vec<(usize, Option<ID3D12CommandList>)> {
     let barriers: usize = later.iter().map(|(_, _, b)| b.len()).sum();
-    if later.len() < 4 || barriers < PARALLEL_PRELUDE_BARRIERS {
+    if later.len() < 2 || barriers < PARALLEL_PRELUDE_BARRIERS {
         return later
             .iter()
             .map(|(at, list, b)| (*at, list.record_prelude(b)))
@@ -5778,23 +5792,20 @@ impl Batch {
     fn flush(&mut self) {
         self.index.clear();
         let refreshes = std::mem::take(&mut self.refreshes);
-        if !refreshes.is_empty() {
-            let wall = std::time::Instant::now();
-            in_parallel(&refreshes, 2, |chunk| {
-                for (shadow, spans) in chunk {
-                    update_spans_inner(shadow, spans.as_slice(), false);
-                }
-            });
-            PREPARING[0].fetch_add(wall.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
         let pieces = std::mem::take(&mut self.pieces);
-        if pieces.is_empty() {
+        if refreshes.is_empty() && pieces.is_empty() {
             return;
         }
-        let pieces_vec: Vec<(std::sync::Arc<crate::shadow::Shadow>, Spans)> =
-            pieces.into_values().collect();
         let wall = std::time::Instant::now();
-        in_parallel(&pieces_vec, 1, |chunk| {
+        let mut jobs: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> =
+            Vec::with_capacity(refreshes.len() + pieces.len() * 4);
+        for (s, spans) in refreshes {
+            push_split_jobs(&mut jobs, s, spans.as_slice());
+        }
+        for (_, (s, spans)) in pieces {
+            push_split_jobs(&mut jobs, s, spans.as_slice());
+        }
+        in_parallel(&jobs, 1, |chunk| {
             for (s, spans) in chunk {
                 update_spans_inner(s, spans.as_slice(), false);
             }
@@ -5813,10 +5824,20 @@ impl Batch {
             let (reads, all) = plan.copy_constants();
             if !reads.is_empty() {
                 let started = std::time::Instant::now();
-                let mut grouped: Vec<(
-                    &std::sync::Arc<crate::shadow::Shadow>,
-                    Vec<(usize, usize)>,
-                )> = Vec::new();
+                if crate::watch::ask_once_enabled() {
+                    let mut ask_spans = Vec::new();
+                    for &(ref shadow, address, len) in reads {
+                        shadow.push_ask_spans(address, len, &mut ask_spans);
+                    }
+                    coalesce_ask_spans(&mut ask_spans);
+                    if !ask_spans.is_empty() {
+                        crate::watch::ask_once_more(&ask_spans);
+                    }
+                }
+                let mut grouped: crate::fx::Map<
+                    usize,
+                    (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>),
+                > = crate::fx::Map::default();
                 for &(ref shadow, address, len) in reads {
                     if len == 0 {
                         continue;
@@ -5828,20 +5849,22 @@ impl Batch {
                         add(C::Refreshes, 1);
                         add(C::RefreshBytes, len as u64);
                     }
-                    if let Some((_, spans)) = grouped
-                        .iter_mut()
-                        .find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
-                    {
-                        spans.push((address, end));
-                    } else {
-                        grouped.push((shadow, vec![(address, end)]));
+                    let key = shadow.root_key();
+                    match grouped.get_mut(&key) {
+                        Some((_, spans)) => spans.push((address, end)),
+                        None => {
+                            grouped.insert(key, (shadow.clone(), vec![(address, end)]));
+                        }
                     }
                 }
-                for (_, spans) in &mut grouped {
-                    join_ranges(spans, std::iter::empty());
+                let mut jobs: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> =
+                    Vec::with_capacity(grouped.len() * 2);
+                for (_, (shadow, mut spans)) in grouped {
+                    join_ranges(&mut spans, std::iter::empty());
+                    push_split_jobs(&mut jobs, shadow, &spans);
                 }
                 let copied = std::sync::atomic::AtomicU64::new(0);
-                in_parallel(&grouped, 2, |chunk| {
+                in_parallel(&jobs, 1, |chunk| {
                     for (shadow, spans) in chunk {
                         let n = shadow.update_spans(spans, all);
                         copied.fetch_add(n as u64, Ordering::Relaxed);
@@ -5862,23 +5885,6 @@ impl Batch {
             let Some(plan) = plan else {
                 continue;
             };
-            if crate::watch::ask_once_enabled() && !plan.reads.is_empty() {
-                let mut spans = Vec::with_capacity(plan.reads.len());
-                for (shadow, address, len) in plan.reads.iter() {
-                    if *len > 0
-                        && !shadow.is_guarded_known()
-                        && !(crate::watch::known_view(*address)
-                            && crate::watch::known_view(
-                                address.saturating_add(*len).saturating_sub(1),
-                            ))
-                    {
-                        spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
-                    }
-                }
-                if !spans.is_empty() {
-                    crate::watch::ask_once_more(&spans);
-                }
-            }
             copy(&plan);
             // shortcut: what shaders write through directly indexed slots into
             // copied memory stays in the copy (title memory used in place
@@ -6272,6 +6278,69 @@ fn in_wide<R>(f: impl FnOnce() -> R) -> R {
     IN_WIDE.with(|n| n.set(n.get() + 1));
     let _unmark = Unmark;
     f()
+}
+
+fn push_split_jobs(
+    jobs: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    spans: &[(usize, usize)],
+) {
+    const PAGE: usize = 64 << 10;
+    const SPLIT_BYTES: usize = 2 << 20;
+    let mut cur: Vec<(usize, usize)> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for &(from, to) in spans {
+        if from >= to {
+            continue;
+        }
+        if !cur.is_empty()
+            && (cur.last().unwrap().1 - 1) / PAGE < from / PAGE
+            && cur_bytes >= SPLIT_BYTES
+        {
+            jobs.push((shadow.clone(), std::mem::take(&mut cur)));
+            cur_bytes = 0;
+        }
+        let mut at = from;
+        while to - at > SPLIT_BYTES {
+            let mut cut = (at + SPLIT_BYTES) & !(SPLIT_BYTES - 1);
+            if cut <= at {
+                cut = (at + SPLIT_BYTES) & !(PAGE - 1);
+            }
+            if cut <= at || cut >= to {
+                break;
+            }
+            if !cur.is_empty() && (cur.last().unwrap().1 - 1) / PAGE < at / PAGE {
+                jobs.push((shadow.clone(), std::mem::take(&mut cur)));
+            }
+            cur.push((at, cut));
+            jobs.push((shadow.clone(), std::mem::take(&mut cur)));
+            cur_bytes = 0;
+            at = cut;
+        }
+        cur.push((at, to));
+        cur_bytes += to - at;
+    }
+    if !cur.is_empty() {
+        jobs.push((shadow, cur));
+    }
+}
+
+fn coalesce_ask_spans(spans: &mut Vec<(usize, usize, usize)>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..spans.len() {
+        let (k, a, b) = spans[i];
+        if k == spans[write].0 && a <= spans[write].2.saturating_add(64 << 10) {
+            spans[write].2 = spans[write].2.max(b);
+        } else {
+            write += 1;
+            spans[write] = (k, a, b);
+        }
+    }
+    spans.truncate(write + 1);
 }
 
 /// Runs `f` on pieces of `list`, of `least` items or more, on a persistent worker pool.
@@ -7122,11 +7191,11 @@ impl Meter {
                 );
             }
             {
-                let [p_ask, p_uw, p_dp, p_card] = [0, 1, 2, 3].map(|i| {
+                let [p_ask, p_uw, p_dp, p_bl, p_card] = [0, 1, 2, 3, 4].map(|i| {
                     PREP_STAGE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / beside_frames
                 });
                 tracing::info!(
-                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, card {p_card:.1} ms"
+                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms"
                 );
             }
             #[cfg(feature = "diagnostics")]
@@ -8690,6 +8759,7 @@ impl Host {
         }
         let idle = {
             let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+            line.in_hand.clear();
             line.landed.extend(landed_lists);
             line.written.clear();
             let mut lists = 0usize;
@@ -8709,7 +8779,8 @@ impl Host {
             line.poke = true;
             line.line.is_empty()
         };
-        LINE_MOVED.notify_all();
+        crate::timeline::wake();
+        LINE_MOVED.notify_one();
         LINE_LANDED.notify_all();
         if idle {
             crate::marks::clear_if_idle();
@@ -8739,15 +8810,16 @@ impl Host {
         if fetch.is_none() {
             // SAFETY: plain D3D12 fetch queue/allocator/list/fence/event setup.
             let built = unsafe {
-                let allocator: Option<ID3D12CommandAllocator> = self
-                    .device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .ok();
+                let kind = if relay_copy() {
+                    D3D12_COMMAND_LIST_TYPE_COPY
+                } else {
+                    D3D12_COMMAND_LIST_TYPE_DIRECT
+                };
+                let allocator: Option<ID3D12CommandAllocator> =
+                    self.device.CreateCommandAllocator(kind).ok();
                 let list: Option<ID3D12GraphicsCommandList> = allocator.as_ref().and_then(|a| {
-                    let l: ID3D12GraphicsCommandList = self
-                        .device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, None)
-                        .ok()?;
+                    let l: ID3D12GraphicsCommandList =
+                        self.device.CreateCommandList(0, kind, a, None).ok()?;
                     l.Close().ok()?;
                     Some(l)
                 });

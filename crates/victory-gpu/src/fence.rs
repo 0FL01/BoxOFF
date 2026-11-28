@@ -201,7 +201,11 @@ fn set(this: This, value: u64) {
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     if crate::timeline::held() {
-        crate::timeline::pump();
+        if crate::timeline::submit_off_thread() {
+            crate::timeline::wake();
+        } else {
+            crate::timeline::pump();
+        }
     }
     S_OK
 }

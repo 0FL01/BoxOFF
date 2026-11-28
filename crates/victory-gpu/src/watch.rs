@@ -259,6 +259,9 @@ fn journal_record_and_read_marked(
             let mut j = JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
             for &(page, mask) in pages {
                 let before = j.insert(page, now).unwrap_or(0);
+                if before != now {
+                    bump_region_epochs(page * PAGE, (page + 1) * PAGE);
+                }
                 if track_sub {
                     prevs.push((page, before, mask));
                 }
@@ -292,6 +295,9 @@ fn journal_record_and_read_marked(
             while i < pages.len() && (pages[i].0 >> JOURNAL_PAGE_STRIPE_SHIFT) == stripe {
                 let (page, mask) = pages[i];
                 let before = j.insert(page, now).unwrap_or(0);
+                if before != now {
+                    bump_region_epochs(page * PAGE, (page + 1) * PAGE);
+                }
                 if track_sub {
                     prevs.push((page, before, mask));
                 }
@@ -355,6 +361,7 @@ fn journal_record_range(first: usize, last: usize, now: u64) {
                 j.insert(page, now);
             }
         }
+        bump_region_epochs(lo * PAGE, hi * PAGE);
         if clear_sub {
             let mut sub = SUB_JOURNALS[shard]
                 .write()
@@ -731,6 +738,21 @@ pub(crate) fn ask_once_end() {
             .ranges
             .clear();
     }
+}
+
+/// Returns `Some(asked)` if `[start, end)` is completely covered by the active
+/// submission-wide [`ask_once`] window, without reading journal entries.
+pub(crate) fn ahead_covers(start: usize, end: usize) -> Option<u64> {
+    if !AHEAD_ACTIVE.load(Ordering::Acquire) || start >= end {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
+        return None;
+    }
+    let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+    let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
+    (idx > 0 && ahead.ranges[idx - 1].1 >= last).then_some(ahead.asked)
 }
 
 /// If `[start, end)` is covered by the active [`ask_once`] window, returns
