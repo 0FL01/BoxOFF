@@ -65,9 +65,9 @@ pub(crate) struct Shader {
     /// or serves rays that do not run ([`idle_without_rays`]).
     #[cfg(windows)]
     hair: bool,
-    /// Its result gets the least indirect light ([`crate::ambient`]).
+    /// Its role for the indirect-light / reflection stand-in (`crate::ambient`).
     #[cfg(windows)]
-    pub(crate) resolves_light: bool,
+    pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -199,9 +199,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         #[cfg(windows)]
         hair: hair_strands(bytes) || idle_without_rays(bytes),
         #[cfg(windows)]
-        resolves_light: bytes
-            .windows(crate::ambient::PROGRAM.len())
-            .any(|w| w == crate::ambient::PROGRAM),
+        ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
         #[cfg(windows)]
         translated: OnceLock::new(),
     });
@@ -388,7 +386,7 @@ impl Shader {
             hash: source.hash.clone(),
             container: source.container.clone(),
             hair: source.hair,
-            resolves_light: source.resolves_light,
+            ambient: source.ambient,
             translated: cell,
         })
     }

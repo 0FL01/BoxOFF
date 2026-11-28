@@ -717,57 +717,275 @@ impl State {
         Some(heap.memory())
     }
 
-    /// After a dispatch of `p`: the least indirect light, if it is the
-    /// program that resolves that.
-    fn ambient(&self, list: &HostList, p: &crate::pipeline::host::HostPipeline) -> bool {
-        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light) else {
+    /// The stand-in for the indirect light and reflections after a dispatch of `p`
+    /// (`crate::ambient`). Whether it recorded anything.
+    fn ambient(
+        &self,
+        list: &HostList,
+        p: &crate::pipeline::host::HostPipeline,
+        role: crate::ambient::Role,
+    ) -> bool {
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views,
+        };
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
-        let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
-            let u = stage.translated().used.iter().find(|u| {
+        let layer = match role {
+            Role::Miss => t
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Constants)
+                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                    Some(Root::Constants(c)) => c.first().copied(),
+                    _ => None,
+                })
+                .unwrap_or(u32::MAX),
+            _ => 0,
+        };
+        let alpha_too =
+            !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
+        let Some(heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
                 u.kind == kind
                     && u.root == RootType::Table
                     && (u.slot, u.table_offset_dwords) == (slot, offset)
             })?;
-            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
-            crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let start = match self.made.iter().find(|m| m.0 == slot) {
+                Some(m) => m.1,
+                None => self.user_value(true, slot, RootType::Table, 0),
+            };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
-        #[cfg(feature = "diagnostics")]
-        {
-            static LISTED: std::sync::Once = std::sync::Once::new();
-            LISTED.call_once(|| {
-                for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table) {
-                    let r = match view(u.kind, (u.slot, u.table_offset_dwords)) {
-                        Some(View::Shader(r, _)) | Some(View::Unordered(r, ..)) => r,
-                        _ => continue,
-                    };
-                    let Some(t) = crate::resource::host_resource(r as This) else { continue };
-                    // SAFETY: a live resource.
-                    let d = unsafe { t.GetDesc() };
-                    tracing::info!(
-                        kind = ?u.kind, slot = u.slot, offset = u.table_offset_dwords,
-                        format = d.Format.0, width = d.Width, height = d.Height,
-                        depth = d.DepthOrArraySize, flags = d.Flags.0,
-                        "the light resolve reads"
-                    );
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Miss => MISS_LIGHT,
+        };
+        fn stencil_view(view: Option<View>) -> bool {
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
                 }
-            });
+                _ => false,
+            }
         }
-        let light = match view(ResourceType::Uav, crate::ambient::LIGHT) {
-            Some(View::Unordered(r, ..)) => r,
-            _ => 0,
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
         };
-        if light == 0 {
-            once!("no ambient light: other tables");
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R24G8_TYPELESS,
+                DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| {
+                    kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords))
+                })
+                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(desc, _)| fits(desc))
+        };
+        let image = match role {
+            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            _ => entry(ResourceType::Uav, at),
+        };
+        let usual_depth = |at: (u8, u32)| {
+            if stencil_at(at) {
+                None
+            } else {
+                entry(ResourceType::Srv, at)
+            }
+        };
+        let depth = match role {
+            Role::Resolve => usual_depth(DEPTH).or_else(|| {
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                scan(ResourceType::Srv, &|d| {
+                    depth_like(d) && size == Some((d.Width, d.Height))
+                })
+            }),
+            Role::Miss => usual_depth(MISS_DEPTH)
+                .filter(|(d, _)| {
+                    image.as_ref().is_some_and(|(i, _)| {
+                        d.Width.abs_diff(i.Width * 2) <= 1
+                            && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
+                    })
+                })
+                .or_else(|| {
+                    let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                    scan(ResourceType::Srv, &|d| {
+                        use windows::Win32::Graphics::Dxgi::Common::{
+                            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+                        };
+                        depth_like(d)
+                            && matches!(
+                                d.Format,
+                                DXGI_FORMAT_R32_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT
+                                    | DXGI_FORMAT_R32G8X24_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                            )
+                            && half.is_some_and(|(w, h)| {
+                                d.Width.abs_diff(w * 2) <= 1
+                                    && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                            })
+                    })
+                })
+                .or_else(|| {
+                    use windows::Win32::Graphics::Dxgi::Common::{
+                        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+                    };
+                    let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                    let Some(Root::Table(table)) = self.roots_ref(true).first() else {
+                        return None;
+                    };
+                    let start = match self.made.iter().find(|m| m.0 == 0) {
+                        Some(m) => m.1,
+                        None => self.user_value(true, 0, RootType::Table, 0),
+                    };
+                    let mut plain = None;
+                    for offset in (0..1600u32).step_by(8) {
+                        let Some(view) =
+                            crate::descriptor::view(table + u64::from(offset) * 4)
+                        else {
+                            continue;
+                        };
+                        if stencil_view(Some(view.clone())) {
+                            continue;
+                        }
+                        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                        let View::Shader(resource, _) = view else {
+                            continue;
+                        };
+                        let Some(host) = crate::resource::host_resource(resource as This) else {
+                            continue;
+                        };
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.Width.abs_diff(w * 2) <= 1
+                            && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+                        if !fits {
+                            continue;
+                        }
+                        let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                        match d.Format {
+                            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                                return Some(found);
+                            }
+                            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT
+                                if plain.is_none() =>
+                            {
+                                plain = Some(found);
+                            }
+                            _ => {}
+                        }
+                    }
+                    plain
+                }),
+            Role::Radiance | Role::Air => image,
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
+        };
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let sizes = match role {
+            Role::Miss => {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+                    DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                matches!(
+                    seen.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_R32_FLOAT
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                ) && seen.Width >= of.Width
+                    && seen.Height >= of.Height
+                    && seen.Width <= of.Width * 4
+            }
+            _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        };
+        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
             return false;
         }
-        let depth = match view(ResourceType::Srv, crate::ambient::DEPTH) {
-            Some(View::Shader(r, _)) => Some(r as This),
-            _ => None,
-        };
-        crate::ambient::raise(list, light as This, depth)
+        let ran = crate::ambient::after(
+            list,
+            role,
+            &Views {
+                image,
+                depth,
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+                depth_size: [seen.Width as u32, seen.Height],
+            },
+        );
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// The bound heap holding `handle`.
@@ -1171,7 +1389,11 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         // Depth textures it wrote as images get what it wrote; then the
         // title's state goes back on the list.
-        let lit = self.ambient(list, p);
+        let lit = p
+            .stages
+            .first()
+            .and_then(|s| s.shader.ambient)
+            .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role));
         if crate::twin::resolve(list) | lit {
             self.host_state_lost(list);
         }
@@ -2208,7 +2430,13 @@ impl State {
             list.count_dispatch();
             list.count_work();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
-            if crate::twin::resolve(list) {
+            let lit = p
+                .stages
+                .first()
+                .and_then(|s| s.shader.ambient)
+                .filter(|&role| role == crate::ambient::Role::Miss)
+                .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role));
+            if crate::twin::resolve(list) | lit {
                 self.host_state_lost(list);
             }
         } else {

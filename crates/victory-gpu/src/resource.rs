@@ -1194,8 +1194,9 @@ fn over_cap(d: &ResourceDesc) -> u32 {
         return 0;
     }
     let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..70 => 1024,
-        70..85 => 512,
+        0..85 => 2048,
+        85..92 => 1024,
+        92..96 => 512,
         _ => 256,
     });
     const TEXTURE2D: u32 = 3;
