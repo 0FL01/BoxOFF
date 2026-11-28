@@ -44,10 +44,20 @@ pub(crate) enum C {
     CallWaitUs,
 }
 const COUNTERS: usize = 25;
-static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+const BANKS: usize = 32;
+
+#[repr(align(64))]
+struct Bank([AtomicU64; COUNTERS]);
+
+static COUNT: [Bank; BANKS] = [const { Bank([const { AtomicU64::new(0) }; COUNTERS]) }; BANKS];
+static NEXT_BANK: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static BANK: usize = (NEXT_BANK.fetch_add(1, Relaxed) as usize) % BANKS;
+}
 
 pub(crate) fn add(c: C, n: u64) {
-    COUNT[c as usize].fetch_add(n, Relaxed);
+    BANK.with(|&bank| COUNT[bank].0[c as usize].fetch_add(n, Relaxed));
 }
 
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
@@ -96,10 +106,13 @@ pub(crate) fn log(frames: f64) {
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
-    let c: Vec<f64> = COUNT
-        .iter()
-        .map(|a| a.swap(0, Relaxed) as f64 / frames)
-        .collect();
+    let mut totals = [0u64; COUNTERS];
+    for bank in &COUNT {
+        for (i, a) in bank.0.iter().enumerate() {
+            totals[i] += a.swap(0, Relaxed);
+        }
+    }
+    let c: Vec<f64> = totals.iter().map(|&v| v as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(

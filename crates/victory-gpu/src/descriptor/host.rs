@@ -1497,6 +1497,109 @@ impl HostHeap {
         }
     }
 
+    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let Some(host) = host() else { return };
+        // SAFETY: `to` is in `self.heap` and `from` is in this thread's `ListViews` heap.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                1,
+                self.cpu(to),
+                from,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+
+    /// Copies or builds dynamic slot `index` from `LIST_VIEWS` for `recording`.
+    /// Returns `None` for sampler heaps, `View::Constant` (uses `port_cbv`/scratch),
+    /// full `ListViews`, or views `make()` refuses (falls back to `make_at`/`make_null_kind`).
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+    ) -> Option<Listed> {
+        if self.sampler {
+            return None;
+        }
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(ListViews::new()?);
+            }
+            let views = views.as_mut()?;
+            if views.recording != recording {
+                views.recording = recording;
+                views.made.clear();
+            }
+            if !views.made.contains_key(&words) {
+                let view = super::view_at(words[1], words[2])?;
+                let at = views.made.len() as u32;
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                    return None;
+                }
+                let slot = views.slot(at);
+                let kept = make(&view, slot)?;
+                let texture = if kept.is_some() {
+                    match &view {
+                        View::Shader(r, _) | View::Unordered(r, _, _) => {
+                            crate::resource::host_copy(*r as crate::object::This)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let stride = view_stride(&view);
+                let count = view_count(&view);
+                let address = buffer_range(&view).map_or(0, |(a, _)| a);
+                let is_buffer = view.is_buffer();
+                let listed = Listed {
+                    kind: list_view_kind(&view),
+                    ready_epoch: 0,
+                };
+                views.made.insert(
+                    words,
+                    ListView {
+                        view,
+                        at,
+                        stride,
+                        count,
+                        address,
+                        is_buffer,
+                        kept,
+                        texture,
+                        listed,
+                    },
+                );
+            } else if crate::shadow::has_gone() {
+                let gone = views.made.get(&words).is_some_and(|m| {
+                    m.is_buffer && m.kept.as_ref().is_some_and(crate::shadow::gone)
+                });
+                if gone {
+                    let at = views.made[&words].at;
+                    let slot = views.slot(at);
+                    let view = views.made[&words].view.clone();
+                    let Some(kept) = make(&view, slot) else {
+                        views.made.remove(&words);
+                        return None;
+                    };
+                    let made = views.made.get_mut(&words)?;
+                    made.kept = kept;
+                    made.stride = view_stride(&made.view);
+                    made.count = view_count(&made.view);
+                    made.address = buffer_range(&made.view).map_or(0, |(a, _)| a);
+                    made.listed.ready_epoch = 0;
+                }
+            }
+            let made = views.made.get(&words)?;
+            self.copy_from(index, views.slot(made.at));
+            self.keep_owner_ref(index, made.kept.as_ref(), made.texture.clone());
+            self.set_slot_meta(index, made.stride, made.count, made.address);
+            Some(made.listed)
+        })
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
@@ -5700,4 +5803,108 @@ impl Taken {
         }
         total
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Listed {
+    pub(crate) kind: Option<victory_shader::ResourceType>,
+    pub(crate) ready_epoch: u64,
+}
+
+struct ListView {
+    view: View,
+    at: u32,
+    stride: u32,
+    count: u32,
+    address: u64,
+    is_buffer: bool,
+    kept: Kept,
+    texture: Option<Arc<crate::resource::HostTexture>>,
+    listed: Listed,
+}
+
+struct ListViews {
+    recording: u64,
+    heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+    made: std::collections::HashMap<
+        [u32; 3],
+        ListView,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+}
+
+impl ListViews {
+    const SLOTS: u32 = 8192;
+
+    fn new() -> Option<Self> {
+        let host = host()?;
+        // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(Self {
+                recording: 0,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+            })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < Self::SLOTS);
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start + i as usize * self.step,
+        }
+    }
+}
+
+thread_local! {
+    static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn list_view_kind(view: &View) -> Option<victory_shader::ResourceType> {
+    match view {
+        View::Shader(..) | View::Placed(false, ..) => Some(victory_shader::ResourceType::Srv),
+        View::Unordered(..) | View::Placed(true, ..) => Some(victory_shader::ResourceType::Uav),
+        _ => None,
+    }
+}
+
+pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+    LIST_VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        views.made.get(&words).map(|m| m.view.clone())
+    })
+}
+
+pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+    LIST_VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
+            && let Some(made) = views.made.get_mut(&words)
+        {
+            made.listed = listed;
+        }
+    });
+}
+
+pub(crate) fn list_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS").is_none_or(|v| v != "0"))
 }

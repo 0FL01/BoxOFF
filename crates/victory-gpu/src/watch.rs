@@ -443,7 +443,7 @@ fn lock_write_watch(start: usize, end: usize) -> WwGuard {
 /// Whether `start` lies inside a block the guards already hold (read-only
 /// or a known unmapped hole): asking `GetWriteWatch` on mapped view memory
 /// always fails, so callers skip the lock and kernel syscall.
-fn known_view(start: usize) -> bool {
+pub(crate) fn known_view(start: usize) -> bool {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask = *ASK.get_or_init(|| {
         ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
@@ -480,10 +480,10 @@ pub(crate) fn writes_direct(start: usize, end: usize) -> Option<(u64, Vec<(usize
     writes_marked_inner(start, end, false, None, false)
 }
 
-/// Whether submission-level `GetWriteWatch` coalescing is enabled (`VICTORY_ASK_ONCE=1`).
+/// Whether submission-level `GetWriteWatch` coalescing is enabled (`VICTORY_ASK_ONCE=0` off; default ON).
 pub(crate) fn ask_once_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
 struct Ahead {
@@ -554,73 +554,107 @@ fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16
     Some(pages)
 }
 
-/// Coalesces write-watch queries across a submission's `(root_key, start, end)`
+fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
+    if intervals.is_empty() {
+        return;
+    }
+    intervals.sort_unstable_by_key(|&(a, _)| a);
+    let mut write = 0;
+    for i in 1..intervals.len() {
+        let (first, last) = intervals[i];
+        if first <= intervals[write].1 {
+            intervals[write].1 = intervals[write].1.max(last);
+        } else {
+            write += 1;
+            intervals[write] = (first, last);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
+    if pieces.is_empty() {
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if first >= last {
+        return;
+    }
+    let ww = lock_write_watch(first * PAGE, last * PAGE);
+    if let Some(pages) = query_write_watch_locked(first, last) {
+        let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        if !pages.is_empty() {
+            let _ = journal_record_and_read_marked(&pages, step_now, first, last, true, None);
+        }
+        drop(ww);
+        covered.push((first, last));
+        return;
+    }
+    drop(ww);
+    if pieces.len() == 1 {
+        return;
+    }
+    let mid = pieces.len() / 2;
+    ask_run(&pieces[..mid], covered);
+    ask_run(&pieces[mid..], covered);
+}
+
+fn ask_runs(mut page_spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    merge_page_intervals(&mut page_spans);
+    const AHEAD_GAP: usize = (8 << 20) / PAGE;
+    const AHEAD_MAX: usize = (1 << 30) / PAGE;
+    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(page_spans.len());
+    let mut g_start = 0;
+    while g_start < page_spans.len() {
+        let g_first = page_spans[g_start].0;
+        let mut g_last = page_spans[g_start].1;
+        let mut g_end = g_start + 1;
+        while g_end < page_spans.len() {
+            let (first, last) = page_spans[g_end];
+            if first <= g_last.saturating_add(AHEAD_GAP)
+                && last.saturating_sub(g_first) <= AHEAD_MAX
+            {
+                g_last = g_last.max(last);
+                g_end += 1;
+            } else {
+                break;
+            }
+        }
+        ask_run(&page_spans[g_start..g_end], &mut covered);
+        g_start = g_end;
+    }
+    covered
+}
+
+/// Coalesces write-watch queries across a submission's `(_, start, end)`
 /// buffer spans into sorted intervals queried once up front (`VICTORY_ASK_ONCE=1`).
 pub(crate) fn ask_once(spans: &[(usize, usize, usize)]) {
     if !ask_once_enabled() {
         return;
     }
     ask_once_end();
-    let mut page_spans: Vec<(usize, usize, usize)> = spans
+    let page_spans: Vec<(usize, usize)> = spans
         .iter()
         .filter(|&&(_, start, end)| start < end && !known_view(start))
-        .map(|&(root, start, end)| (root, start / PAGE, end.div_ceil(PAGE)))
+        .map(|&(_, start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if page_spans.is_empty() {
         return;
     }
-    page_spans.sort_unstable_by_key(|&(root, first, _)| (root, first));
-    // Merge overlapping/nearby page spans only within the same `Shadow` allocation
-    // (`root_key`) because `GetWriteWatch` fails across separate allocations.
-    const MAX_GAP_PAGES: usize = 64; // 4 MiB
-    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(page_spans.len().min(512));
-    let (mut cur_root, mut cur_first, mut cur_last) = page_spans[0];
-    for &(root, first, last) in &page_spans[1..] {
-        if root == cur_root && first <= cur_last.saturating_add(MAX_GAP_PAGES) {
-            cur_last = cur_last.max(last);
-        } else {
-            coalesced.push((cur_first, cur_last));
-            cur_root = root;
-            cur_first = first;
-            cur_last = last;
-        }
-    }
-    coalesced.push((cur_first, cur_last));
-
-    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(coalesced.len());
-    for (first, last) in coalesced {
-        let ww = lock_write_watch(first * PAGE, last * PAGE);
-        if let Some(pages) = query_write_watch_locked(first, last) {
-            let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-            if !pages.is_empty() {
-                let _ = journal_record_and_read_marked(&pages, step_now, first, last, true, None);
-            }
-            covered.push((first, last));
-        }
-        drop(ww);
-    }
+    let mut covered = ask_runs(page_spans);
     if covered.is_empty() {
         return;
     }
-    covered.sort_unstable_by_key(|&(a, _)| a);
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
-    for (first, last) in covered {
-        if let Some((_, cur_last)) = merged.last_mut()
-            && first <= *cur_last
-        {
-            *cur_last = (*cur_last).max(last);
-        } else {
-            merged.push((first, last));
-        }
-    }
+    merge_page_intervals(&mut covered);
     let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
-    ahead.ranges = merged;
+    ahead.ranges = covered;
     ahead.asked = final_now;
     AHEAD_ACTIVE.store(true, Ordering::Release);
 }
 
-/// Extends an active [`ask_once`] submission window with additional `(root_key, start, end)`
+/// Extends an active [`ask_once`] submission window with additional `(_, start, end)`
 /// spans (e.g. bindless `BindlessPlan::reads`) not yet covered by `AHEAD`.
 pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
     if !ask_once_enabled() || spans.is_empty() {
@@ -630,11 +664,11 @@ pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
         ask_once(spans);
         return;
     }
-    let uncovered: Vec<(usize, usize, usize)> = {
+    let uncovered: Vec<(usize, usize)> = {
         let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
         spans
             .iter()
-            .filter_map(|&(root, start, end)| {
+            .filter_map(|&(_, start, end)| {
                 if start >= end || known_view(start) {
                     return None;
                 }
@@ -643,60 +677,21 @@ pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
                 if idx > 0 && ahead.ranges[idx - 1].1 >= last {
                     return None;
                 }
-                Some((root, first, last))
+                Some((first, last))
             })
             .collect()
     };
     if uncovered.is_empty() {
         return;
     }
-    let mut page_spans = uncovered;
-    page_spans.sort_unstable_by_key(|&(root, first, _)| (root, first));
-    const MAX_GAP_PAGES: usize = 64; // 4 MiB
-    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(page_spans.len().min(256));
-    let (mut cur_root, mut cur_first, mut cur_last) = page_spans[0];
-    for &(root, first, last) in &page_spans[1..] {
-        if root == cur_root && first <= cur_last.saturating_add(MAX_GAP_PAGES) {
-            cur_last = cur_last.max(last);
-        } else {
-            coalesced.push((cur_first, cur_last));
-            cur_root = root;
-            cur_first = first;
-            cur_last = last;
-        }
-    }
-    coalesced.push((cur_first, cur_last));
-
-    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(coalesced.len());
-    for (first, last) in coalesced {
-        let ww = lock_write_watch(first * PAGE, last * PAGE);
-        if let Some(pages) = query_write_watch_locked(first, last) {
-            let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-            if !pages.is_empty() {
-                let _ = journal_record_and_read_marked(&pages, step_now, first, last, true, None);
-            }
-            covered.push((first, last));
-        }
-        drop(ww);
-    }
+    let covered = ask_runs(uncovered);
     if covered.is_empty() {
         return;
     }
     let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
     ahead.ranges.extend(covered);
-    ahead.ranges.sort_unstable_by_key(|&(a, _)| a);
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ahead.ranges.len());
-    for (first, last) in ahead.ranges.drain(..) {
-        if let Some((_, cur_last)) = merged.last_mut()
-            && first <= *cur_last
-        {
-            *cur_last = (*cur_last).max(last);
-        } else {
-            merged.push((first, last));
-        }
-    }
-    ahead.ranges = merged;
+    merge_page_intervals(&mut ahead.ranges);
     ahead.asked = ahead.asked.max(final_now);
 }
 
@@ -792,18 +787,12 @@ pub(crate) fn writes_guarded_marked(
 ) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
     if light_refresh() && PUBLISHED.all(bfirst, blast) {
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::Watches, 1);
-            add(C::WatchUs, started.elapsed().as_micros() as u64);
-        }
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
         return Some((now, journal_read_range_marked(first, last, marks)));
     }
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     let guarded = guard(first * PAGE, last * PAGE)?;
     #[cfg(feature = "diagnostics")]
     {

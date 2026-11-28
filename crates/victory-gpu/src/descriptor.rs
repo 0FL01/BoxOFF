@@ -1106,7 +1106,7 @@ fn stale_views(entries: &[(u32, (u32, u32))]) -> Vec<(u32, (u32, u32))> {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(super) fn view_at(i: u32, generation: u32) -> Option<View> {
     VIEWS.view_at(i, generation)
 }
 
@@ -1129,6 +1129,16 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+/// Raw `[tag, i, generation]` words recorded at `handle`, if valid (`VIEW_TAG`).
+pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (words[0] == VIEW_TAG).then_some(words)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1675,7 +1685,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_fresh_table_holds_the_half_views_past_its_range_starts() {
-        use crate::pipeline::host::TableLayout;
+        use crate::draw::TablePlan;
         use victory_shader::{ResourceType, RootType, UsedResource};
         let Some(device) = crate::host::host() else {
             return; // no host GPU
@@ -1721,10 +1731,14 @@ mod tests {
             slot: 1,
         };
         let used = [range];
-        let layouts = TableLayout::build(&used);
-        assert!(state.tables(&list, &used, &layouts, &[(1, 8)], true, &[]));
-        let offset = state
-            .dynamic_table_offset(1)
+        let plan = TablePlan::new(&used, &[(1, 8)]);
+        let made = state
+            .tables(&list, &plan, true, &[])
+            .expect("fresh table made");
+        let offset = made
+            .iter()
+            .find(|&&(s, _)| s == 1)
+            .map(|&(_, off)| off)
             .expect("dynamic table offset for slot 1");
         let next = host_heap.dynamic(1).expect("a dynamic slot");
         host_heap.release(next, 1);

@@ -232,6 +232,11 @@ pub(crate) fn note(resource: This, words: Option<&[u32; 10]>) {
     });
 }
 
+/// Whether any depth-stencil twin was written since the last [`resolve`].
+pub(crate) fn any_written() -> bool {
+    WRITTEN.with(|w| !w.borrow().is_empty())
+}
+
 /// After a dispatch: copies the twins it wrote into their depth textures.
 /// True if anything was recorded (the list's pipeline, root signatures,
 /// heaps, targets, viewports and scissors then need setting again).

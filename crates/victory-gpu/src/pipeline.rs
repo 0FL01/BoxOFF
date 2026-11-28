@@ -228,6 +228,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    pub(crate) tables: crate::draw::TablePlan,
+    pub(crate) by_address: bool,
     /// Whether the shader indexes `ResourceDescriptorHeap[]` directly.
     pub(crate) resource_heap: bool,
     /// Whether the shader may write memory (buffer, image, or global stores
@@ -341,9 +343,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
             (p.used, rh)
         })
         .unwrap_or_default();
+    let by_address = host.user_data.iter().any(|u| u.root == RootType::MEMORY);
+    let tables = crate::draw::TablePlan::new(&used, &host.half_views);
     Ok(Translated {
         host,
         used,
+        tables,
+        by_address,
         resource_heap: dxil_heap || native_heap,
         writes_memory,
     })
@@ -436,11 +442,18 @@ pub(crate) fn translate_linked(
         Ok((ms_host, ps_host)) => {
             let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
             let ms_orig = ms.translated()?;
+            let ms_tables = crate::draw::TablePlan::new(&ms_orig.used, &ms_host.half_views);
+            let ms_by_address = ms_host
+                .user_data
+                .iter()
+                .any(|u| u.root == victory_shader::RootType::MEMORY);
             let mesh = Shader::from_translated(
                 ms,
                 Translated {
                     host: ms_host,
                     used: ms_orig.used.clone(),
+                    tables: ms_tables,
+                    by_address: ms_by_address,
                     resource_heap: ms_orig.resource_heap,
                     writes_memory: ms_orig.writes_memory,
                 },
@@ -448,11 +461,18 @@ pub(crate) fn translate_linked(
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => {
                     let ps_orig = p.translated()?;
+                    let ps_tables = crate::draw::TablePlan::new(&ps_orig.used, &host.half_views);
+                    let ps_by_address = host
+                        .user_data
+                        .iter()
+                        .any(|u| u.root == victory_shader::RootType::MEMORY);
                     Some(Shader::from_translated(
                         p,
                         Translated {
                             host,
                             used: ps_orig.used.clone(),
+                            tables: ps_tables,
+                            by_address: ps_by_address,
                             resource_heap: ps_orig.resource_heap,
                             writes_memory: ps_orig.writes_memory,
                         },

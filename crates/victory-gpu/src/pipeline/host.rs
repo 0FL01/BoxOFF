@@ -547,49 +547,9 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
-/// Immutable descriptor-table layout of a translated stage: entries
-/// grouped by title root slot once at pipeline creation.
-pub(crate) struct TableLayout {
-    pub(crate) slot: u8,
-    /// Shader order matters when preparing reads on a cache hit.
-    pub(crate) entries: Vec<UsedResource>,
-    /// `(record, index in entries)` of the first declared resource for each
-    /// 32-byte record, sorted by record.
-    pub(crate) records: Vec<(u32, usize)>,
-}
-
-impl TableLayout {
-    pub(crate) fn build(used: &[UsedResource]) -> Vec<Self> {
-        let mut by_slot = std::collections::BTreeMap::<u8, Vec<UsedResource>>::new();
-        for &entry in used.iter().filter(|u| u.root == RootType::Table) {
-            by_slot.entry(entry.slot).or_default().push(entry);
-        }
-        by_slot
-            .into_iter()
-            .map(|(slot, entries)| {
-                let mut records: Vec<(u32, usize)> = entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, u)| (u.table_offset_dwords / 8, idx))
-                    .collect();
-                // Stable sort and keep the first match, just as the draw's
-                // linear search did for aliases within a record.
-                records.sort_by_key(|&(record, _)| record);
-                records.dedup_by_key(|entry| entry.0);
-                Self {
-                    slot,
-                    entries,
-                    records,
-                }
-            })
-            .collect()
-    }
-}
-
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
-    pub(crate) tables: Vec<TableLayout>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -627,6 +587,10 @@ pub(crate) struct HostPipeline {
     /// Draws rectangle lists as they are, through a geometry shader that
     /// adds the fourth vertex.
     pub(crate) rectangles: bool,
+    pub(crate) by_address: bool,
+    pub(crate) resource_heap: bool,
+    pub(crate) writes_memory: bool,
+    pub(crate) stage_spans: crate::draw::StageSpans,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
 }
@@ -717,7 +681,6 @@ impl HostPipeline {
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
-                tables: TableLayout::build(&translated.used),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -820,6 +783,14 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let by_address = bound.iter().any(|s| s.translated().by_address);
+        let resource_heap = bound.iter().any(|s| s.translated().resource_heap);
+        let writes_memory = bound.iter().any(|s| s.translated().writes_memory);
+        let stage_spans = if bound.len() > 1 && crate::draw::table_stages() {
+            crate::draw::stage_spans_from(bound.iter().map(|s| s.translated().used.as_slice()))
+        } else {
+            crate::draw::StageSpans::default()
+        };
         let (root, root_blob) =
             match root_signature(&host.device, &params, &samplers, compute.is_some()) {
                 Ok(root) => root,
@@ -872,6 +843,10 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rectangles: false,
+                by_address,
+                resource_heap,
+                writes_memory,
+                stage_spans,
             });
         }
         let Some(g) = g else {
@@ -919,6 +894,10 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rectangles: false,
+                by_address,
+                resource_heap,
+                writes_memory,
+                stage_spans,
             });
         }
 
@@ -1090,6 +1069,10 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rectangles: gs.is_some(),
+            by_address,
+            resource_heap,
+            writes_memory,
+            stage_spans,
         })
     }
 }
@@ -1302,14 +1285,17 @@ mod tests {
             entry(9, 32, ResourceType::Uav, RootType::Table),
             entry(9, 160, ResourceType::Srv, RootType::Constants),
         ];
-        let layouts = TableLayout::build(&used);
-        assert_eq!(layouts.len(), 2);
-        assert_eq!(layouts[0].slot, 2);
-        assert_eq!(layouts[1].slot, 9);
-        assert_eq!(layouts[1].entries, [used[0], used[2], used[3]]);
+        let plan = crate::draw::TablePlan::new(&used, &[]);
+        assert_eq!(plan.groups.len(), 2);
+        assert_eq!(plan.groups[0].slot, 2);
+        assert_eq!(plan.groups[1].slot, 9);
+        assert_eq!(plan.groups[1].entries, [used[0], used[2], used[3]]);
+        assert_eq!(plan.direct, [(1, 0), (0, 0), (1, 1), (1, 2)]);
         // First match in entries order for record 4 (dwords 35 and 32) is index 0 (Srv).
-        assert_eq!(layouts[1].records, [(0, 1), (4, 0)]);
-        assert!(TableLayout::build(&used[4..]).is_empty());
+        assert_eq!(plan.groups[1].by_descriptor, [(0, 1), (4, 0)]);
+        assert_eq!(plan.groups[1].entry(0), Some(&used[2]));
+        assert_eq!(plan.groups[1].entry(4), Some(&used[0]));
+        assert!(crate::draw::TablePlan::new(&used[4..], &[]).groups.is_empty());
     }
 
     #[test]
