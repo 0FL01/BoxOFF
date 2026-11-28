@@ -256,6 +256,19 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
+        if stages.iter().any(|(s, _)| s.write_marks) {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::WRITE_MARKS_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
             for (n, d) in s.static_samplers.iter().enumerate() {
@@ -680,6 +693,9 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A zero-initialized readback-enabled root UAV (`u0` in
+    /// [`super::WRITE_MARKS_SPACE`]) of this many dwords ([`Host::dispatch`] only).
+    WriteMarks(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -917,7 +933,9 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::WriteMarks(_) => {
+                        return Err("root views in a draw".into());
+                    }
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1065,6 +1083,8 @@ pub enum View<'a> {
     /// The same buffer viewed as R16G16B16A16_UINT: what a translated
     /// program that moves halves is shown ([`super::HostShader::half_views`]).
     HalfUintUav(u32),
+    /// A typed buffer UAV seeded with these elements.
+    TypedUav { data: &'a [u32], format: DXGI_FORMAT, elem_bytes: u32 },
     /// A constant buffer of these dwords.
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
@@ -1357,14 +1377,16 @@ impl Host {
                     View::RawUav(_)
                     | View::StructuredUav(_, _)
                     | View::HalfUav(_)
-                    | View::HalfUintUav(_) => {
-                        let (n, format, elements, stride, flags) = match *v {
+                    | View::HalfUintUav(_)
+                    | View::TypedUav { .. } => {
+                        let (n, format, elements, stride, flags, init_data) = match *v {
                             View::HalfUav(e) => (
                                 2 * e,
                                 DXGI_FORMAT_R16G16B16A16_FLOAT,
                                 e,
                                 0,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
+                                None,
                             ),
                             View::HalfUintUav(e) => (
                                 2 * e,
@@ -1372,22 +1394,52 @@ impl Host {
                                 e,
                                 0,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
+                                None,
                             ),
+                            View::TypedUav {
+                                data,
+                                format,
+                                elem_bytes,
+                            } => {
+                                let n = data.len() as u32;
+                                let elements = (n * 4) / elem_bytes;
+                                (n, format, elements, 0, D3D12_BUFFER_UAV_FLAG_NONE, Some(data))
+                            }
                             View::StructuredUav(e, stride) => (
                                 e * stride / 4, DXGI_FORMAT_UNKNOWN, e, stride,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
+                                None,
                             ),
-                            View::RawUav(n) => {
-                                (n, DXGI_FORMAT_R32_TYPELESS, n, 0, D3D12_BUFFER_UAV_FLAG_RAW)
-                            }
+                            View::RawUav(n) => (
+                                n,
+                                DXGI_FORMAT_R32_TYPELESS,
+                                n,
+                                0,
+                                D3D12_BUFFER_UAV_FLAG_RAW,
+                                None,
+                            ),
                             _ => unreachable!(),
                         };
                         let bytes = u64::from(n) * 4;
                         let b = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-                            D3D12_RESOURCE_STATE_COMMON,
+                            if init_data.is_some() {
+                                D3D12_RESOURCE_STATE_COPY_DEST
+                            } else {
+                                D3D12_RESOURCE_STATE_COMMON
+                            },
                         )?;
+                        if let Some(src_data) = init_data {
+                            let src_buf = upload(src_data)?;
+                            list.CopyBufferRegion(&b, 0, &src_buf, 0, bytes);
+                            list.ResourceBarrier(&[transition(
+                                &b,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
+                            keep.push(src_buf);
+                        }
                         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -1534,6 +1586,21 @@ impl Host {
                             list.SetComputeRootConstantBufferView(*param, va);
                         }
                         keep.push(b);
+                    }
+                    Root::WriteMarks(n) => {
+                        let bytes = u64::from(*n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?;
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, *n, rb));
                     }
                 }
             }

@@ -154,7 +154,7 @@ pub extern "system" fn create_deserializer(
     iid: *const Iid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if blob.is_null() || out.is_null() {
+    if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();

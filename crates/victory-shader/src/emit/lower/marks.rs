@@ -89,8 +89,10 @@ impl<'a> Lower<'a> {
             }
             WriteTarget::Heap(slot) => {
                 let byte_off = if let Some(idx) = elem_index {
-                    let stride = self.slot_dword(slot, 0);
+                    let raw = self.slot_dword(slot, 0);
                     let c = self.cur;
+                    let mask = self.s.m.i32(super::super::STRIDE_MASK);
+                    let stride = self.s.m.bin(c, Bin::And, raw, mask);
                     self.s.m.bin(c, Bin::Mul, idx, stride)
                 } else {
                     untyped_byte_off

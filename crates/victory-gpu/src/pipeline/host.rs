@@ -922,15 +922,18 @@ impl HostPipeline {
             });
         }
 
-        // Rectangles whose vertices come from no buffer (an index into a
-        // tile list, say): those from buffers are expanded on the CPU (see
-        // `draw`).
-        let gs = (g.topology.0 == RECTANGLES && g.inputs.is_empty())
+        let mut gs = (g.topology.0 == RECTANGLES)
             .then(|| stages.first().and_then(|(s, _)| s.translated()))
             .flatten()
-            .and_then(|t| victory_shader::emit::rectangle_geometry(&t.host.dxil));
+            .and_then(|t| {
+                let ps = stages.get(1).and_then(|(s, _)| s.translated());
+                victory_shader::emit::rectangle_geometry(
+                    &t.host.dxil,
+                    ps.map(|p| p.host.dxil.as_slice()),
+                )
+            });
         let clean = clean_targets(g.targets);
-        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
@@ -962,39 +965,99 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = super::library::name(
-            if gs.is_some() { "rectangles" } else { "graphics" },
-            &root_blob,
-            &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-            &state,
-        );
-        let made = if let Some(depth) = depth_with_bounds {
-            let vertex = VertexStream {
-                vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS),
-                input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, desc.InputLayout),
-                strip_cut: Sub(
-                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
-                    desc.IBStripCutValue,
-                ),
-                topology: Sub(
-                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                    desc.PrimitiveTopologyType,
-                ),
-            };
-            stream_pipeline(
-                &host.device, &root, vertex, desc.PS, g,
-                Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-                &name,
-            )
-        } else {
-            super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
-            )
+        let make_name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::library::name(
+                "rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            None => super::library::name(
+                "graphics",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &state,
+            ),
         };
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+            if let Some(depth) = depth_with_bounds {
+                if !desc.GS.pShaderBytecode.is_null() {
+                    let vertex = VertexStreamGs {
+                        base: VertexStream {
+                            vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS),
+                            input: Sub(
+                                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+                                desc.InputLayout,
+                            ),
+                            strip_cut: Sub(
+                                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+                                desc.IBStripCutValue,
+                            ),
+                            topology: Sub(
+                                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                                desc.PrimitiveTopologyType,
+                            ),
+                        },
+                        gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, desc.GS),
+                    };
+                    stream_pipeline(
+                        &host.device,
+                        &root,
+                        vertex,
+                        desc.PS,
+                        g,
+                        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+                        name,
+                    )
+                } else {
+                    let vertex = VertexStream {
+                        vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS),
+                        input: Sub(
+                            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+                            desc.InputLayout,
+                        ),
+                        strip_cut: Sub(
+                            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+                            desc.IBStripCutValue,
+                        ),
+                        topology: Sub(
+                            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                            desc.PrimitiveTopologyType,
+                        ),
+                    };
+                    stream_pipeline(
+                        &host.device,
+                        &root,
+                        vertex,
+                        desc.PS,
+                        g,
+                        Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+                        name,
+                    )
+                }
+            } else {
+                super::library::pipeline(
+                    name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                )
+            }
+        };
+        let mut made = make(&desc, &make_name(gs.as_ref()));
+        if let Err(e) = &made
+            && gs.is_some()
+        {
+            tracing::warn!(
+                error = %e,
+                ?shaders,
+                "rectangle geometry pipeline refused; retrying without geometry shader"
+            );
+            desc.GS = D3D12_SHADER_BYTECODE::default();
+            gs = None;
+            made = make(&desc, &make_name(None));
+        }
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
@@ -1041,6 +1104,12 @@ struct VertexStream {
     input: Sub<D3D12_INPUT_LAYOUT_DESC>,
     strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
     topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+}
+
+#[repr(C)]
+struct VertexStreamGs {
+    base: VertexStream,
+    gs: Sub<D3D12_SHADER_BYTECODE>,
 }
 
 /// The stream form used by mesh pipelines and vertex pipelines with depth bounds.

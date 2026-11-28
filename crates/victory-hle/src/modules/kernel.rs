@@ -52,10 +52,9 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: the title passes `out` of `size` characters.
+    let buf = unsafe { title_buffer(out, size) };
+    copy_truncated(&wide, buf)
 }
 
 /// See [`GetModuleFileNameW`].
@@ -63,10 +62,20 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: the title passes `out` of `size` bytes.
+    let buf = unsafe { title_buffer(out, size) };
+    copy_truncated(path.as_bytes(), buf)
+}
+
+/// Title output slice of `size` elements, returning an empty slice when `out` is
+/// null or `size == 0` so `from_raw_parts_mut` never sees a null pointer.
+unsafe fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() || size == 0 {
+        &mut []
+    } else {
+        // SAFETY: caller guarantees `out` points to `size` writable `T`s.
+        unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
+    }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -80,7 +89,7 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
+/// the buffer size; otherwise clear `ERROR_SUCCESS`.
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -93,9 +102,11 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
+    host::set_last_error(ERROR_SUCCESS);
     n as u32
 }
 
+const ERROR_SUCCESS: u32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// Console-only DLLs we implement load as a pseudo handle (titles load

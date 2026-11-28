@@ -3,7 +3,7 @@ use crate::emit::bitcode::{Attr, Bin, V, pred};
 use crate::emit::wave::Op;
 
 impl Lower<'_> {
-    /// Lowers floating-point wave prefix sums (`AddF`, `AddF16`) and non-sum
+    /// Lowers floating-point wave prefix sums (`AddF`, `AddH`) and non-sum
     /// wave prefix reductions (`MinU`, `MaxU`, `MinI`, `MaxI`, `MinF`, `MaxF`,
     /// `And`, `Or`, `Xor`) via 6-round active-lane pointer jumping.
     pub(super) fn lower_wave_prefix(&mut self, op: Op, arg: V, id_i32: V, inclusive: bool) -> V {
@@ -54,7 +54,7 @@ impl Lower<'_> {
         let orig_prev = prev;
         let orig_has_prev = has_prev;
 
-        let float = matches!(op, Op::AddF | Op::AddF16 | Op::MinF | Op::MaxF);
+        let float = matches!(op, Op::AddF | Op::AddH | Op::MinF | Op::MaxF);
         let mut acc = if float { self.as_int(arg) } else { arg };
 
         for _ in 0..6 {
@@ -64,7 +64,7 @@ impl Lower<'_> {
             let prev_has_i32 = self.read_lane(has_i32, prev);
 
             let combined = match op {
-                Op::AddF | Op::AddF16 => {
+                Op::AddF | Op::AddH => {
                     let fa = self.as_float(prev_val);
                     let fb = self.as_float(acc);
                     let sum = self.s.m.bin(c, Bin::Add, fa, fb);

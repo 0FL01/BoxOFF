@@ -910,6 +910,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local scratch buffers for batched indirect argument clamps (`indirect::batch`),
+    /// and how many batches have been placed since the reset.
+    batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
     /// Host fence value signalled by the last submission that ran this list.
     last_fence: std::sync::atomic::AtomicU64,
     /// Dispatches and buffer copies recorded since the reset: what may have
@@ -963,6 +966,7 @@ struct Gather {
 }
 
 const GATHER_SETS: usize = 8;
+const BATCHES: u32 = 8;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -1326,6 +1330,9 @@ struct Deferred {
     wait_marks: Vec<usize>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Raw pointer of the `indirect_args` scratch buffer currently left in
+    /// `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT` (`0` when `COMMON`).
+    indirect_readable: usize,
 }
 
 impl Deferred {
@@ -1351,6 +1358,7 @@ impl Deferred {
         self.prefilled = 0;
         self.early = 0;
         self.budget_zeroed = false;
+        self.indirect_readable = 0;
         if self.copies.capacity() > 16_384 {
             self.copies.shrink_to(4096);
         }
@@ -1543,6 +1551,7 @@ impl Host {
                 queries: Mutex::default(),
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                batch_args: Mutex::default(),
                 last_fence: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -2015,6 +2024,41 @@ impl Host {
             ..Batch::default()
         };
         let mut early = Early::default();
+        struct AskOnceGuard;
+        impl Drop for AskOnceGuard {
+            fn drop(&mut self) {
+                crate::watch::ask_once_end();
+            }
+        }
+        let _ask_once = if crate::watch::ask_once_enabled() && !runs.is_empty() {
+            let mut spans = Vec::new();
+            for list in runs {
+                let deferred = list.deferred();
+                for step in &deferred.copies {
+                    if let Step::Refresh(shadow, address, len) = step
+                        && *len > 0
+                        && !shadow.is_guarded_known()
+                    {
+                        spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
+                    }
+                }
+            }
+            for plan in &batch.ahead {
+                for (shadow, address, len) in plan.reads.iter() {
+                    if *len > 0 && !shadow.is_guarded_known() {
+                        spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
+                    }
+                }
+            }
+            if !spans.is_empty() {
+                crate::watch::ask_once(&spans);
+                Some(AskOnceGuard)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if !runs.is_empty() {
             early.take(&mut batch, runs, false);
         }
@@ -2043,6 +2087,7 @@ impl Host {
         }
         // The textures live (in `early`) until the submission is done.
         let first = early.record(self);
+        drop(_ask_once);
         // Deduplicate GPU write ranges once before execution so VRAM card
         // shadows get pre-uploaded / Wave64-hashed in the same GPU wait.
         let mut card_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
@@ -2827,6 +2872,16 @@ impl HostList {
             }
         }
         drop(gather);
+        let scratch = self
+            .indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(b, _)| b.clone());
+        if let Some(scratch) = scratch {
+            self.indirect_common(&scratch);
+        }
+        self.batches_common();
         // The host closes no list with queries running; their title ends,
         // in a later list, are dropped (`end_query`).
         for (heap, kind, index, _) in self.queries.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -2911,6 +2966,7 @@ impl HostList {
         }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         #[cfg(feature = "diagnostics")]
         {
             let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -3302,7 +3358,7 @@ impl HostList {
             address,
             len,
             shadow.is_card() || shadow.is_sparse(),
-            shadow.watched_known(),
+            shadow.watched_known() && !shadow.is_guarded_known(),
         ) {
             shadow.card_owns(address, len);
             return;
@@ -3903,9 +3959,101 @@ impl HostList {
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, _)) = old {
+            self.indirect_common(&old_buf);
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// Where the next batch of clamped records goes: a device-local buffer
+    /// the list keeps from recording to recording, the batch's place in it
+    /// and the state the buffer is in. Every batch of a recording has a place
+    /// of its own: the executions before it may still read theirs.
+    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::batch::{JOBS, SLOT};
+        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
+        if buffer == args.0.len() {
+            let size = u64::from(BATCHES * JOBS * SLOT);
+            let made = host()?.uav_buffer(size)?;
+            name(&made, || format!("indirect batches {size:#x}"));
+            args.0.push(made);
+        }
+        args.1 += 1;
+        // (Its first batch finds it as the recording before left it:
+        // `batches_common`.)
+        let state = if i == 0 {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        };
+        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+    }
+
+    /// Before the list closes: the scratch buffers of the batched clamps go
+    /// back to the common state, where the next recording expects them.
+    fn batches_common(&self) {
+        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
+            .iter()
+            .map(|b| {
+                transition(
+                    b,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )
+            })
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers this recording left in
+            // `INDIRECT_ARGUMENT`.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
+    /// Moves `scratch` back to the common state if a clamp left it readable
+    /// as indirect arguments ([`HostList::indirect_readable`]): where the
+    /// list's first clamp expects it. Done before the list closes and before
+    /// a bigger scratch buffer replaces it: one barrier per list (where
+    /// there was one per indirect execution), and the list ends as it
+    /// begins however it is submitted.
+    fn indirect_common(&self, scratch: &ID3D12Resource) {
+        {
+            let mut deferred = self.deferred();
+            if deferred.indirect_readable != scratch.as_raw() as usize {
+                return;
+            }
+            deferred.indirect_readable = 0;
+        }
+        let barrier = transition(
+            scratch,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        // SAFETY: an open list and a live buffer this recording left in
+        // `INDIRECT_ARGUMENT`.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// The state the list's indirect scratch buffer `scratch` is in at this
+    /// point of the recording: indirect arguments if a clamp in this
+    /// recording left it so ([`HostList::indirect_readable`]), otherwise
+    /// common: the state a buffer is made in, and the one a recording
+    /// leaves it in when it closes or replaces it ([`HostList::indirect_common`]).
+    pub(crate) fn indirect_state(&self, scratch: &ID3D12Resource) -> D3D12_RESOURCE_STATES {
+        if self.deferred().indirect_readable == scratch.as_raw() as usize {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// A clamp recorded in this list left `scratch` readable as indirect
+    /// arguments. It stays so for every execution that reads it, until the
+    /// next clamp moves it back to unordered access.
+    pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
+        self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
     #[cfg(test)]
@@ -4051,6 +4199,7 @@ impl HostList {
                         let started = std::time::Instant::now();
                         batch.title_written();
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                        crate::watch::ask_once_wrote(dst, len);
                         copy_us += started.elapsed().as_micros() as u64;
                         copy_bytes += len as u64;
                     }
@@ -4768,6 +4917,17 @@ impl Batch {
             let Some(plan) = plan else {
                 continue;
             };
+            if crate::watch::ask_once_enabled() && !plan.reads.is_empty() {
+                let mut spans = Vec::with_capacity(plan.reads.len());
+                for (shadow, address, len) in plan.reads.iter() {
+                    if *len > 0 && !shadow.is_guarded_known() {
+                        spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
+                    }
+                }
+                if !spans.is_empty() {
+                    crate::watch::ask_once_more(&spans);
+                }
+            }
             copy(&plan);
             // shortcut: what shaders write through directly indexed slots into
             // copied memory stays in the copy (title memory used in place
@@ -5259,8 +5419,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
+    let private_holes = crate::watch::private_holes_enabled();
     if !title_dst
-        && len >= 64 << 10
+        && (len >= 64 << 10 || private_holes)
         && (crate::watch::has_known_hole(src as usize, (src as usize).saturating_add(len))
             || crate::watch::has_cached_unmapped_hole(
                 src as usize,
@@ -5285,7 +5446,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
-    if !title_dst && len >= 64 << 10 {
+    if !title_dst && (len >= 64 << 10 || private_holes) {
         read_sparse(src, dst, len);
     } else {
         read_pieces(src, dst, len);
@@ -5325,7 +5486,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
-            if info.Type == MEM_MAPPED {
+            if info.Type == MEM_MAPPED || crate::watch::private_holes_enabled() {
                 let lo = info.BaseAddress as usize;
                 let hi = lo.saturating_add(info.RegionSize);
                 crate::watch::record_unmapped_hole(lo, hi);
@@ -6100,7 +6261,13 @@ impl Host {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = self.presenter(width, height, format).ok();
+            *presenter = match self.presenter(width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no swap chain");
+                    None
+                }
+            };
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
@@ -6112,11 +6279,16 @@ impl Host {
             .ok()?;
             (p.width, p.height, p.format) = (width, height, format);
         }
-        let view = |d: &D3D12_RESOURCE_DESC| swap_format(d.Format);
+        let over_format = crate::compose::view(&b);
         let planes = [
-            scene.and_then(|s| Some((s.0, view(&a?)?))),
-            Some((over.0, view(&b)?)),
+            scene.and_then(|s| Some((s.0, crate::compose::view(&a?)?))),
+            over_format.map(|f| (over.0, f)),
         ];
+        if planes[1].is_none() || (scene.is_some() && planes[0].is_none()) {
+            drop(presenter);
+            return scene.and_then(|s| self.present(s.0, s.1, frame)).map(|_| ());
+        }
+        let planes = [planes[0], Some(planes[1].expect("checked above"))];
         // SAFETY: our swap chain, list and live textures.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -6127,7 +6299,8 @@ impl Host {
             let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
             let mut into = vec![transition(&back, D3D12_RESOURCE_STATE_PRESENT, target)];
             let mut out = vec![transition(&back, target, D3D12_RESOURCE_STATE_PRESENT)];
-            for (texture, state) in scene.iter().chain([&over]) {
+            let same = scene.is_some_and(|s| s.0.as_raw() == over.0.as_raw());
+            for (texture, state) in scene.iter().chain((!same).then_some(&over)) {
                 let state = D3D12_RESOURCE_STATES(*state as i32);
                 if state != read {
                     into.push(transition(texture, state, read));
@@ -6135,7 +6308,14 @@ impl Host {
                 }
             }
             list.ResourceBarrier(&into);
-            crate::compose::record(self, list, planes, &back, (width, height, format));
+            let composed = crate::compose::record(self, list, planes, &back, (width, height, format));
+            if !composed {
+                list.ResourceBarrier(&out);
+                p.copy.close();
+                self.execute(&[&p.copy]);
+                drop(presenter);
+                return scene.and_then(|s| self.present(s.0, s.1, frame)).map(|_| ());
+            }
             #[cfg(feature = "diagnostics")]
             let capture = {
                 list.ResourceBarrier(&[transition(&back, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);

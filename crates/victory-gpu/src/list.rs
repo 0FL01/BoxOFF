@@ -661,6 +661,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if count > 0 {
             list.dispatch_runs_close();
+            with_state(this, |_, state| state.synced());
         }
         let host = coalesce_barriers(host);
         if !host.is_empty() {
@@ -727,6 +728,7 @@ extern "system" fn copy_buffer_region(
     if let Some(list) = host_list(this) {
         list.count_write();
         list.count_work();
+        with_state(this, |_, state| state.copied());
     }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
@@ -744,6 +746,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     if let Some(list) = host_list(this) {
         list.count_write();
         list.count_work();
+        with_state(this, |_, state| state.copied());
     }
     #[cfg(windows)]
     {
@@ -1503,6 +1506,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this) {
         list.count_write();
         list.count_work();
+        with_state(this, |_, state| state.copied());
         if dst != 0 && src != 0 {
             list.defer_copy(dst as *mut u8, src as *const u8, len as usize);
         }
@@ -1748,6 +1752,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.dispatch_runs_close();
+        with_state(this, |_, state| state.synced());
     }
     #[cfg(not(windows))]
     let _ = this;
@@ -1909,16 +1914,27 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        let mut stack = [0u64; 8];
+        let mut heap = Vec::new();
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            let n = count as usize;
+            if n <= stack.len() {
+                for (i, slot) in stack[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * i as u64;
+                }
+                &stack[..n]
+            } else {
+                heap.extend((0..u64::from(count)).map(|i| first + 128 * i));
+                &heap
+            }
         } else {
-            items(handles, count).to_vec()
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -1987,7 +2003,9 @@ mod state {
         }
         let mut ran = false;
         if super::indirect_on() {
-            super::hoist(this);
+            if !(crate::draw::batches() > 0 || crate::draw::gathers()) {
+                super::hoist(this);
+            }
             with_state(this, |list, s| {
                 ran = s.execute_indirect(list, (MESH, STRIDE, 1), indirect, None);
             });
@@ -2094,7 +2112,11 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        if kind != DISPATCH {
+        if kind != DISPATCH
+            && !(max == 1
+                && count.is_null()
+                && (crate::draw::batches() > 0 || crate::draw::gathers()))
+        {
             hoist(this);
         }
         with_state(this, |list, s| {
@@ -2189,6 +2211,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         list.dispatch_runs_close();
+        with_state(this, |_, state| state.synced());
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

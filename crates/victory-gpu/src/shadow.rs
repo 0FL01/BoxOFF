@@ -25,8 +25,14 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    id: u64,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -36,6 +42,9 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Most recent and largest contiguous `[from, to)` spans copied whole at `asking`
+    /// (`VICTORY_SPARSE_EPOCHS=1`), preventing repeated copies of partial edge pages.
+    ranged: Mutex<[(usize, usize, u64); 2]>,
     /// With `VICTORY_COLD_SKIP`: per 2 MiB chunk, the journal mark when a walk
     /// last left it fresh (`crate::cold_skip::Chunks`).
     verified: Mutex<Vec<u64>>,
@@ -297,7 +306,24 @@ impl Drop for Shadow {
     }
 }
 
+/// Sentinel stored in `page_epochs` when a page inside a `WATCHED_GUARDED`
+/// sparse chunk was found to be `MEM_PRIVATE` write-watched memory rather than
+/// guardable `MEM_MAPPED` view memory (`VICTORY_SPARSE_EPOCHS=1`).
+const PAGE_EPOCH_WRITE_WATCHED: u64 = u64::MAX;
+
+/// Whether sparse shadows stamp `MEM_PRIVATE` pages with `PAGE_EPOCH_WRITE_WATCHED`
+/// and cache partial-edge spans in `Shadow::ranged` (`VICTORY_SPARSE_EPOCHS=1`).
+pub(crate) fn sparse_epochs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_EPOCHS").is_some_and(|v| v == "1"))
+}
+
 impl Shadow {
+    /// Unique identifier for this shadow copy (distinguishes recycled allocations).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -370,12 +396,14 @@ impl Shadow {
         crate::memstat::add(&crate::memstat::SHADOWS, bytes);
         crate::memstat::add(&crate::memstat::SHADOW_COUNT, 1);
         Shadow {
+            id: next_id(),
             buffer,
             data,
             gpu,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            ranged: Mutex::new([(0, 0, 0); 2]),
             verified: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -401,6 +429,13 @@ impl Shadow {
             return root.watched_known();
         }
         matches!(self.watched.load(Ordering::Relaxed), 1 | WATCHED_GUARDED)
+    }
+
+    pub(crate) fn is_guarded_known(&self) -> bool {
+        if let Some(root) = self.sparse.as_ref().and_then(|s| s.of.as_ref()) {
+            return root.is_guarded_known();
+        }
+        self.watched.load(Ordering::Relaxed) == WATCHED_GUARDED
     }
 
     /// Shaders wrote `[address, address + len)` and it stays on the card
@@ -1149,10 +1184,21 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let max_p = base + self.page_epochs.len();
         let (p0, p1) = (from / PAGE, ((to - 1) / PAGE).min(max_p.saturating_sub(1)));
+        let use_sparse_epochs = sparse_epochs_enabled() && self.sparse.is_some();
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut ww_runs: Vec<(usize, usize)> = Vec::new();
         for p in p0..=p1 {
+            let ep = self.page_epochs[p - base].load(Ordering::Acquire);
+            if use_sparse_epochs && ep == PAGE_EPOCH_WRITE_WATCHED {
+                if let Some((_, last_p)) = ww_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
+                    *last_p = p;
+                } else {
+                    ww_runs.push((p, p));
+                }
+                continue;
+            }
             let live = crate::watch::block_epoch(p * PAGE);
-            if self.page_epochs[p - base].load(Ordering::Acquire) != live {
+            if ep != live {
                 if let Some((_, last_p)) = dirty_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
                     *last_p = p;
                 } else {
@@ -1160,7 +1206,7 @@ impl Shadow {
                 }
             }
         }
-        if dirty_runs.is_empty() {
+        if dirty_runs.is_empty() && ww_runs.is_empty() {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1176,6 +1222,40 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let mut checked_bytes = 0usize;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let skip = cold_skip();
+        let mut marks = Vec::new();
+        for (rp0, rp1) in ww_runs {
+            let rs = (rp0 * PAGE).max(from);
+            let re = ((rp1 + 1) * PAGE).min(to);
+            #[cfg(feature = "diagnostics")]
+            {
+                checked_bytes += re - rs;
+            }
+            marks.clear();
+            if let Some((now, written)) =
+                crate::watch::writes_marked(rs, re, false, skip.then_some(&mut marks))
+            {
+                let subs = crate::watch::subpages(rs, re);
+                let n = self.copy_stale(rs, re, now, &written, &subs, skip.then_some(marks.as_slice()));
+                copied += n;
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (re - rs) as u64);
+                    add(C::Unchanged, (re - rs).saturating_sub(n) as u64);
+                }
+            } else {
+                for p in rp0..=rp1.min(max_p.saturating_sub(1)) {
+                    let _ = self.page_epochs[p - base].compare_exchange(
+                        PAGE_EPOCH_WRITE_WATCHED,
+                        0,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                }
+                dirty_runs.push((rp0, rp1));
+            }
+        }
         for (rp0, rp1) in dirty_runs {
             let rs = (rp0 * PAGE).max(from);
             let re = ((rp1 + 1) * PAGE).min(to);
@@ -1209,8 +1289,7 @@ impl Shadow {
             {
                 checked_bytes += re - rs;
             }
-            let skip = cold_skip();
-            let mut marks = Vec::new();
+            marks.clear();
             let pre: Vec<u64> = (rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect();
             if let Some((now, written)) =
                 crate::watch::writes_guarded_marked(rs, re, skip.then_some(&mut marks))
@@ -1242,6 +1321,13 @@ impl Shadow {
                 let subs = crate::watch::subpages(rs, re);
                 let n = self.copy_stale(rs, re, now, &written, &subs, skip.then_some(marks.as_slice()));
                 copied += n;
+                if use_sparse_epochs {
+                    for p in rp0..=rp1.min(max_p.saturating_sub(1)) {
+                        if (p * PAGE).max(start) >= rs && ((p + 1) * PAGE).min(end) <= re {
+                            self.page_epochs[p - base].store(PAGE_EPOCH_WRITE_WATCHED, Ordering::Release);
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -1460,6 +1546,17 @@ impl Shadow {
     ) -> usize {
         const KERNEL_PAGE: usize = 4096;
         let base = self.start as usize / PAGE;
+        let use_ranged = sparse_epochs_enabled();
+        let ranged_at = if use_ranged {
+            let r = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            r.iter()
+                .filter(|x| x.0 <= from && to <= x.1)
+                .map(|x| x.2)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
         let pages = base..base + copied.len();
@@ -1499,8 +1596,9 @@ impl Shadow {
                     .filter(|s| s.0 == page && s.1 == write && write != 0)
                     .map(|s| (s.2, s.3));
                 let at = &mut copied[page - base];
-                if *at == 0 || write > *at {
-                    let taken = *at;
+                let eff = (*at).max(ranged_at);
+                if eff == 0 || write > eff {
+                    let taken = eff;
                     // A page only partly in the range is copied in part: it
                     // stays stale for the rest.
                     let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -1547,6 +1645,13 @@ impl Shadow {
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
             bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        }
+        if use_ranged {
+            let mut r = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            r[0] = (from, to, now);
+            if to - from >= r[1].1 - r[1].0 {
+                r[1] = (from, to, now);
+            }
         }
         if marks.is_some() {
             COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
@@ -1666,12 +1771,14 @@ fn placed(
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Some(Shadow {
+        id: next_id(),
         buffer,
         data: start as *mut u8,
         gpu,
         start,
         len,
         copied: Mutex::default(),
+        ranged: Mutex::new([(0, 0, 0); 2]),
         verified: Mutex::default(),
         watched: AtomicU8::new(NOT_WATCHED),
         pending: Mutex::default(),
@@ -1836,12 +1943,14 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
             // SAFETY: `buffer` is a live D3D12 resource.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let window = Arc::new(Shadow {
+                id: next_id(),
                 buffer,
                 data: start as *mut u8,
                 gpu,
                 start,
                 len,
                 copied: Mutex::default(),
+                ranged: Mutex::new([(0, 0, 0); 2]),
                 verified: Mutex::default(),
                 watched: AtomicU8::new(NOT_WATCHED),
                 pending: Mutex::default(),
@@ -2048,6 +2157,22 @@ pub(crate) fn died() -> u64 {
 pub(crate) fn remapped(start: u64, end: u64) {
     use windows::core::Interface;
     filled(start, end);
+    let roots: Vec<Arc<Shadow>> = SPARSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(chunk, _)| *chunk * CHUNK < end && start < (*chunk + 1) * CHUNK)
+        .filter_map(|(_, s)| s.clone())
+        .collect();
+    let page = PAGE as u64;
+    for root in roots {
+        let first = ((start.max(root.start) - root.start) / page) as usize;
+        let last = ((end.min(root.start + root.len) - root.start).div_ceil(page)) as usize;
+        for tile in first..last.min(root.page_epochs.len()) {
+            root.page_epochs[tile].store(0, Ordering::Release);
+        }
+        *root.ranged.lock().unwrap_or_else(|e| e.into_inner()) = [(0, 0, 0); 2];
+    }
     crate::memory::remapped(start, end);
     let mut map = windows_of_memory();
     if map.is_empty() {
@@ -2681,12 +2806,14 @@ fn sparse_buffer(start: u64, len: u64, of: Option<Arc<Shadow>>) -> Option<Shadow
         "sparse copies of title memory"
     );
     Some(Shadow {
+        id: next_id(),
         buffer,
         data: std::ptr::null_mut(),
         gpu,
         start,
         len,
         copied: Mutex::new(if of.is_some() { Vec::new() } else { vec![0; (len / PAGE as u64) as usize] }),
+        ranged: Mutex::new([(0, 0, 0); 2]),
         verified: Mutex::default(),
         watched: AtomicU8::new(0),
         pending: Mutex::default(),

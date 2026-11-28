@@ -74,6 +74,11 @@ pub fn set_page_gen_oracle(oracle: PageGenOracle) {
     let _ = PAGE_GEN_ORACLE.set(oracle);
 }
 
+fn texture_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_some_and(|v| v == "1"))
+}
+
 fn dirty_gen_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_DIRTY_GEN").is_some_and(|v| v == "1"))
@@ -238,6 +243,7 @@ struct Last {
     hash: Option<TexHash>,
     gen_digest: Option<u64>,
     asked: u64,
+    hot_until: u64,
     /// How often in a row it had not changed, and the frame to look at it
     /// next in.
     still: u32,
@@ -530,7 +536,7 @@ impl Staging {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let last = &mut *last;
         if !self.not_watched.load(Ordering::Relaxed) {
-            if let Some((now, written)) = crate::watch::writes(start, start + size, false) {
+            if let Some((now, written)) = crate::watch::writes_direct(start, start + size) {
                 if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                     return (0, false);
                 }
@@ -616,10 +622,37 @@ impl Staging {
         if rewritten {
             last.still = 0;
         }
-        if !cfg!(test)
-            && last.hash.is_some()
-            && (frame < last.next && !rewritten || mode == crate::resource::Textures::Keep)
-        {
+        if !cfg!(test) && last.hash.is_some() && mode == crate::resource::Textures::Keep {
+            return (0, false);
+        }
+        const HOT_FRAMES: u64 = 64;
+        let guard_on = !cfg!(test) && texture_guard_enabled() && mode != crate::resource::Textures::Always;
+        let mut blind = false;
+        let guarded = if guard_on {
+            if let Some((now, written)) = crate::watch::writes(start, start + size, true) {
+                const HASH_EVERY: u64 = 8;
+                let unwritten =
+                    !rewritten && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+                last.asked = now;
+                if last.hot_until == 0 {
+                    last.hot_until = frame + HOT_FRAMES;
+                }
+                let turn = frame
+                    .wrapping_add((start >> 16) as u64)
+                    .is_multiple_of(HASH_EVERY);
+                let hot = frame < last.hot_until;
+                if unwritten && !turn && !hot {
+                    return (0, false);
+                }
+                blind = unwritten;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !cfg!(test) && !guarded && last.hash.is_some() && frame < last.next && !rewritten {
             return (0, false);
         }
         let (gen_match, new_digest) = check_gen_digest(
@@ -646,6 +679,9 @@ impl Staging {
         // (evicting a texture a big table lists) while we read them.
         with_tiled_copy(self.memory, size, |tiled| {
             let read = self.changed(last, tiled, rewritten, new_digest, gen_match);
+            if read.1 && blind {
+                last.hot_until = frame + HOT_FRAMES;
+            }
             last.still = if read.1 { 0 } else { (last.still + 1).min(3) };
             // Not all in the same frame; cap backoff at 4 frames so streamed
             // higher-res mips appear promptly without waiting 16+ seconds.

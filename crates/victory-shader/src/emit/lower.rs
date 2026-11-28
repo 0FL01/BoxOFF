@@ -694,6 +694,8 @@ struct Lower<'a> {
     one_lane: FxSet<Value>,
     /// Memory by address is written too, for other groups to read.
     coherent: Option<bool>,
+    /// Compute shader writes UAVs and contains a barrier synchronization.
+    barrier_uavs: bool,
     /// Threads of different groups take turns through atomics (a tree built
     /// from its leaves up): what they wrote before one must be seen after
     /// it. The console's program waits for its writes there.
@@ -1632,6 +1634,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let barrier_uavs = writes_uavs
+            && p.blocks.iter().enumerate().any(|(b, blk)| {
+                !no_barrier.contains(&b) && blk.insts.iter().any(|i| i.name() == "s_barrier")
+            });
         Lower {
             s,
             x,
@@ -1711,6 +1717,7 @@ impl<'a> Lower<'a> {
             section_out: FxSet::default(),
             one_lane: Default::default(),
             coherent: None,
+            barrier_uavs,
             ordered: None,
             made: Default::default(),
             code_table: None,
@@ -2236,8 +2243,11 @@ impl<'a> Lower<'a> {
         let id = self.s.m.i32(ident);
         let x = self.s.m.select(c, on, x, id);
         self.s.flags |= flags::WAVE_OPS;
-        let f16 = op == Op::AddF16;
-        let float = matches!(op, Op::AddF | Op::AddF16 | Op::MinF | Op::MaxF);
+        if op == Op::AddH && prefix.is_none() {
+            return self.half_sum(x);
+        }
+        let f16 = op == Op::AddH;
+        let float = matches!(op, Op::AddF | Op::AddH | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if f16 {
             self.s
@@ -2289,7 +2299,7 @@ impl<'a> Lower<'a> {
             (_, None) => {
                 let (code, unsigned) = match op {
                     Op::AddU => (0, 1),
-                    Op::AddF | Op::AddF16 => (0, 0),
+                    Op::AddF | Op::AddH => (0, 0),
                     Op::MinU => (2, 1),
                     Op::MaxU => (3, 1),
                     Op::MinI | Op::MinF => (2, 0),
@@ -2314,6 +2324,85 @@ impl<'a> Lower<'a> {
         } else {
             r
         })
+    }
+
+    fn add_halves(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let low = self.s.m.i32(0xFFFF);
+        let wide = |l: &mut Self, x: V| {
+            let h = l.s.m.bin(c, Bin::And, x, low);
+            l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+        };
+        let (fa, fb) = (wide(self, a), wide(self, b));
+        let f = self.s.m.bin(c, Bin::Add, fa, fb);
+        self.narrow16_in_mode(f, 0)
+    }
+
+    /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in
+    /// inactive lanes), following the console's balanced tree (`buddies`). Each addition
+    /// rounds to 16 bits nearest-even, and lane 0's high 16 bits are preserved.
+    fn half_sum(&mut self, x: V) -> Result<V, Why> {
+        let wave = self.wave();
+        let threads = self
+            .s
+            .threads
+            .ok_or("a wave sum of 16-bit floats outside compute")?;
+        if threads.iter().product::<u32>() % wave != 0 {
+            return Err("a wave sum of 16-bit floats in a wave that is not full");
+        }
+        if wave == 64 && self.s.wave_size != Some(64) {
+            if self.x.target.runs(64) {
+                self.s.wave_size = Some(64);
+            } else {
+                return Err("a wave sum of 16-bit floats on these waves");
+            }
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let lane = self
+            .s
+            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (high, low, zero) = (
+            self.s.m.i32(0xFFFF_0000),
+            self.s.m.i32(0xFFFF),
+            self.s.m.i32(0),
+        );
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let r = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (ballot_lo, ballot_hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, ballot_lo, ballot_hi);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth = l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            let from = l.s.m.select(c, any, from, lane);
+            let got = l.read_lane(v, from);
+            l.s.m.select(c, any, got, zero)
+        };
+        let mut sum = x;
+        let steps = if wave == 64 { 6 } else { 5 };
+        for step in 0..steps {
+            let bit = self.s.m.i32(1 << step);
+            let run = self.s.m.i32(!((1 << step) - 1));
+            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            let partner = self.s.m.bin(c, Bin::And, partner, run);
+            let theirs = first_of(self, sum, partner, 1 << step);
+            sum = self.add_halves(sum, theirs);
+        }
+        let first = first_of(self, x, zero, 1);
+        let first = self.s.m.bin(c, Bin::And, first, high);
+        let sum = self.s.m.bin(c, Bin::And, sum, low);
+        Ok(self.s.m.bin(c, Bin::Or, first, sum))
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -8236,6 +8325,21 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether the typed buffer view `src` names has an integer (`UINT`/`SINT`)
+    /// format, and whether it is signed (`SINT`), read from [`super::STRIDE_SPACE`].
+    fn integer_view(&mut self, src: &Source) -> Option<(V, V)> {
+        let slot = self.heap_slot(src, false).ok()?;
+        let word = self.slot_dword(slot, 0);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let [int, signed] = [super::VIEW_INTEGER, super::VIEW_SIGNED].map(|bit| {
+            let bit = self.s.m.i32(bit);
+            let x = self.s.m.bin(c, Bin::And, word, bit);
+            self.s.m.cmp(c, pred::NE, x, zero)
+        });
+        Some((int, signed))
+    }
+
     /// Byte offset `index * stride + off` for a structured buffer whose
     /// stride was not recovered statically, reading `stride` from the host's
     /// runtime stride table (`t0`, [`super::STRIDE_SPACE`]).
@@ -8245,6 +8349,8 @@ impl<'a> Lower<'a> {
             .map_err(|_| "a structured buffer of unknown stride")?;
         let c = self.cur;
         let stride = self.slot_dword(slot, 0);
+        let mask = self.s.m.i32(super::STRIDE_MASK);
+        let stride = self.s.m.bin(c, Bin::And, stride, mask);
         let elem_off = self.s.m.bin(c, Bin::Mul, index, stride);
         Ok(self.s.m.bin(c, Bin::Add, elem_off, off))
     }
@@ -13130,7 +13236,10 @@ impl<'a> Lower<'a> {
             x => (x, off),
         };
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
-        let u = if uav { 0x1000 } else { 0 };
+        let mut u = if uav { 0x1000 } else { 0 };
+        if uav && self.barrier_uavs {
+            u |= 0x4000;
+        }
         let iu = self.s.m.undef(self.s.t.i32);
         if sub_load.is_some() || sub_store.is_some() {
             let data = data.as_ref().ok_or("buffer sub-dword data")?;
@@ -13274,10 +13383,75 @@ impl<'a> Lower<'a> {
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
             if d16 {
-                // Through a view of a table each half is stored as it is
-                // (`halves`). Reached another way:
-                // shortcut: d16 data is taken as f16 (integer formats would
-                // keep 16 bits), widened for the 32-bit float store.
+                // Through a `half_views` table slot, each half is stored as an
+                // integer directly (`halves`). Otherwise, typed views keep f16
+                // by default, or branch to `bufferStore.i32` (`0x404` SINT /
+                // `0x405` UINT) vs `bufferStore.f32` (`0x409`) when the
+                // runtime stride-table word carries VIEW_INTEGER / VIEW_SIGNED.
+                let integer = (!halves && typed).then(|| self.integer_view(src)).flatten();
+                if let Some((int, signed)) = integer {
+                    if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                        return Err("a typed buffer store at an offset");
+                    }
+                    let (mut vals_f32, mut vals_uint, mut vals_sint) =
+                        (Vec::new(), Vec::new(), Vec::new());
+                    let (f32t, k16, low) = (self.s.t.f32, self.s.m.i32(16), self.s.m.i32(0xffff));
+                    for k in 0..count {
+                        let mut x = vals[(k / 2) as usize];
+                        if k % 2 == 1 {
+                            x = self.s.m.bin(c, Bin::LShr, x, k16);
+                        }
+                        vals_f32.push(self.s.op(
+                            c,
+                            "legacyF16ToF32",
+                            Attr::ReadNone,
+                            f32t,
+                            131,
+                            &[x],
+                        ));
+                        vals_uint.push(self.s.m.bin(c, Bin::And, x, low));
+                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                        vals_sint.push(self.s.m.bin(c, Bin::AShr, up, k16));
+                    }
+                    let elem = index.unwrap_or(self.s.m.i32(0));
+                    let write_target = self.resolve_write_target(src, by_addr);
+                    let at = self.begin_guarded(guard);
+                    let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                    );
+                    self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
+                    self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+                    let void = self.s.t.void;
+                    for (blk, component, is_int, branch_vals) in [
+                        (blk_sint, 0x404u32, true, &vals_sint),
+                        (blk_uint, 0x405u32, true, &vals_uint),
+                        (blk_f32, 0x409u32, false, &vals_f32),
+                    ] {
+                        self.cur = blk;
+                        let h = self.handle(site, src, false, (10 | u, component))?;
+                        let pad = if is_int { self.s.m.i32(0) } else { self.s.m.f32(0) };
+                        let mut branch_args = vec![h, elem, iu];
+                        branch_args.extend_from_slice(branch_vals);
+                        branch_args.resize(3 + 4, pad);
+                        branch_args.push(self.s.m.i8(0xF));
+                        let name = if is_int {
+                            "bufferStore.i32"
+                        } else {
+                            "bufferStore.f32"
+                        };
+                        self.s.op(self.cur, name, Attr::NoUnwind, void, 69, &branch_args);
+                        self.s.m.terminate(self.cur, Term::Br(blk_done));
+                    }
+                    self.cur = blk_done;
+                    let zero = self.s.m.i32(0);
+                    self.emit_buffer_write_mark(write_target, zero, Some(elem), 16);
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -13391,6 +13565,9 @@ impl<'a> Lower<'a> {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
             }
+            if uav {
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+            }
             let index = index.unwrap_or(self.s.m.i32(0));
             if halves {
                 let h = self.handle(site, src, false, (10 | u, 0x405))?;
@@ -13404,6 +13581,86 @@ impl<'a> Lower<'a> {
                     68,
                     &[h, index, iu],
                 )
+            } else if d16 && let Some((int, signed)) = self.integer_view(src) {
+                let regs = count.div_ceil(2) as usize;
+                let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
+                self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+                let i32t = self.s.t.i32;
+                let res_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(3); regs];
+                for (blk, component, is_int) in [
+                    (blk_sint, 0x404u32, true),
+                    (blk_uint, 0x405u32, true),
+                    (blk_f32, 0x409u32, false),
+                ] {
+                    self.cur = blk;
+                    let h = self.handle(site, src, false, (10 | u, component))?;
+                    let r = if is_int {
+                        self.s.op(
+                            self.cur,
+                            "bufferLoad.i32",
+                            Attr::ReadOnly,
+                            res_i32,
+                            68,
+                            &[h, index, iu],
+                        )
+                    } else {
+                        self.s.op(
+                            self.cur,
+                            "bufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            68,
+                            &[h, index, iu],
+                        )
+                    };
+                    let low = self.s.m.i32(0xffff);
+                    let k16 = self.s.m.i32(16);
+                    for k in 0..count.div_ceil(2) {
+                        let mut x = None;
+                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                            let f = self.s.m.extract(self.cur, r, ch);
+                            let h16 = if is_int {
+                                self.s.m.bin(self.cur, Bin::And, f, low)
+                            } else {
+                                self.s.op(
+                                    self.cur,
+                                    "legacyF32ToF16",
+                                    Attr::ReadNone,
+                                    i32t,
+                                    130,
+                                    &[f],
+                                )
+                            };
+                            x = Some(match x {
+                                Some(hi) => {
+                                    let hi = self.s.m.bin(self.cur, Bin::Shl, hi, k16);
+                                    self.s.m.bin(self.cur, Bin::Or, h16, hi)
+                                }
+                                None => h16,
+                            });
+                        }
+                        incoming[k as usize].push((x.expect("a channel"), self.cur));
+                    }
+                    self.s.m.terminate(self.cur, Term::Br(blk_done));
+                }
+                self.cur = blk_done;
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                for (k, inc) in incoming.into_iter().enumerate() {
+                    let phi = self.s.m.phi(blk_done, i32t);
+                    self.s.m.set_phi(phi, inc);
+                    self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                }
+                return Ok(());
             } else {
                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
                 self.s.op(
@@ -13462,7 +13719,9 @@ impl<'a> Lower<'a> {
         };
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); through
-            // a view of a table, the 16 bits of each as they are.
+            // a `half_views` table slot, or an integer typed view via
+            // VIEW_INTEGER, keep the raw low 16 bits.
+            let integer = (!halves && typed).then(|| self.integer_view(src)).flatten();
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
@@ -13473,8 +13732,16 @@ impl<'a> Lower<'a> {
                         let low = self.s.m.i32(0xffff);
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
-                        self.s
-                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                        let mut h = self
+                            .s
+                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                        if let Some((int, _)) = integer {
+                            let bits = self.as_int(f);
+                            let low = self.s.m.i32(0xffff);
+                            let low = self.s.m.bin(c, Bin::And, bits, low);
+                            h = self.s.m.select(c, int, low, h);
+                        }
+                        h
                     };
                     x = Some(match x {
                         Some(hi) => {

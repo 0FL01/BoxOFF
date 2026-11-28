@@ -537,35 +537,38 @@ fn accc_program(part: &[u8], root: &[u8]) -> Result<NativeProgram, ShaderError> 
     if vgprs > 256 {
         return Err(Malformed("implausible VGPR count"));
     }
-    let used: Vec<UsedResource> = chunk(7)?
+    let mut used = Vec::new();
+    for e in chunk(7)?
         .get(24..)
         .unwrap_or(&[])
         .as_chunks::<32>()
         .0
-        .iter()
-        .take_while(|e| le32(&e[..], 0) == 0x41)
-        .map(|e| {
-            let e = &e[4..24];
-            let dwords = e[16];
-            UsedResource {
-                kind: match e[0] {
-                    0 => ResourceType::Srv,
-                    1 => ResourceType::Sampler,
-                    2 => ResourceType::Cbv,
-                    3 => ResourceType::Uav,
-                    n => ResourceType::Other(n),
-                },
-                root: RootType::from_raw(e[1].into()),
-                table_offset_dwords: le32(e, 4),
-                lower_bound: le32(e, 8),
-                // Not a stride here: 1 for raw buffers, 4 for textures.
-                stride: 0,
-                dwords,
-                user_data: e[17],
-                slot: e[18],
-            }
-        })
-        .collect();
+    {
+        match le32(&e[..], 0) {
+            0x41 => {}
+            0x42 => continue,
+            _ => break,
+        }
+        let e = &e[4..24];
+        let dwords = e[16];
+        used.push(UsedResource {
+            kind: match e[0] {
+                0 => ResourceType::Srv,
+                1 => ResourceType::Sampler,
+                2 => ResourceType::Cbv,
+                3 => ResourceType::Uav,
+                n => ResourceType::Other(n),
+            },
+            root: RootType::from_raw(e[1].into()),
+            table_offset_dwords: le32(e, 4),
+            lower_bound: le32(e, 8),
+            // Not a stride here: 1 for raw buffers, 4 for textures.
+            stride: 0,
+            dwords,
+            user_data: e[17],
+            slot: e[18],
+        });
+    }
     // The serialized root signature's parameters (type, visibility, offset).
     const FIRST: u32 = 4;
     let mut layout = Vec::new();

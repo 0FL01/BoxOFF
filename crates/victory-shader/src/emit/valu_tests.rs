@@ -2972,3 +2972,209 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
         });
     }
 }
+
+/// MUBUF `op v[vdata..], v[vaddr], s[srsrc:srsrc+3], 0 idxen` (`offen = 0`).
+const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [
+        (0x38 << 26) | ((op as u32) << 18) | (1 << 13),
+        (0x80 << 24) | (((srsrc as u32) >> 2) << 16) | ((vdata as u32) << 8) | (vaddr as u32),
+    ]
+}
+
+/// SMEM `s_load_dwordx4 s[dst..], s[base..], byte_offset` (`soffset = null`).
+const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | ((dst as u32) << 6) | ((base as u32) >> 1),
+        (125 << 25) | (byte_offset & 0x1F_FFFF),
+    ]
+}
+
+/// SMEM `s_load_dwordx4 s[dst..], s[base..], s[soffset]`.
+const fn s_load_dwordx4_sgpr(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | ((dst as u32) << 6) | ((base as u32) >> 1),
+        (soffset as u32) << 25,
+    ]
+}
+
+/// Typed `d16` UAV round-trip + `s_barrier` cross-lane read-after-write on `RootType::Table`:
+/// exercises `R16G16B16A16_UINT`, `R16G16B16A16_SINT`, and `R16G16B16A16_FLOAT` at
+/// static and dynamic table offsets, including FP16 subnormals, NaN, `-0.0`, and `0xFFFF`,
+/// plus reading back from the written UAV across `s_barrier`.
+#[test]
+fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_SINT,
+        DXGI_FORMAT_R16G16B16A16_UINT,
+    };
+    let mut body = Vec::new();
+    // s[8:11] = table[0] (src typed UAV, dynamic offset s0=0 -> !halves),
+    // s[12:15] = table[1] (dst typed UAV, dynamic offset s1=32 -> !halves),
+    // s[16:19] = table[2] (raw UAV dump of loaded & barrier-reloaded v[2:3]/v[6:7]).
+    body.push(s_mov_b32(5, 0x80)); // inline constant 0: s[4:5] high half is 0
+    body.extend_from_slice(&s_load_dwordx4_sgpr(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_sgpr(12, 4, 1));
+    body.extend_from_slice(&s_load_dwordx4_off(16, 4, 64));
+    // buffer_load_format_d16_xyzw v[2:3], v0, s[8:11], 0 idxen (op 0x83)
+    body.extend_from_slice(&mubuf_idxen(0x83, 2, 0, 8));
+    // buffer_store_format_d16_xyzw v[2:3], v0, s[12:15], 0 idxen (op 0x87)
+    body.extend_from_slice(&mubuf_idxen(0x87, 2, 0, 12));
+    // s_barrier (0xBF8A_0000): another thread reloads what we wrote to typed UAV table[1].
+    body.push(0xBF8A_0000);
+    // v5 = (v0 + 1) & 3 (cross-lane neighbor index), then reload table[1] at v5 into v[6:7].
+    body.push(0x4A0A_0081); // v_add_nc_u32 v5, 1, v0
+    body.push(0x360A_0A83); // v_and_b32 v5, 3, v5
+    body.extend_from_slice(&mubuf_idxen(0x83, 6, 5, 12));
+    // Dump initial load v[2:3] into raw UAV (table[2]) at thread * 8, and barrier-reloaded
+    // v[6:7] at ((v0 + 1) & 3) * 8 + 32 so raw dump matches [input, input] if coherent!
+    body.push(0x3408_0083); // v_lshlrev_b32 v4, 3, v0
+    body.extend_from_slice(&[
+        0x38 << 26 | 0x1D << 18 | 1 << 12,
+        0x80 << 24 | (16u32 >> 2) << 16 | (2u32 << 8) | 4u32,
+    ]);
+    body.push(0x340A_0A83); // v_lshlrev_b32 v5, 3, v5
+    body.push(0x4A0A_0AA0); // v_add_nc_u32 v5, 32, v5
+    body.extend_from_slice(&[
+        0x38 << 26 | 0x1D << 18 | 1 << 12,
+        0x80 << 24 | (16u32 >> 2) << 16 | (6u32 << 8) | 5u32,
+    ]);
+    body.push(S_ENDPGM);
+    let code: Vec<u8> = body.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let used: Vec<UsedResource> = (0..3u32)
+        .map(|k| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: k,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        })
+        .collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [4, 1, 1],
+        }),
+        code,
+    };
+    let shader = lower_test_shader(&native, &[]);
+    assert!(
+        shader.half_views.is_empty(),
+        "dynamic table typed d16 must use !halves"
+    );
+    assert!(
+        shader.stride_table,
+        "table typed d16 shader should request stride_table"
+    );
+
+    let uint_bits: [u32; 8] = [
+        0x3C00_0001, 0x7E00_BC00,
+        0xFFFF_8000, 0xABCD_1234,
+        0x0002_0000, 0x7BFF_FBFF,
+        0xDEAD_BEEF, 0xCAFE_BABE,
+    ];
+    let sint_bits: [u32; 8] = [
+        0xFFFF_8000, 0x7FFF_0001,
+        0xC000_0000, 0x8001_7FFE,
+        0xFFFF_FFFF, 0x0000_0000,
+        0xFEDC_BA98, 0x7654_3210,
+    ];
+    let float_bits: [u32; 8] = [
+        0x4000_3C00, 0x3800_BC00,
+        0xC200_3400, 0x4500_0000,
+        0x3E00_BE00, 0x4400_C400,
+        0x3C00_0000, 0x4200_C000,
+    ];
+    let zeros = [0u32; 8];
+    let cases = [
+        ("R16G16B16A16_UINT @0", DXGI_FORMAT_R16G16B16A16_UINT, 8 | super::VIEW_INTEGER, &uint_bits, 0u32),
+        ("R16G16B16A16_UINT @3", DXGI_FORMAT_R16G16B16A16_UINT, 8 | super::VIEW_INTEGER, &uint_bits, 3u32),
+        ("R16G16B16A16_SINT @0", DXGI_FORMAT_R16G16B16A16_SINT, 8 | super::VIEW_INTEGER | super::VIEW_SIGNED, &sint_bits, 0u32),
+        ("R16G16B16A16_FLOAT @0", DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &float_bits, 0u32),
+    ];
+
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
+        for &(label, format, stride_word, input, base_slot) in &cases {
+            let mut views = Vec::new();
+            let mut strides = Vec::new();
+            for _ in 0..base_slot {
+                views.push(View::RawUav(1));
+                strides.push(0u32);
+            }
+            let uav_base = base_slot as usize;
+            views.push(View::TypedUav { data: input, format, elem_bytes: 8 });
+            strides.push(stride_word);
+            views.push(View::TypedUav { data: &zeros, format, elem_bytes: 8 });
+            strides.push(stride_word);
+            views.push(View::RawUav(16));
+            strides.push(1);
+
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => [0u32, 32u32][u.dword as usize],
+                    (RootType::Table, 1) => base_slot * 32,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (1, Root::View { srv: true, data: strides }),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
+            assert_eq!(
+                &out[uav_base + 2][..8],
+                input,
+                "{backend} {label}: buffer_load_format_d16_xyzw mismatch"
+            );
+            assert_eq!(
+                &out[uav_base + 2][8..16],
+                input,
+                "{backend} {label}: cross-lane post-barrier reload mismatch"
+            );
+            assert_eq!(
+                out[uav_base + 1],
+                input,
+                "{backend} {label}: buffer_store_format_d16_xyzw mismatch"
+            );
+        }
+    }
+}

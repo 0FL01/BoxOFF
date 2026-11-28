@@ -422,6 +422,8 @@ fn show(shown: Option<object::Ref>, over: Option<object::Ref>) {
         return;
     }
     #[cfg(windows)]
+    let over = over.filter(|o| shown.as_ref().is_none_or(|s| s.get() != o.get()));
+    #[cfg(windows)]
     if let Some(over) = plane(over.as_ref())
         && let Some(host) = crate::host::host()
     {

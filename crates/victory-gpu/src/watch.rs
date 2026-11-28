@@ -474,25 +474,39 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     writes_marked(start, end, guarded, None)
 }
 
-/// [`writes`] that also records per-2 MiB chunk marks into `marks` under
-/// the same journal shard lock (`VICTORY_COLD_SKIP`, `crate::cold_skip`).
-pub(crate) fn writes_marked(
-    start: usize,
-    end: usize,
-    guarded: bool,
-    marks: Option<&mut Vec<(usize, u64)>>,
-) -> Option<(u64, Vec<(usize, u64)>)> {
-    if guarded && known_view(start) {
-        return writes_guarded_marked(start, end, marks);
-    }
+/// Same as [`writes`] but bypasses any active submission-wide [`ask_once`]
+/// cache (used by background/staging texture watchers).
+pub(crate) fn writes_direct(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_marked_inner(start, end, false, None, false)
+}
+
+/// Whether submission-level `GetWriteWatch` coalescing is enabled (`VICTORY_ASK_ONCE=1`).
+pub(crate) fn ask_once_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_some_and(|v| v == "1"))
+}
+
+struct Ahead {
+    /// Sorted, non-overlapping `(first_page, last_page)` intervals queried at submission start.
+    ranges: Vec<(usize, usize)>,
+    asked: u64,
+}
+
+static AHEAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AHEAD: RwLock<Ahead> = RwLock::new(Ahead {
+    ranges: Vec::new(),
+    asked: 0,
+});
+
+/// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
+/// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
+fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let needed = (last - first) * PAGE / KERNEL_PAGE;
     thread_local! {
         static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let ww = lock_write_watch(first * PAGE, last * PAGE);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let (failed, pages): (bool, Vec<(usize, u16)>) = FOUND.with(|cell| {
@@ -529,11 +543,7 @@ pub(crate) fn writes_marked(
         }
     });
     if failed {
-        drop(ww);
-        if !guarded {
-            return None;
-        }
-        return writes_guarded_marked(start, end, marks);
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -541,6 +551,222 @@ pub(crate) fn writes_marked(
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
     }
+    Some(pages)
+}
+
+/// Coalesces write-watch queries across a submission's `(root_key, start, end)`
+/// buffer spans into sorted intervals queried once up front (`VICTORY_ASK_ONCE=1`).
+pub(crate) fn ask_once(spans: &[(usize, usize, usize)]) {
+    if !ask_once_enabled() {
+        return;
+    }
+    ask_once_end();
+    let mut page_spans: Vec<(usize, usize, usize)> = spans
+        .iter()
+        .filter(|&&(_, start, end)| start < end && !known_view(start))
+        .map(|&(root, start, end)| (root, start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if page_spans.is_empty() {
+        return;
+    }
+    page_spans.sort_unstable_by_key(|&(root, first, _)| (root, first));
+    // Merge overlapping/nearby page spans only within the same `Shadow` allocation
+    // (`root_key`) because `GetWriteWatch` fails across separate allocations.
+    const MAX_GAP_PAGES: usize = 64; // 4 MiB
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(page_spans.len().min(512));
+    let (mut cur_root, mut cur_first, mut cur_last) = page_spans[0];
+    for &(root, first, last) in &page_spans[1..] {
+        if root == cur_root && first <= cur_last.saturating_add(MAX_GAP_PAGES) {
+            cur_last = cur_last.max(last);
+        } else {
+            coalesced.push((cur_first, cur_last));
+            cur_root = root;
+            cur_first = first;
+            cur_last = last;
+        }
+    }
+    coalesced.push((cur_first, cur_last));
+
+    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(coalesced.len());
+    for (first, last) in coalesced {
+        let ww = lock_write_watch(first * PAGE, last * PAGE);
+        if let Some(pages) = query_write_watch_locked(first, last) {
+            let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            if !pages.is_empty() {
+                let _ = journal_record_and_read_marked(&pages, step_now, first, last, true, None);
+            }
+            covered.push((first, last));
+        }
+        drop(ww);
+    }
+    if covered.is_empty() {
+        return;
+    }
+    covered.sort_unstable_by_key(|&(a, _)| a);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
+    for (first, last) in covered {
+        if let Some((_, cur_last)) = merged.last_mut()
+            && first <= *cur_last
+        {
+            *cur_last = (*cur_last).max(last);
+        } else {
+            merged.push((first, last));
+        }
+    }
+    let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+    ahead.ranges = merged;
+    ahead.asked = final_now;
+    AHEAD_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Extends an active [`ask_once`] submission window with additional `(root_key, start, end)`
+/// spans (e.g. bindless `BindlessPlan::reads`) not yet covered by `AHEAD`.
+pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
+    if !ask_once_enabled() || spans.is_empty() {
+        return;
+    }
+    if !AHEAD_ACTIVE.load(Ordering::Acquire) {
+        ask_once(spans);
+        return;
+    }
+    let uncovered: Vec<(usize, usize, usize)> = {
+        let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+        spans
+            .iter()
+            .filter_map(|&(root, start, end)| {
+                if start >= end || known_view(start) {
+                    return None;
+                }
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
+                if idx > 0 && ahead.ranges[idx - 1].1 >= last {
+                    return None;
+                }
+                Some((root, first, last))
+            })
+            .collect()
+    };
+    if uncovered.is_empty() {
+        return;
+    }
+    let mut page_spans = uncovered;
+    page_spans.sort_unstable_by_key(|&(root, first, _)| (root, first));
+    const MAX_GAP_PAGES: usize = 64; // 4 MiB
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(page_spans.len().min(256));
+    let (mut cur_root, mut cur_first, mut cur_last) = page_spans[0];
+    for &(root, first, last) in &page_spans[1..] {
+        if root == cur_root && first <= cur_last.saturating_add(MAX_GAP_PAGES) {
+            cur_last = cur_last.max(last);
+        } else {
+            coalesced.push((cur_first, cur_last));
+            cur_root = root;
+            cur_first = first;
+            cur_last = last;
+        }
+    }
+    coalesced.push((cur_first, cur_last));
+
+    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(coalesced.len());
+    for (first, last) in coalesced {
+        let ww = lock_write_watch(first * PAGE, last * PAGE);
+        if let Some(pages) = query_write_watch_locked(first, last) {
+            let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            if !pages.is_empty() {
+                let _ = journal_record_and_read_marked(&pages, step_now, first, last, true, None);
+            }
+            covered.push((first, last));
+        }
+        drop(ww);
+    }
+    if covered.is_empty() {
+        return;
+    }
+    let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+    ahead.ranges.extend(covered);
+    ahead.ranges.sort_unstable_by_key(|&(a, _)| a);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ahead.ranges.len());
+    for (first, last) in ahead.ranges.drain(..) {
+        if let Some((_, cur_last)) = merged.last_mut()
+            && first <= *cur_last
+        {
+            *cur_last = (*cur_last).max(last);
+        } else {
+            merged.push((first, last));
+        }
+    }
+    ahead.ranges = merged;
+    ahead.asked = ahead.asked.max(final_now);
+}
+
+/// Records our own write to title memory during a submission while [`ask_once`]
+/// is active so subsequent refreshes in the same submission see the new bytes.
+pub(crate) fn ask_once_wrote(start: usize, len: usize) {
+    if !AHEAD_ACTIVE.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let (first, last) = (start / PAGE, start.saturating_add(len).div_ceil(PAGE));
+    let pages: Vec<(usize, u16)> = (first..last).map(|p| (p, u16::MAX)).collect();
+    let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+    if !AHEAD_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    ahead.asked = now;
+    let _ = journal_record_and_read_marked(&pages, now, first, last, false, None);
+}
+
+/// Ends the active submission-wide [`ask_once`] window.
+pub(crate) fn ask_once_end() {
+    if AHEAD_ACTIVE.swap(false, Ordering::AcqRel) {
+        AHEAD
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .ranges
+            .clear();
+    }
+}
+
+/// [`writes`] that also records per-2 MiB chunk marks into `marks` under
+/// the same journal shard lock (`VICTORY_COLD_SKIP`, `crate::cold_skip`).
+pub(crate) fn writes_marked(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_marked_inner(start, end, guarded, marks, true)
+}
+
+fn writes_marked_inner(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    marks: Option<&mut Vec<(usize, u64)>>,
+    use_ahead: bool,
+) -> Option<(u64, Vec<(usize, u64)>)> {
+    if guarded && known_view(start) {
+        return writes_guarded_marked(start, end, marks);
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if use_ahead && AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
+        let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+        let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
+        if idx > 0 && ahead.ranges[idx - 1].1 >= last {
+            let asked = ahead.asked;
+            drop(ahead);
+            return Some((asked, journal_read_range_marked(first, last, marks)));
+        }
+    }
+    let ww = lock_write_watch(first * PAGE, last * PAGE);
+    let Some(pages) = query_write_watch_locked(first, last) else {
+        drop(ww);
+        if !guarded {
+            return None;
+        }
+        return writes_guarded_marked(start, end, marks);
+    };
     let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     if pages.is_empty() {
         drop(ww);
@@ -664,6 +890,13 @@ pub(crate) fn holes_once() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HOLES_ONCE").is_some_and(|v| v == "1"))
+}
+
+/// Whether uncommitted / inaccessible `MEM_PRIVATE` holes are cached in `HoleCache`
+/// alongside `MEM_MAPPED` holes and checked before `read()` (`VICTORY_PRIVATE_HOLES=1`).
+pub(crate) fn private_holes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRIVATE_HOLES").is_some_and(|v| v == "1"))
 }
 
 static HOLE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -1518,7 +1751,8 @@ fn view_run(block: usize, to: usize) -> (usize, bool) {
                 let mut c = HOLE_CACHE.write().unwrap_or_else(|e| e.into_inner());
                 HoleCache::insert(&mut c.guardable, g_lo, g_hi);
             }
-        } else if info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED
+        } else if (info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED
+            || private_holes_enabled())
             && (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS)
         {
             record_unmapped_hole(base, region_end);
@@ -2073,6 +2307,8 @@ pub unsafe fn release_title_allocation(address: *mut std::ffi::c_void) -> bool {
         }
         remapped_locked(&mut g, base, end, false);
     }
+    clear_cached_unmapped(base, end);
+    clear_cached_guardable(base / BLOCK, end.div_ceil(BLOCK));
     remapped_notify(base, end);
     true
 }
@@ -3213,5 +3449,77 @@ mod tests {
             assert_ne!(UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }), 0);
             assert_ne!(CloseHandle(section), 0);
         }
+    }
+
+    #[test]
+    fn ask_once_coalesces_writes_and_sees_ask_once_wrote() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 4 * PAGE;
+        // SAFETY: write-watched private test allocation owned by this test.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        reset_write_watch(base, len);
+
+        // Touch pages 0 and 3 before ask_once.
+        // SAFETY: live writeable pages inside `base..base+len`.
+        unsafe {
+            (base as *mut u8).write(1);
+            ((base + 3 * PAGE) as *mut u8).write(2);
+        }
+
+        // Manually exercise the coalesced window even without env var set.
+        super::ask_once_end();
+        let ww = super::lock_write_watch(base, base + len);
+        let pages = super::query_write_watch_locked(base / PAGE, (base + len) / PAGE)
+            .expect("write watch");
+        let step_now = super::ASKED.fetch_add(1, super::Ordering::AcqRel) + 1;
+        let _ = super::journal_record_and_read_marked(
+            &pages,
+            step_now,
+            base / PAGE,
+            (base + len) / PAGE,
+            true,
+            None,
+        );
+        drop(ww);
+        let final_now = super::ASKED.fetch_add(1, super::Ordering::AcqRel) + 1;
+        {
+            let mut ahead = super::AHEAD.write().unwrap_or_else(|e| e.into_inner());
+            ahead.ranges = vec![(base / PAGE, (base + len) / PAGE)];
+            ahead.asked = final_now;
+            super::AHEAD_ACTIVE.store(true, super::Ordering::Release);
+        }
+
+        let (ask1, w1) = writes_marked(base, base + len, false, None).unwrap();
+        assert_eq!(ask1, final_now);
+        assert!(w1.iter().any(|&(p, _)| p == base / PAGE));
+        assert!(w1.iter().any(|&(p, _)| p == base / PAGE + 3));
+
+        // Second query in the same submission sees no newer epoch than ask1 on clean pages.
+        let (ask2, w2) = writes_marked(base, base + len, false, None).unwrap();
+        assert!(w2.iter().all(|&(_, a)| a <= ask1));
+        assert_eq!(ask2, ask1);
+
+        // Simulate Step::Copy writing page 2 mid-submission.
+        super::ask_once_wrote(base + 2 * PAGE, PAGE);
+        let (ask3, w3) = writes_marked(base + 2 * PAGE, base + 3 * PAGE, false, None).unwrap();
+        assert!(ask3 > ask1);
+        assert!(w3.iter().any(|&(p, a)| p == base / PAGE + 2 && a > ask1));
+
+        super::ask_once_end();
+        assert!(!super::AHEAD_ACTIVE.load(super::Ordering::Acquire));
+        journal_clear_range(base / PAGE, (base + len).div_ceil(PAGE));
+        // SAFETY: frees test allocation.
+        unsafe { assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0) };
     }
 }

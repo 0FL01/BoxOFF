@@ -9,31 +9,75 @@ use super::container::SigElement;
 use super::shader::Shader;
 use crate::dxbc::{Container, FourCC};
 
+const VERTICES: u32 = 6;
+const MAX_SCALARS: u32 = 1024;
+
 /// The geometry shader (a DXIL container) between a vertex shader whose
-/// translation is `vs` and its pixel shader, for rectangle lists. `None` if
-/// the vertex shader's outputs cannot be passed on (a system value other
-/// than the position, or no position).
-pub fn rectangle_geometry(vs: &[u8]) -> Option<Vec<u8>> {
+/// translation is `vs` and, if the pipeline has one, its pixel shader `ps`,
+/// for rectangle lists. `None` if the vertex shader's outputs cannot be
+/// passed on or exceed the geometry shader output budget.
+pub fn rectangle_geometry(vs: &[u8], ps: Option<&[u8]>) -> Option<Vec<u8>> {
     let container = Container::parse(vs).ok()?;
-    let outputs = super::signature(container.part(FourCC::OSG1)?.data).ok()?;
-    let position = outputs.iter().position(|e| e.kind == 3)?;
-    if outputs.iter().any(|e| !matches!(e.kind, 0 | 3)) || outputs[position].cols != 4 {
+    let mut outputs = super::signature(container.part(FourCC::OSG1)?.data).ok()?;
+    if outputs.iter().any(|e| e.row.is_none()) {
         return None;
     }
+    let position = outputs
+        .iter()
+        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)?;
+    let ps_inputs = match ps {
+        Some(ps) => {
+            let c = Container::parse(ps).ok()?;
+            match c.part(FourCC::ISG1) {
+                Some(part) => super::signature(part.data).ok()?,
+                None => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
     let mut s = Shader::new(false);
     s.rectangles = true;
-    let all = |e: &SigElement| SigElement {
-        usage: (1 << e.cols) - 1,
-        // Linear; the position without perspective, integers flat.
-        interp: match (e.kind, e.comp) {
+    for e in &mut outputs {
+        e.usage = (1 << e.cols) - 1;
+        // Interpolation as `emit_program` declares a vertex shader's
+        // outputs; a geometry shader's inputs carry the same modes.
+        e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
-            (_, 9) => 2,
-            _ => 1,
-        },
-        ..e.clone()
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+    }
+    let vs_len = outputs.len();
+    s.inputs = outputs.clone();
+    // The primitive id the pixel shader declares, as one more output.
+    let wanted = ps_inputs
+        .iter()
+        .find(|e| e.kind == 10 && e.row.is_some())
+        .filter(|_| !outputs.iter().any(|o| o.kind == 10));
+    let primitive = match wanted {
+        Some(e) => {
+            let clash = outputs.iter().any(|o| {
+                let overlap = o.col < e.col + e.cols && e.col < o.col + o.cols;
+                o.row == e.row && (o.interp != 1 || overlap)
+            });
+            if clash {
+                return None;
+            }
+            outputs.push(SigElement {
+                interp: 1,
+                usage: (1 << e.cols) - 1,
+                ..e.clone()
+            });
+            Some(outputs.len() - 1)
+        }
+        None => None,
     };
-    s.inputs = outputs.iter().map(all).collect();
-    s.outputs = outputs.iter().map(all).collect();
+    let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+    if scalars * VERTICES > MAX_SCALARS {
+        return None;
+    }
+    s.outputs = outputs.clone();
 
     // The corner is opposite the longest edge. Positions of one rectangle
     // share their w.
@@ -58,49 +102,65 @@ pub fn rectangle_geometry(vs: &[u8]) -> Option<Vec<u8>> {
     let over2 = s.m.cmp(b, pred::OGE, edges[0], edges[2]);
     let over = s.m.bin(b, Bin::And, over1, over2);
     let corner = s.m.select(b, over, vertex[0], rest);
-    // The two vertices after it, in order.
-    let next = |s: &mut Shader, v: V| {
-        let last = s.m.cmp(b, pred::EQ, v, vertex[2]);
-        let more = s.m.bin(b, Bin::Add, v, vertex[1]);
-        s.m.select(b, last, vertex[0], more)
-    };
-    let one = next(&mut s, corner);
-    let two = next(&mut s, one);
+    let is_c0 = s.m.cmp(b, pred::EQ, corner, vertex[0]);
+    let is_c1 = s.m.cmp(b, pred::EQ, corner, vertex[1]);
 
-    for v in vertex {
-        for (id, e) in outputs.iter().enumerate() {
-            for col in 0..e.cols {
-                let x = input(&mut s, id, e, col, v);
-                output(&mut s, id, e, col, x);
-            }
+    // Every input of the three vertices: [element][column][vertex].
+    let mut corners: Vec<Vec<[V; 3]>> = Vec::with_capacity(vs_len);
+    for (id, e) in outputs[..vs_len].iter().enumerate() {
+        let mut columns = Vec::with_capacity(usize::from(e.cols));
+        for col in 0..e.cols {
+            columns.push(vertex.map(|v| input(&mut s, id, e, col, v)));
         }
-        stream(&mut s, "emitStream", 97);
+        corners.push(columns);
     }
-    stream(&mut s, "cutStream", 98);
-    // The other half turned by 180 degrees (the same winding), a vertex of
-    // the title's leading it: that one gives flat attributes.
-    for k in 0..3 {
-        for (id, e) in outputs.iter().enumerate() {
-            for col in 0..e.cols {
-                let x = match k {
-                    0 => input(&mut s, id, e, col, two),
-                    1 => input(&mut s, id, e, col, one),
-                    _ => {
-                        let c = input(&mut s, id, e, col, corner);
-                        if e.comp == 9 {
-                            let (p, q) =
-                                (input(&mut s, id, e, col, one), input(&mut s, id, e, col, two));
-                            let sum = s.m.bin(b, Bin::Add, p, q);
-                            s.m.bin(b, Bin::Sub, sum, c)
-                        } else {
-                            c
-                        }
-                    }
-                };
-                output(&mut s, id, e, col, x);
+    let mut emitted: Vec<Vec<[V; 6]>> = Vec::with_capacity(vs_len);
+    for (id, columns) in corners.iter().enumerate() {
+        let float = outputs[id].comp == 9;
+        let mut out = Vec::with_capacity(columns.len());
+        for &[p0, p1, p2] in columns {
+            let fourth = if float {
+                let a_12 = s.m.select(b, is_c1, p2, p0);
+                let a = s.m.select(b, is_c0, p1, a_12);
+                let other_12 = s.m.select(b, is_c1, p0, p1);
+                let other = s.m.select(b, is_c0, p2, other_12);
+                let at_12 = s.m.select(b, is_c1, p1, p2);
+                let at = s.m.select(b, is_c0, p0, at_12);
+                let sum = s.m.bin(b, Bin::Add, a, other);
+                s.m.bin(b, Bin::Sub, sum, at)
+            } else {
+                // Provoking vertex is `v0`: flat/integer outputs follow `v0`.
+                p0
+            };
+            // Keep `v0` as provoking vertex for both triangles:
+            // corner 0: (v0, v1, v3), (v0, v3, v2)
+            // corner 1: (v0, v1, v2), (v0, v2, v3)
+            // corner 2: (v0, v1, v2), (v0, v3, v1)
+            let third = s.m.select(b, is_c0, fourth, p2);
+            let fifth = s.m.select(b, is_c1, p2, fourth);
+            let sixth = s.m.select(b, is_c0, p2, p1);
+            let sixth = s.m.select(b, is_c1, fourth, sixth);
+            out.push([p0, p1, third, p0, fifth, sixth]);
+        }
+        emitted.push(out);
+    }
+    let number = primitive.map(|id| {
+        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
+        (id, n)
+    });
+    for v_out in 0..VERTICES as usize {
+        for (id, columns) in emitted.iter().enumerate() {
+            for (col, values) in columns.iter().enumerate() {
+                output(&mut s, id, &outputs[id], col as u8, values[v_out]);
             }
         }
+        if let Some((id, n)) = number {
+            output(&mut s, id, &outputs[id], 0, n);
+        }
         stream(&mut s, "emitStream", 97);
+        if v_out == 2 {
+            stream(&mut s, "cutStream", 98);
+        }
     }
     s.m.terminate(b, Term::Ret);
     Some(s.finish())
@@ -238,7 +298,7 @@ mod tests {
         let mut vs = vertex_shader(0);
         v.validate(&mut vs).unwrap();
         v.validate(&mut pixel_shader()).unwrap();
-        let mut gs = rectangle_geometry(&vs).unwrap();
+        let mut gs = rectangle_geometry(&vs, None).unwrap();
         let ours = gs[4..20].to_vec();
         v.validate(&mut gs).unwrap();
         assert_eq!(gs[4..20], ours[..], "our hash differs from the validator's");
@@ -254,7 +314,7 @@ mod tests {
             let Ok(host) = Host::new(warp) else { continue };
             for corner in 0..3 {
                 let vs = host_shader(HwStage::Vs, vertex_shader(corner));
-                let gs = rectangle_geometry(&vs.dxil).unwrap();
+                let gs = rectangle_geometry(&vs.dxil, Some(&ps.dxil)).unwrap();
                 let (root, pso) = match host.geometry_pipeline(&vs, &gs, &ps) {
                     Ok(made) => made,
                     Err(e) => panic!("warp {warp}: {e}"),

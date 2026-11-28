@@ -1911,29 +1911,44 @@ impl HostHeap {
                     });
             if made[index as usize] != key || gone {
                 let later = !for_draw && is_buf;
-                made[index as usize] = if later { 0 } else { key };
-                if later {
-                    self.made_now[index as usize].store(0, Ordering::Release);
-                }
-                let kept = if later {
-                    None
-                } else {
-                    make(&view, self.cpu(index))
-                };
-                if kept.is_none() && !self.sampler {
-                    null_for(&view, self.cpu(index));
-                }
-                self.keep_with_view(index, kept.flatten(), &view);
-                // The stride, count, and title base address are the title view's,
-                // however and whenever the host view is made.
-                self.set_slot_meta(
-                    index,
-                    view_stride(&view),
-                    view_count(&view),
-                    buffer_range(&view).map_or(0, |(a, _)| a),
-                );
-                if !later {
-                    self.made_now[index as usize].store(key, Ordering::Release);
+                let shown = made[index as usize];
+                let keep_old = later
+                    && keep_views()
+                    && shown != 0
+                    && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| {
+                        let k = kin(&old, &view);
+                        if k == Kin::Same {
+                            KEPT_VIEWS.fetch_add(1, Ordering::Relaxed);
+                            true
+                        } else {
+                            is_texture_view(&old) && k.kept(keep_shown())
+                        }
+                    });
+                if !keep_old {
+                    made[index as usize] = if later { 0 } else { key };
+                    if later {
+                        self.made_now[index as usize].store(0, Ordering::Release);
+                    }
+                    let kept = if later {
+                        None
+                    } else {
+                        make(&view, self.cpu(index))
+                    };
+                    if kept.is_none() && !self.sampler {
+                        null_for(&view, self.cpu(index));
+                    }
+                    self.keep_with_view(index, kept.flatten(), &view);
+                    // The stride, count, and title base address are the title view's,
+                    // however and whenever the host view is made.
+                    self.set_slot_meta(
+                        index,
+                        view_stride(&view),
+                        view_count(&view),
+                        buffer_range(&view).map_or(0, |(a, _)| a),
+                    );
+                    if !later {
+                        self.made_now[index as usize].store(key, Ordering::Release);
+                    }
                 }
             }
         }
@@ -2076,8 +2091,15 @@ impl HostHeap {
             if res.is_none() {
                 null_for(view, self.cpu(index));
                 made[index as usize] = 0;
+                self.set_stride(index, 0);
             } else {
                 made[index as usize] = key;
+                self.set_slot_meta(
+                    index,
+                    view_stride(view),
+                    view_count(view),
+                    buffer_range(view).map_or(0, |(a, _)| a),
+                );
             }
             self.keep_ref(index, res.as_ref());
             self.made_now[index as usize].store(made[index as usize], Ordering::Release);
@@ -3249,24 +3271,67 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
     }
 }
 
-/// Element byte stride of `view` for the runtime stride table (`0` for
-/// non-buffer views or descriptors without a known element size).
-fn view_stride(view: &View) -> u32 {
-    let bytes = match view {
-        View::Shader(_, Some(desc)) => element_size(&srv_desc(desc)),
-        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10]
-            .try_into()
-            .ok()
-            .map_or(0, |w: &[u32; 10]| element_size(&srv_desc(w))),
-        View::Unordered(_, _, Some(desc)) => uav_element_size(&uav_desc(desc)).unwrap_or(0),
-        View::Placed(true, resource, desc) if resource[0] == 1 => desc[..10]
-            .try_into()
-            .ok()
-            .and_then(|w: &[u32; 10]| uav_element_size(&uav_desc(w)))
-            .unwrap_or(0),
+/// Integer-view flags packed into the high two bits of [`view_stride`] for
+/// typed buffer views of integer (`UINT`/`SINT`) formats (`VIEW_INTEGER`,
+/// `VIEW_SIGNED` in `victory_shader::emit`).
+fn integer_format_kind(format: u32) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
+    }
+}
+
+/// Element byte stride and integer-view flags of `view` for the runtime
+/// stride table (`0` for non-buffer views or descriptors without a known
+/// element size).
+fn view_stride(view: &View) -> u32 {
+    use victory_shader::emit::STRIDE_MASK;
+    let srv_meta = |w: &[u32; 10]| -> (u64, u32) {
+        let desc = srv_desc(w);
+        let bytes = element_size(&desc);
+        let kind = if desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+            // SAFETY: a buffer view's union member.
+            let buf = unsafe { desc.Anonymous.Buffer };
+            if buf.StructureByteStride == 0 && (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0) {
+                integer_format_kind(desc.Format.0 as u32)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        (bytes, kind)
     };
-    u32::try_from(bytes).unwrap_or(0)
+    let uav_meta = |w: &[u32; 10]| -> (u64, u32) {
+        let desc = uav_desc(w);
+        let bytes = uav_element_size(&desc).unwrap_or(0);
+        let kind = if desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+            // SAFETY: a buffer view's union member.
+            let buf = unsafe { desc.Anonymous.Buffer };
+            if buf.StructureByteStride == 0 && (buf.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0) {
+                integer_format_kind(desc.Format.0 as u32)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        (bytes, kind)
+    };
+    let (bytes, kind) = match view {
+        View::Shader(_, Some(desc)) => srv_meta(desc),
+        View::Placed(false, resource, desc) if resource[0] == 1 => {
+            desc[..10].try_into().ok().map_or((0, 0), srv_meta)
+        }
+        View::Unordered(_, _, Some(desc)) => uav_meta(desc),
+        View::Placed(true, resource, desc) if resource[0] == 1 => {
+            desc[..10].try_into().ok().map_or((0, 0), uav_meta)
+        }
+        _ => (0, 0),
+    };
+    (u32::try_from(bytes).unwrap_or(0) & STRIDE_MASK) | kind
 }
 
 /// The elements of the title's buffer view `view` (0 for other views).
@@ -3919,6 +3984,125 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// Whether `view` is of a texture the title may fill itself: a texture it
+/// placed in memory, or a texture object.
+pub(crate) fn is_texture_view(view: &View) -> bool {
+    match view {
+        View::Placed(false, resource, _) => resource[0] != 1,
+        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        _ => false,
+    }
+}
+
+pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a slot written with another view of the placed texture it
+/// shows keeps showing the old one until the new is made;
+/// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
+fn keep_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// What the texture view a slot is written with has to do with the one it
+/// shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kin {
+    /// A view of the same placed texture ([`same_placed_texture`]).
+    Same,
+    /// A texture of the same description placed elsewhere (moved, or one of
+    /// its kind).
+    Moved,
+    /// One of the same format and shape in another size: the same texture
+    /// with more or fewer levels, as a title streams it.
+    Sized,
+    /// A view of the same dimension, of another texture.
+    Other,
+    /// A view no shader that reads the one can read.
+    None,
+}
+
+impl Kin {
+    /// Whether the slot goes on showing what it shows, by [`keep_shown`].
+    fn kept(self, keep: u8) -> bool {
+        match self {
+            Kin::Same => true,
+            Kin::Moved | Kin::Sized => keep >= 1,
+            Kin::Other => keep >= 2,
+            Kin::None => false,
+        }
+    }
+}
+
+/// [`Kin`] of the view `old`, which a slot shows, and `new`.
+fn kin(old: &View, new: &View) -> Kin {
+    if same_placed_texture(old, new) {
+        return Kin::Same;
+    }
+    if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
+        if a[0] == 1 || b[0] == 1 || from[1] != to[1] {
+            return Kin::None;
+        }
+        // (Width, 64 bits, height, depth and levels, format: words 4 to 8.)
+        if a[0] == b[0] && a[2..13] == b[2..13] {
+            return Kin::Moved;
+        }
+        let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
+        return if from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
+            Kin::Sized
+        } else {
+            Kin::Other
+        };
+    }
+    let dimension = |view: &View| match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        View::Shader(r, Some(desc))
+            if crate::resource::buffer_bytes(*r as crate::object::This).is_none() =>
+        {
+            desc[1]
+        }
+        _ => 0,
+    };
+    match (dimension(old), dimension(new)) {
+        (0, _) | (_, 0) => Kin::None,
+        (a, b) if a == b => Kin::Other,
+        _ => Kin::None,
+    }
+}
+
+/// Whether a slot that is written with a view of another texture goes on
+/// showing the one it shows until the new one is made and its upload has run
+/// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
+/// texture; 1: one of the same kind in another place or size; 2: any of the
+/// same dimension.
+fn keep_shown() -> u8 {
+    static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// Whether both are shader views of one texture the title placed in
+/// memory: the same address and the same resource description, whatever
+/// part of it each shows.
+fn same_placed_texture(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
+            // (Words 1 and 13 are the filler of the description's layout, not
+            // part of what a texture is: `crate::resource::texture_at`.)
+            let same = |from: usize, to: usize| resource[from..to] == other[from..to];
+            resource[0] != 1
+                && resource[0] == other[0]
+                && same(2, 13)
+                && desc[10..12] == other_desc[10..12]
+        }
+        _ => false,
+    }
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -4179,6 +4363,24 @@ mod tests {
         assert_eq!(half_view(&View::Unordered(7, 0, Some(words(10, 4)))), None);
         assert_eq!(half_view(&View::Shader(7, None)), None);
         assert_eq!(half_view(&View::Constant(0x1000, 256)), None);
+    }
+
+    #[test]
+    fn view_stride_encodes_integer_and_signed_flags_for_typed_buffers() {
+        use victory_shader::emit::{STRIDE_MASK, VIEW_INTEGER, VIEW_SIGNED};
+        const BUFFER: u32 = 1;
+        let words = |format: u32| [format, BUFFER, 5768, 0, 0, 0, 64, 0, 0, 0];
+        let s_uint = view_stride(&View::Unordered(7, 0, Some(words(12)))); // R16G16B16A16_UINT
+        assert_eq!(s_uint & !STRIDE_MASK, VIEW_INTEGER);
+        assert_eq!(s_uint & STRIDE_MASK, 8);
+        let s_uint16 = view_stride(&View::Shader(7, Some(words(57)))); // R16_UINT
+        assert_eq!(s_uint16 & !STRIDE_MASK, VIEW_INTEGER);
+        assert_eq!(s_uint16 & STRIDE_MASK, 2);
+        let s_sint = view_stride(&View::Unordered(7, 0, Some(words(59)))); // R16_SINT
+        assert_eq!(s_sint & !STRIDE_MASK, VIEW_INTEGER | VIEW_SIGNED);
+        assert_eq!(s_sint & STRIDE_MASK, 2);
+        let s_float = view_stride(&View::Unordered(7, 0, Some(words(10)))); // R16G16B16A16_FLOAT
+        assert_eq!(s_float, 8);
     }
 
     /// The buffer views through which the integers a shader moves halves
@@ -5340,6 +5542,70 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Unaligned search window [62, 134)
         assert_eq!(t.find_run(62, 134, 72), Some(62));
         assert_eq!(t.find_run(62, 134, 73), None);
+    }
+
+    #[test]
+    fn views_of_one_placed_texture_are_told_by_address_and_description() {
+        let texture = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let view = |resource: [u32; 14], first_mip: u32, address: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[4], desc[5], desc[10], desc[11]) =
+                (98, 4, first_mip, 8 - first_mip, address, 0xb);
+            View::Placed(false, resource, desc)
+        };
+        let low = view(texture, 3, 0x1000_0000);
+        assert!(same_placed_texture(&low, &view(texture, 0, 0x1000_0000)));
+        assert!(!same_placed_texture(&low, &view(texture, 3, 0x2000_0000)));
+        let mut wider = texture;
+        wider[4] = 1024;
+        assert!(!same_placed_texture(&low, &view(wider, 3, 0x1000_0000)));
+        let mut buffer = texture;
+        buffer[0] = 1;
+        assert!(!same_placed_texture(
+            &view(buffer, 3, 0x1000_0000),
+            &view(buffer, 3, 0x1000_0000)
+        ));
+        let View::Placed(_, resource, desc) = low.clone() else {
+            unreachable!()
+        };
+        assert!(!same_placed_texture(
+            &low,
+            &View::Placed(true, resource, desc)
+        ));
+        assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    #[test]
+    fn a_slot_shows_on_what_can_stand_for_its_new_texture() {
+        let texture = [3, 0, 0, 0, 512, 0, 256, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let view = |resource: [u32; 14], format: u32, dimension: u32, address: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[10], desc[11]) = (format, dimension, address, 0xb);
+            View::Placed(false, resource, desc)
+        };
+        let old = view(texture, 98, 4, 0x1000_0000);
+        let mut twice = texture;
+        (twice[4], twice[6], twice[7]) = (1024, 512, 0x9_0001);
+        let mut square = texture;
+        square[6] = 512;
+        let mut buffer = texture;
+        buffer[0] = 1;
+        assert_eq!(kin(&old, &view(texture, 98, 4, 0x1000_0000)), Kin::Same);
+        assert_eq!(kin(&old, &view(texture, 98, 4, 0x2000_0000)), Kin::Moved);
+        assert_eq!(kin(&old, &view(twice, 98, 4, 0x2000_0000)), Kin::Sized);
+        assert_eq!(kin(&old, &view(square, 98, 4, 0x2000_0000)), Kin::Other);
+        assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
+        assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
+        assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
+        for (k, kept) in [
+            (Kin::Same, [true; 3]),
+            (Kin::Moved, [false, true, true]),
+            (Kin::Sized, [false, true, true]),
+            (Kin::Other, [false, false, true]),
+            (Kin::None, [false; 3]),
+        ] {
+            assert_eq!([0, 1, 2].map(|keep| k.kept(keep)), kept, "{k:?}");
+        }
     }
 }
 

@@ -197,3 +197,23 @@ pub(crate) fn record(
     }
     true
 }
+
+/// Select a legal float-sampled view of a display plane, preserving a typed
+/// resource's format. Typeless resources use the corresponding display type.
+pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.DepthOrArraySize != 1
+        || d.SampleDesc.Count != 1
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+    {
+        return None;
+    }
+    match d.Format.0 {
+        9 => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        23 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+        27 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+        10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
+        _ => None,
+    }
+}

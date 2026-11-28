@@ -44,6 +44,9 @@ pub(crate) struct Pending {
     begun: OnceLock<Instant>,
     /// Whether a replacement worker was started for it ([`stuck`]).
     replaced: AtomicBool,
+    /// Whether any shader stage in this pipeline is intentionally left out
+    /// (e.g. hair disabled, activate rays, or RT resolve without BVH).
+    left_out: bool,
     /// A pass over the screen (see [`GraphicsState::screen_pass`]).
     screen: bool,
     /// A single-stage compute pipeline, prioritized and budgeted separately under Wine.
@@ -77,7 +80,9 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let left_out = shaders.iter().any(|s| s.hair);
         Pending {
+            left_out,
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             compute: matches!(shaders.as_slice(), [cs] if cs.stage == "compute"),
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
@@ -264,6 +269,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -349,6 +357,9 @@ fn start(p: &Arc<Pending>, now: bool) {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.left_out {
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);

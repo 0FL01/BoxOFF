@@ -121,7 +121,8 @@ pub use container::MESH_OUTPUT_LIMIT;
 pub use rectangle::rectangle_geometry;
 pub use sampler::StaticSampler;
 pub use shader::{
-    ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE, WRITE_MARKS_SPACE, constants_raw,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_MASK, STRIDE_SPACE, USER_DATA_SPACE, VIEW_INTEGER,
+    VIEW_SIGNED, WRITE_MARKS_SPACE, constants_raw,
 };
 
 /// The loop limit without an override: 2^20.

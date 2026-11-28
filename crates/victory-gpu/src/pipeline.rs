@@ -79,9 +79,21 @@ pub(crate) struct Shader {
 /// driver to compile, running it with no rays behind it loses lighting,
 /// shadows and reflections (`Belobug` `6986a571`).
 #[cfg(windows)]
+fn skip_rt_resolve_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_RT_RESOLVE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
 fn idle_without_rays(container: &[u8]) -> bool {
-    const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
-    !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
+    const ACTIVATE: &[u8] = b"CS_ScreenProbes_ActivateRays";
+    const RESOLVE: &[u8] = b"CS_RaytracingResolve";
+    if victory_shader::emit::rays() {
+        return false;
+    }
+    container.windows(ACTIVATE.len()).any(|w| w == ACTIVATE)
+        || (skip_rt_resolve_enabled()
+            && container.windows(RESOLVE.len()).any(|w| w == RESOLVE))
 }
 
 /// Whether a container's program is one of those that animate and draw hair
