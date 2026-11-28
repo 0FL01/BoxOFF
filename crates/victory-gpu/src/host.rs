@@ -128,6 +128,8 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static PREP_STAGE_US: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 struct Flight {
     number: u64,
@@ -287,11 +289,47 @@ pub(crate) fn late_signal(
     if line.line.is_empty() && !line.settling {
         return Err((fence, value));
     }
+    fence.queue_signal(value);
     line.line.push_back(Late::Signal(fence, value));
     drop(line);
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
+    crate::timeline::wake();
     Ok(())
+}
+
+pub(crate) fn late_met_known(wait: &crate::memwait::Wait) -> bool {
+    if !relay() || wait.bytes == 0 || wait.address < 0x10000 {
+        return false;
+    }
+    let end = wait.address.saturating_add(wait.bytes);
+    let line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+    if line.line.is_empty() {
+        return false;
+    }
+    for item in line.line.iter().rev() {
+        match item {
+            Late::Run(f) => {
+                if touches(&f.written_ranges, wait.address, end)
+                    || f.back.iter().any(|(_, r)| touches(r, wait.address, end))
+                {
+                    return false;
+                }
+            }
+            Late::Write(at, what, n) => {
+                let w_end = at.saturating_add(*n);
+                if *at < end && w_end > wait.address {
+                    return matches!(
+                        what,
+                        crate::queue::Written::Value(v)
+                            if *at == wait.address && *n >= wait.bytes && wait.met(*v)
+                    );
+                }
+            }
+            Late::Signal(..) => {}
+        }
+    }
+    false
 }
 
 fn late_threads() {
@@ -320,7 +358,7 @@ fn late_helper() {
             list.release_kept();
             drop(list);
         }
-        crate::timeline::pump();
+        crate::timeline::wake();
     }
 }
 
@@ -2427,6 +2465,7 @@ impl Host {
                 crate::watch::ask_once_end();
             }
         }
+        let ask_started = std::time::Instant::now();
         let ask_spans = if crate::watch::ask_once_enabled() && !runs.is_empty() {
             let mut spans: Vec<(usize, usize, usize)> = Vec::new();
             for list in runs {
@@ -2434,12 +2473,11 @@ impl Host {
                 for step in &deferred.copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && *len > 0
-                        && (!shadow.is_guarded_known() || shadow.is_sparse())
-                        && (shadow.is_sparse()
-                            || !(crate::watch::known_view(*address)
-                                && crate::watch::known_view(
-                                    address.saturating_add(*len).saturating_sub(1),
-                                )))
+                        && !shadow.is_guarded_known()
+                        && !(crate::watch::known_view(*address)
+                            && crate::watch::known_view(
+                                address.saturating_add(*len).saturating_sub(1),
+                            ))
                     {
                         spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
                     }
@@ -2448,12 +2486,11 @@ impl Host {
             for plan in &batch.ahead {
                 for (shadow, address, len) in plan.reads.iter() {
                     if *len > 0
-                        && (!shadow.is_guarded_known() || shadow.is_sparse())
-                        && (shadow.is_sparse()
-                            || !(crate::watch::known_view(*address)
-                                && crate::watch::known_view(
-                                    address.saturating_add(*len).saturating_sub(1),
-                                )))
+                        && !shadow.is_guarded_known()
+                        && !(crate::watch::known_view(*address)
+                            && crate::watch::known_view(
+                                address.saturating_add(*len).saturating_sub(1),
+                            ))
                     {
                         spans.push((shadow.root_key(), *address, address.saturating_add(*len)));
                     }
@@ -2483,8 +2520,10 @@ impl Host {
         } else {
             None
         };
+        PREP_STAGE_US[0].fetch_add(ask_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let uw_started = std::time::Instant::now();
         if relay_on && allow_multi && self.has_in_flight() {
-            let mut refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
+            let mut refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> =
                 Vec::new();
             for list in runs {
                 for step in &list.deferred().copies {
@@ -2493,24 +2532,25 @@ impl Host {
                         && shadow.writes_pending()
                     {
                         let end = address.saturating_add(*len);
-                        if let Some((_, from, to)) = refresh_spans
+                        if let Some((_, spans)) = refresh_spans
                             .iter_mut()
-                            .find(|(s, _, _)| std::sync::Arc::ptr_eq(s, shadow))
+                            .find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
                         {
-                            *from = (*from).min(*address);
-                            *to = (*to).max(end);
+                            spans.push((*address, end));
                         } else {
-                            refresh_spans.push((shadow.clone(), *address, end));
+                            refresh_spans.push((shadow.clone(), vec![(*address, end)]));
                         }
                     }
                 }
             }
+            for (_, spans) in &mut refresh_spans {
+                join_ranges(spans, std::iter::empty());
+            }
             if !refresh_spans.is_empty() {
                 if !relay_exact() {
-                    if refresh_spans
-                        .iter()
-                        .any(|(s, a, e)| s.stale_under_writes(*a, *e - *a))
-                    {
+                    if refresh_spans.iter().any(|(s, spans)| {
+                        spans.iter().any(|&(a, e)| s.stale_under_writes(a, e - a))
+                    }) {
                         relay_wait(WHY_STALE, |l| l.line.is_empty() && !l.settling);
                         if !ask_spans.is_empty() && crate::watch::ask_once_enabled() {
                             crate::watch::ask_once(&ask_spans);
@@ -2518,28 +2558,32 @@ impl Host {
                     }
                 } else {
                     let mut runs_left = 4096usize;
-                    refresh_spans
-                        .retain(|(s, a, e)| s.merge_under_writes(*a, *e - *a, &mut runs_left));
+                    for (s, spans) in &mut refresh_spans {
+                        spans.retain(|&(a, e)| s.merge_under_writes(a, e - a, &mut runs_left));
+                    }
+                    refresh_spans.retain(|(_, spans)| !spans.is_empty());
                     for _ in 0..3 {
                         if refresh_spans.is_empty() {
                             break;
                         }
-                        let has_pending = refresh_spans
-                            .iter()
-                            .any(|(s, a, e)| s.writes_pending_in(*a, *e));
+                        let has_pending = refresh_spans.iter().any(|(s, spans)| {
+                            spans.iter().any(|&(a, e)| s.writes_pending_in(a, e))
+                        });
                         if has_pending {
                             relay_wait(WHY_STALE, |_| {
-                                refresh_spans
-                                    .iter()
-                                    .all(|(s, a, e)| !s.writes_pending_in(*a, *e))
+                                refresh_spans.iter().all(|(s, spans)| {
+                                    spans.iter().all(|&(a, e)| !s.writes_pending_in(a, e))
+                                })
                             });
                             if !ask_spans.is_empty() && crate::watch::ask_once_enabled() {
                                 crate::watch::ask_once(&ask_spans);
                             }
                         }
                         let mut runs_left = 4096usize;
-                        refresh_spans
-                            .retain(|(s, a, e)| s.merge_under_writes(*a, *e - *a, &mut runs_left));
+                        for (s, spans) in &mut refresh_spans {
+                            spans.retain(|&(a, e)| s.merge_under_writes(a, e - a, &mut runs_left));
+                        }
+                        refresh_spans.retain(|(_, spans)| !spans.is_empty());
                         if !has_pending {
                             break;
                         }
@@ -2553,6 +2597,8 @@ impl Host {
                 }
             }
         }
+        PREP_STAGE_US[1].fetch_add(uw_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let dp_started = std::time::Instant::now();
         if !runs.is_empty() {
             early.take(&mut batch, runs, false);
         }
@@ -2575,13 +2621,20 @@ impl Host {
         for (at, prelude) in record_preludes(&later) {
             lists[at] = prelude;
         }
+        PREP_STAGE_US[2].fetch_add(dp_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         batch.prepare_bindless();
+        let late_early_started = std::time::Instant::now();
         if !runs.is_empty() {
             early.take(&mut batch, runs, true);
         }
         // The textures live (in `early`) until the submission is done.
         let first = early.record(self);
+        PREP_STAGE_US[2].fetch_add(
+            late_early_started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
         drop(_ask_once);
+        let card_started = std::time::Instant::now();
         // Deduplicate GPU write ranges once before execution so VRAM card
         // shadows get pre-uploaded / Wave64-hashed in the same GPU wait.
         let mut card_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
@@ -2654,6 +2707,7 @@ impl Host {
             } else {
                 (None, None, None)
             };
+        PREP_STAGE_US[3].fetch_add(card_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let prepared = std::time::Instant::now();
         // Each run (prelude and list) is a submission of its own: the host
         // resets the device when one submission runs for about 2 s, and
@@ -4123,7 +4177,9 @@ impl HostList {
             shadow.is_card() || shadow.is_sparse(),
             shadow.watched_known(),
         ) {
-            shadow.card_owns(address, len);
+            if !shadow.watched_known() {
+                shadow.card_owns(address, len);
+            }
             return;
         }
         let mut deferred = self.deferred();
@@ -4524,7 +4580,7 @@ impl HostList {
                     .find(|w| w.0 == wait.address);
                 match own {
                     Some((_, crate::queue::Written::Value(v), _)) => !wait.met(*v),
-                    _ => !wait.met(wait.value()),
+                    _ => !wait.met(wait.value()) && !late_met_known(wait),
                 }
             })
             .map(|w| w.1)
@@ -5473,8 +5529,8 @@ fn multi_flight() -> usize {
 fn parallel_preludes(runs: &[&HostList]) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on =
-        *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_PRELUDES").is_some_and(|v| v == "1"));
-    if !on || runs.len() < 4 {
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_PRELUDES").is_none_or(|v| v != "0"));
+    if !on || runs.len() < 2 {
         return false;
     }
     let mut seen = std::collections::HashSet::with_capacity(runs.len());
@@ -5735,17 +5791,12 @@ impl Batch {
         if pieces.is_empty() {
             return;
         }
-        let mut merged_pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
-            Vec::new();
-        for (_, (s, spans)) in pieces {
-            for &(a, b) in spans.as_slice() {
-                merged_pieces.push((s.clone(), a, b));
-            }
-        }
+        let pieces_vec: Vec<(std::sync::Arc<crate::shadow::Shadow>, Spans)> =
+            pieces.into_values().collect();
         let wall = std::time::Instant::now();
-        in_parallel(&merged_pieces, 2, |chunk| {
-            for (s, a, b) in chunk {
-                update_inner(s, *a, b - a, false);
+        in_parallel(&pieces_vec, 1, |chunk| {
+            for (s, spans) in chunk {
+                update_spans_inner(s, spans.as_slice(), false);
             }
         });
         PREPARING[0].fetch_add(wall.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5815,7 +5866,7 @@ impl Batch {
                 let mut spans = Vec::with_capacity(plan.reads.len());
                 for (shadow, address, len) in plan.reads.iter() {
                     if *len > 0
-                        && (!shadow.is_guarded_known() || shadow.is_sparse())
+                        && !shadow.is_guarded_known()
                         && !(crate::watch::known_view(*address)
                             && crate::watch::known_view(
                                 address.saturating_add(*len).saturating_sub(1),
@@ -7070,6 +7121,14 @@ impl Meter {
                     mb as f64 / 1e6,
                 );
             }
+            {
+                let [p_ask, p_uw, p_dp, p_card] = [0, 1, 2, 3].map(|i| {
+                    PREP_STAGE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / beside_frames
+                });
+                tracing::info!(
+                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, card {p_card:.1} ms"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 tracing::info!(
@@ -7190,7 +7249,10 @@ impl Host {
         }
         let state = D3D12_RESOURCE_STATES(state as i32);
         #[cfg(feature = "diagnostics")]
-        let want_capture = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let (want_save, want_capture) = {
+            let save = crate::capture::wanted(frame);
+            (save, save || crate::capture::listed(frame))
+        };
         #[cfg(not(feature = "diagnostics"))]
         let want_capture = false;
         let slot = if free_present && !want_capture {
@@ -7235,7 +7297,7 @@ impl Host {
             ]);
             list.CopyResource(&back, texture);
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = want_save
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
@@ -7356,7 +7418,10 @@ impl Host {
         }
         let planes = [planes[0], Some(planes[1].expect("checked above"))];
         #[cfg(feature = "diagnostics")]
-        let want_capture = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let (want_save, want_capture) = {
+            let save = crate::capture::wanted(frame);
+            (save, save || crate::capture::listed(frame))
+        };
         #[cfg(not(feature = "diagnostics"))]
         let want_capture = false;
         let slot = if free_present && !want_capture {
@@ -7419,11 +7484,9 @@ impl Host {
                 return scene.and_then(|s| self.present(s.0, s.1, frame)).map(|_| ());
             }
             #[cfg(feature = "diagnostics")]
-            let capture = if want_capture {
+            let capture = if want_save {
                 list.ResourceBarrier(&[transition(&back, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                let capture = crate::capture::wanted(frame)
-                    .then(|| crate::capture::read_back(&self.device, list, &back))
-                    .flatten();
+                let capture = crate::capture::read_back(&self.device, list, &back);
                 list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, target)]);
                 capture
             } else {

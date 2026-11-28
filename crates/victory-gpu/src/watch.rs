@@ -593,8 +593,9 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
     }
     drop(ww);
     if pieces.len() == 1 {
-        if last - first >= 2
-            && !(known_view(first * PAGE) && known_view((last - 1) * PAGE))
+        if last - first >= 64
+            && !known_view(first * PAGE)
+            && !known_view((last - 1) * PAGE)
         {
             let mid = first + (last - first) / 2;
             ask_run(&[(first, mid)], covered);

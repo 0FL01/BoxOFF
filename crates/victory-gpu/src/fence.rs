@@ -30,6 +30,9 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Highest value whose `Op::Signal` has already queued onto `host.queue`
+    /// under `VICTORY_RELAY` (must stay last to preserve `gpu_address` layout).
+    queued: AtomicU64,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -50,6 +53,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        queued: AtomicU64::new(initial),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -127,6 +131,14 @@ impl Held {
         completed(self.0.get()) >= value
     }
 
+    pub(crate) fn queue_signal(&self, value: u64) {
+        fence(self.0.get()).queued.fetch_max(value, Ordering::Release);
+    }
+
+    pub(crate) fn queued_reached(&self, value: u64) -> bool {
+        fence(self.0.get()).queued.load(Ordering::Acquire) >= value
+    }
+
     /// Moves the fence and sets its events; wakes no queue.
     pub(crate) fn signal(&self, value: u64) {
         set(self.0.get(), value);
@@ -181,6 +193,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    fence.queued.fetch_max(value, Ordering::Release);
     fence.value.store(value, Ordering::Release);
     fence.set_reached(&mut waiters);
 }

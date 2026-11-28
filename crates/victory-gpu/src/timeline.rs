@@ -231,7 +231,17 @@ impl Timeline {
                     return moved;
                 }
                 Some(Op::Wait(fence, value)) => {
-                    if !fence.reached(*value) && !force {
+                    let met = fence.reached(*value) || {
+                        #[cfg(windows)]
+                        {
+                            crate::host::relay() && fence.queued_reached(*value)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            false
+                        }
+                    };
+                    if !met && !force {
                         // What it waits for may be what an unwaited
                         // submission still owes (its bottom-of-pipe writes):
                         // that one is finished first, then this is looked
@@ -388,6 +398,16 @@ fn progress() {
     *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
+static WAKE_LOCK: Mutex<bool> = Mutex::new(false);
+static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(crate) fn wake() {
+    if held() {
+        *WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        WAKE_CV.notify_one();
+    }
+}
+
 /// Starts the thread that looks at what holds queues back: values the CPU
 /// writes to memory wake nothing.
 fn watch() {
@@ -399,13 +419,25 @@ fn watch() {
         .name("victory-queues".into())
         .spawn(|| {
             loop {
-                if !held() {
-                    std::thread::sleep(Duration::from_millis(2));
-                    continue;
+                let wait = if held() {
+                    Duration::from_micros(500)
+                } else {
+                    Duration::from_millis(5)
+                };
+                {
+                    let mut woke = WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*woke {
+                        let (g, _) = WAKE_CV
+                            .wait_timeout(woke, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        woke = g;
+                    }
+                    *woke = false;
                 }
-                std::thread::sleep(Duration::from_micros(500));
-                pump();
-                force();
+                if held() {
+                    pump();
+                    force();
+                }
             }
         });
     if let Err(error) = started {

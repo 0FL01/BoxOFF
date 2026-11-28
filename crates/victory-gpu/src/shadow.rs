@@ -1430,9 +1430,9 @@ impl Shadow {
             };
             if last_copied == 0
                 || written
-                    .iter()
-                    .find(|&&(wp, _)| wp == p)
-                    .is_some_and(|&(_, w)| w > last_copied)
+                    .binary_search_by_key(&p, |&(wp, _)| wp)
+                    .ok()
+                    .is_some_and(|i| written[i].1 > last_copied)
             {
                 stale.push(p);
             }
@@ -1529,7 +1529,7 @@ impl Shadow {
                 if let Some(slot) = copied.get_mut(p.wrapping_sub(base)) {
                     *slot = (*slot).max(now);
                 }
-                if mode == WATCHED_GUARDED
+                if (mode == WATCHED_GUARDED || self.sparse.is_some())
                     && p >= base
                     && p < max_p
                     && (self.sparse.is_none() || crate::watch::known_view(p * PAGE))
@@ -1577,7 +1577,7 @@ impl Shadow {
                     runs.clear();
                     wnow
                 };
-                let mut max_now = 0u64;
+                let mut max_now = 1u64;
                 for &(va, data, _) in &views {
                     let p = va / PAGE;
                     if crate::watch::known_view(va) {
@@ -1980,10 +1980,11 @@ impl Shadow {
     /// this shadow in one batch, coalescing adjacent `GetWriteWatch` syscalls
     /// when spans share or border the same 64 KiB page.
     pub(crate) fn update_spans(&self, spans: &[(usize, usize)], lazy: bool) -> usize {
+        if let Some(root) = self.sparse.as_ref().and_then(|s| s.of.as_ref()) {
+            return root.update_spans(spans, lazy);
+        }
         if spans.len() <= 1
             || self.direct.is_some()
-            || self.sparse.as_ref().is_some_and(|s| s.of.is_some())
-            || self.pending_len.load(Ordering::Relaxed) != 0
             || self.watched.load(Ordering::Relaxed) != 1
         {
             return spans
@@ -1992,13 +1993,45 @@ impl Shadow {
                 .sum();
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let clamped: Vec<(usize, usize)> = spans
+        let mut clamped: Vec<(usize, usize)> = spans
             .iter()
             .filter_map(|&(a, b)| {
                 let (from, to) = (a.max(start), b.min(end));
                 (from < to).then_some((from, to))
             })
             .collect();
+        if self.pending_len.load(Ordering::Relaxed) != 0 && !clamped.is_empty() {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.is_empty() {
+                let mut free = Vec::with_capacity(clamped.len());
+                for (mut cur, to) in clamped {
+                    let mut busy: Vec<(usize, usize)> = pending
+                        .iter()
+                        .copied()
+                        .filter(|&(a, b)| a < to && b > cur)
+                        .map(|(a, b)| (a.max(cur), b.min(to)))
+                        .collect();
+                    if busy.is_empty() {
+                        free.push((cur, to));
+                        continue;
+                    }
+                    busy.sort_unstable();
+                    for (a, b) in busy {
+                        if cur < a {
+                            free.push((cur, a));
+                        }
+                        cur = cur.max(b);
+                    }
+                    if cur < to {
+                        free.push((cur, to));
+                    }
+                }
+                clamped = free;
+            }
+        }
+        if clamped.is_empty() {
+            return 0;
+        }
         if clamped.len() <= 1 {
             return clamped
                 .iter()
