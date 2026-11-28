@@ -1,12 +1,12 @@
 # VIctory — Linux / Proton Fork (AMD Radeon)
 
-Compatibility layer running **Grand Theft Auto VI (Xbox Series X 1.0.2.1)** on **Linux under Proton (`vkd3d-proton` + Mesa RADV)**, built on [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory). Combines 160+ commits of Wine/Proton compatibility, lock-free host memory paths, and L0 VRAM placement with custom companion Wine and `vkd3d-proton` forks.
+Compatibility layer running **Xbox Series X|S titles** on **Linux under Proton (`vkd3d-proton` + Mesa RADV)**, built on [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory). Combines 160+ commits of Wine/Proton compatibility, lock-free host memory paths, and L0 VRAM placement with custom companion Wine and `vkd3d-proton` forks.
 
-> **No game files, keys, executables, or downloads are included.** Supply your own copy of the game. Not affiliated with or endorsed by Rockstar Games, Take-Two, or Microsoft.
+> **No game files, keys, executables, or downloads are included.** Supply your own copy of any supported title. Not affiliated with or endorsed by any console manufacturer or game publisher.
 
 ---
 
-## Status at a Glance (`2026-11-27`)
+## Status at a Glance (`2026-11-29`)
 
 **Test machine:** CachyOS Linux (`7.3.4-1-cachyos`) · Custom Proton (`vkd3d-proton` + Mesa RADV) · AMD Radeon RX 6800 16 GB (RDNA2) · Ryzen 9 5900X · 62 GiB RAM · Series X profile
 
@@ -16,7 +16,7 @@ Compatibility layer running **Grand Theft Auto VI (Xbox Series X 1.0.2.1)** on *
 | **In-world rendering** | Lit open world, characters, textures, water, sky, and geometry (constant ambient fallback; no RT) |
 | **Playable** | **Yes** — controller input, walking, and interactions work |
 | **Story progress** | Opening scene only (not progressed further yet) |
-| **World frame rate** | **7.60 fps** outdoors (`131.2 ms/frame` median over `n=12` steady `[0 0]` intervals on `proton-custom`, range `124.1–142.9 ms`, `4,939` draws/frame, `prep 49.5 ms`, `OTHER 76.5 ms` with Loop 156 wait-free `ShapeArena` + sharded `KeptPiece`) · up to **22.9 fps** indoors (`43.6 ms/frame`) · `14.6 fps` cutscene peak |
+| **World frame rate** | Up to **16.4 fps** outdoors on Loop 226 (`0` faults) · **7.60 fps** steady-state baseline (`131.2 ms/frame` median over `n=12` steady `[0 0]` intervals on `proton-custom`, `4,939` draws/frame, `prep 49.5 ms`, `OTHER 76.5 ms` at Loop 156) · up to **22.9 fps** indoors (`43.6 ms/frame`) · `14.6 fps` cutscene peak |
 | **Stability** | **0** `0x887A0005` GPUVM/page faults across test runs (long-duration session not yet formally timed) |
 | **Memory** | `~5.6 GiB` commit (`~10.9 GiB` title private, `~19.9 GiB` mapped) |
 
@@ -110,7 +110,7 @@ Copy `victory.example.toml` to `victory.toml` (git-ignored) to configure paths o
 - `VKD3D_SHADER_CACHE_PATH` pointing outside the repository so `vkd3d-proton.cache.write` stays out of the working tree
 
 ```bash
-victory.exe run <path/to/game_scarlett_master.exe> --execute --console series-x
+victory.exe run <path/to/title.exe> --execute --console series-x
 ```
 
 **Input:** Supports XInput controllers, DualSense / DualSense Edge (USB or Bluetooth HID), and keyboard fallback (`WASD`/`IJKL` sticks, arrows D-pad, `Enter`/`O` A/B, `Backspace`/`X`/`Y` face buttons, `Q`/`E`/`Z`/`C` shoulders/triggers, `Esc`/`Tab` Menu/View).
