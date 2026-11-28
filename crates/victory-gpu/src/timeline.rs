@@ -314,7 +314,9 @@ impl Timeline {
                     }),
                     Some(Op::Work(work)) => Box::new(move || {
                         #[cfg(windows)]
-                        crate::host::wait_in_flight_if_ready();
+                        if !crate::host::relay() {
+                            crate::host::wait_in_flight_if_ready();
+                        }
                         work();
                     }),
                     _ => return moved,

@@ -593,7 +593,7 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
     }
     drop(ww);
     if pieces.len() == 1 {
-        if last - first >= 32
+        if last - first >= 2
             && !(known_view(first * PAGE) && known_view((last - 1) * PAGE))
         {
             let mid = first + (last - first) / 2;
@@ -1094,6 +1094,9 @@ struct Guards {
     /// left writable briefly so title producers finish writing without
     /// fault <-> `VirtualProtect` ping-pong.
     opened: BTreeMap<usize, std::time::Instant>,
+    /// Blocks that faulted recently; a repeat fault within this window uses
+    /// [`guard_hot`] instead of [`guard_rest`].
+    hot_until: BTreeMap<usize, std::time::Instant>,
 }
 
 static GUARDS: RwLock<Guards> = RwLock::new(Guards {
@@ -1106,6 +1109,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     remap_epoch: 0,
     pins: Vec::new(),
     opened: BTreeMap::new(),
+    hot_until: BTreeMap::new(),
 });
 
 /// How long blocks stay writable after a guard fault (`VICTORY_GUARD_REST`, in ms; default 3 ms).
@@ -1116,6 +1120,18 @@ fn guard_rest() -> std::time::Duration {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(3);
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+/// Extended cooldown for hot blocks that re-fault within 250 ms (`VICTORY_GUARD_HOT`, default 50 ms).
+fn guard_hot() -> std::time::Duration {
+    static HOT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *HOT.get_or_init(|| {
+        let ms = std::env::var("VICTORY_GUARD_HOT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(50);
         std::time::Duration::from_millis(ms)
     })
 }
@@ -2058,9 +2074,13 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         PUBLISHED.clear(first);
         g.clean.remove(&first);
         g.dirty.insert(first);
-        let rest = guard_rest();
+        let now = std::time::Instant::now();
+        let is_hot = g.hot_until.get(&first).is_some_and(|&t| now < t);
+        let rest = if is_hot { guard_hot() } else { guard_rest() };
+        g.hot_until
+            .insert(first, now + std::time::Duration::from_millis(250));
         if !rest.is_zero() {
-            g.opened.insert(first, std::time::Instant::now() + rest);
+            g.opened.insert(first, now + rest);
         }
         let mut old = 0;
         // SAFETY: block we made read-only; only its protection changes.
@@ -2403,6 +2423,12 @@ fn remapped_locked(g: &mut Guards, at: usize, end: usize, protect_blocks: bool) 
             g.opened.remove(&block);
         }
     }
+    if !g.hot_until.is_empty() {
+        let hot: Vec<usize> = g.hot_until.range(first..last).map(|(&b, _)| b).collect();
+        for block in hot {
+            g.hot_until.remove(&block);
+        }
+    }
     g.remap_epoch = g.remap_epoch.wrapping_add(1);
     if changed {
         bump_region_epochs(at, end);
@@ -2494,9 +2520,13 @@ pub(crate) fn try_open_guarded(at: usize) -> bool {
             PUBLISHED.clear(block);
             g.clean.remove(&block);
             g.dirty.insert(block);
-            let rest = guard_rest();
+            let now = std::time::Instant::now();
+            let is_hot = g.hot_until.get(&block).is_some_and(|&t| now < t);
+            let rest = if is_hot { guard_hot() } else { guard_rest() };
+            g.hot_until
+                .insert(block, now + std::time::Duration::from_millis(250));
             if !rest.is_zero() {
-                g.opened.insert(block, std::time::Instant::now() + rest);
+                g.opened.insert(block, now + rest);
             }
             drop(g);
             let mut old = 0;
@@ -2743,6 +2773,7 @@ mod tests {
             dirty: BTreeSet::new(),
             aliased: BTreeSet::new(),
             opened: BTreeMap::new(),
+            hot_until: BTreeMap::new(),
             remap_epoch: 0,
             pins: vec![
                 (10, 12, until),

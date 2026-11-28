@@ -181,10 +181,18 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let prev = last(kind).load(Ordering::Relaxed);
+    let mut tick = (c.first + (elapsed / interval + 1) as u64).max(prev + 1);
     let at = u128::from(tick - c.first) * interval;
-    let wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
+    let mut wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
+    static LATE_SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*LATE_SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+        && limit >= wait
+        && tick > prev + 1
+    {
+        tick -= 1;
+        wait = Duration::ZERO;
+    }
     if wait <= limit {
         last(kind).fetch_max(tick, Ordering::Relaxed);
     }

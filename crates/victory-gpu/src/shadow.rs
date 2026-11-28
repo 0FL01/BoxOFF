@@ -338,6 +338,44 @@ pub(crate) fn relay_fetched_val() -> u64 {
     RELAY_FETCHED.load(Ordering::Acquire)
 }
 
+static MERGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn note_stale(why: usize) {
+    STALE_WHY.store(why, Ordering::Relaxed);
+}
+
+pub(crate) fn merged_stats() -> [u64; 3] {
+    [
+        MERGED[0].swap(0, Ordering::Relaxed),
+        MERGED[1].swap(0, Ordering::Relaxed),
+        MERGED[2].swap(0, Ordering::Relaxed),
+    ]
+}
+
+pub(crate) fn stale_why() -> usize {
+    STALE_WHY.load(Ordering::Relaxed)
+}
+
+fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        if let Some(last) = out.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct Flights(crate::fx::Map<(usize, usize), (u32, u64)>);
 
@@ -1054,6 +1092,9 @@ impl Shadow {
         if self.direct.is_some() || ranges.is_empty() {
             return;
         }
+        if let Some(root) = self.sparse.as_ref().and_then(|s| s.of.as_ref()) {
+            return root.copy_back_done(ranges);
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if crate::host::relay() {
             let free = self
@@ -1406,15 +1447,22 @@ impl Shadow {
         if let Some(root) = self.sparse.as_ref().and_then(|s| s.of.as_ref()) {
             return root.stale_under_writes(address, len);
         }
-        let end = address.saturating_add(len);
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, b)| a < end && b > address)
-            .collect();
+        let (start, end_all) = (self.start as usize, (self.start + self.len) as usize);
+        let from = address.max(start);
+        let end = address.saturating_add(len).min(end_all);
+        if from >= end {
+            return false;
+        }
+        let busy: Vec<(usize, usize)> = joined(
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < end && b > from)
+                .map(|(a, b)| (a.max(from), b.min(end)))
+                .collect(),
+        );
         if busy.is_empty() {
             return false;
         }
@@ -1452,24 +1500,196 @@ impl Shadow {
         if from >= end {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, b)| a < end && b > from)
-            .map(|(a, b)| (a.max(from), b.min(end)))
-            .collect();
+        let busy: Vec<(usize, usize)> = joined(
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < end && b > from)
+                .map(|(a, b)| (a.max(from), b.min(end)))
+                .collect(),
+        );
         if busy.is_empty() {
             return false;
         }
         let mode = self.watched.load(Ordering::Relaxed);
         if mode == NOT_WATCHED {
+            note_stale(0);
             return true;
         }
-        for (a, e) in busy {
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+        let base = start / PAGE;
+        let max_p = base + self.page_epochs.len();
+        let stamp_done = |stamped_pages: &[usize], now: u64| {
+            if stamped_pages.is_empty() {
+                return;
+            }
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for &p in stamped_pages {
+                if let Some(slot) = copied.get_mut(p.wrapping_sub(base)) {
+                    *slot = (*slot).max(now);
+                }
+                if mode == WATCHED_GUARDED
+                    && p >= base
+                    && p < max_p
+                    && (self.sparse.is_none() || crate::watch::known_view(p * PAGE))
+                {
+                    self.page_epochs[p - base]
+                        .store(crate::watch::block_epoch(p * PAGE), Ordering::Release);
+                }
+            }
+        };
+        let mut need_wait = false;
+        if let Some((_, s)) = self.sparse_root() {
+            'busy_sparse: for (a, e) in busy {
+                if !self.writes_pending_in(a, e) {
+                    continue;
+                }
+                let views = self.tiles_of(s, a, e);
+                if views.is_empty() {
+                    continue;
+                }
+                let mut stale_views: Vec<(usize, usize, usize)> = Vec::new();
+                let mut priv_runs: Vec<(usize, usize, usize)> = Vec::new();
+                let mut flush_priv = |runs: &mut Vec<(usize, usize, usize)>,
+                                      stale_out: &mut Vec<(usize, usize, usize)>,
+                                      wait_flag: &mut bool|
+                 -> u64 {
+                    if runs.is_empty() {
+                        return 0;
+                    }
+                    let r0 = runs[0].1;
+                    let r1 = runs.last().unwrap().1 + PAGE;
+                    let Some((wnow, written)) = crate::watch::asked(r0, r1)
+                        .or_else(|| crate::watch::writes(r0, r1, false))
+                    else {
+                        note_stale(1);
+                        *wait_flag = true;
+                        runs.clear();
+                        return 0;
+                    };
+                    let stale_ps = self.stale_pages_in(r0, r1, &written);
+                    for &(p, va, data) in runs.iter() {
+                        if stale_ps.binary_search(&p).is_ok() {
+                            stale_out.push((p, va, data));
+                        }
+                    }
+                    runs.clear();
+                    wnow
+                };
+                let mut max_now = 0u64;
+                for &(va, data, _) in &views {
+                    let p = va / PAGE;
+                    if crate::watch::known_view(va) {
+                        max_now = max_now.max(flush_priv(&mut priv_runs, &mut stale_views, &mut need_wait));
+                        if need_wait {
+                            break 'busy_sparse;
+                        }
+                        let ep_stale = p < base
+                            || p >= max_p
+                            || self.page_epochs[p - base].load(Ordering::Acquire)
+                                != crate::watch::block_epoch(va);
+                        if ep_stale {
+                            stale_views.push((p, va, data));
+                        }
+                    } else {
+                        if let Some(&(prev_p, _, _)) = priv_runs.last()
+                            && prev_p + 1 != p
+                        {
+                            max_now = max_now.max(flush_priv(
+                                &mut priv_runs,
+                                &mut stale_views,
+                                &mut need_wait,
+                            ));
+                            if need_wait {
+                                break 'busy_sparse;
+                            }
+                        }
+                        priv_runs.push((p, va, data));
+                    }
+                }
+                max_now = max_now.max(flush_priv(&mut priv_runs, &mut stale_views, &mut need_wait));
+                if need_wait {
+                    break 'busy_sparse;
+                }
+                if stale_views.is_empty() {
+                    continue;
+                }
+                let mut stamped_pages = Vec::new();
+                let mut merged_pages = 0u64;
+                let mut merged_runs = 0u64;
+                let mut merged_bytes = 0u64;
+                {
+                    let _m = self.merging.write().unwrap_or_else(|e| e.into_inner());
+                    let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut buf = pooled(PAGE);
+                    buf.resize(PAGE, 0);
+                    for (page, va, data) in stale_views {
+                        let lo = va.max(a);
+                        let hi = (va + PAGE).min(e);
+                        let n = hi - lo;
+                        let tile = (va - start) / PAGE;
+                        let Some(seg) = before.get_mut(&(tile as u32)) else {
+                            if !self.writes_pending_in(lo, hi)
+                                || !s.before_any.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
+                            note_stale(3);
+                            need_wait = true;
+                            break;
+                        };
+                        if !crate::host::read_into(lo as *const u8, &mut buf[..n]) {
+                            note_stale(3);
+                            need_wait = true;
+                            break;
+                        }
+                        let tile_off = lo - va;
+                        // SAFETY: live mapped tile view at `data + tile_off` for `n` bytes.
+                        let host_slice = unsafe {
+                            std::slice::from_raw_parts_mut((data as *mut u8).add(tile_off), n)
+                        };
+                        let seg_slice = &mut seg[tile_off..tile_off + n];
+                        let runs = dword_runs(lo, host_slice, &buf[..n], 0);
+                        if runs.len() > *runs_left {
+                            note_stale(2);
+                            need_wait = true;
+                            break;
+                        }
+                        *runs_left -= runs.len();
+                        merged_pages += 1;
+                        merged_runs += runs.len() as u64;
+                        for (r_from, r_len) in runs {
+                            merged_bytes += r_len as u64;
+                            host_slice[r_from..r_from + r_len]
+                                .copy_from_slice(&buf[r_from..r_from + r_len]);
+                            seg_slice[r_from..r_from + r_len]
+                                .copy_from_slice(&buf[r_from..r_from + r_len]);
+                        }
+                        if lo == va && hi == va + PAGE {
+                            stamped_pages.push(page);
+                        }
+                    }
+                    give_back(buf);
+                }
+                MERGED[0].fetch_add(merged_pages, Ordering::Relaxed);
+                MERGED[1].fetch_add(merged_runs, Ordering::Relaxed);
+                MERGED[2].fetch_add(merged_bytes, Ordering::Relaxed);
+                stamp_done(&stamped_pages, max_now);
+                if need_wait {
+                    break 'busy_sparse;
+                }
+            }
+            return need_wait;
+        }
+        'busy: for (a, e) in busy {
+            let written_opt = if mode == 1 {
+                crate::watch::asked(a, e).or_else(|| crate::watch::writes(a, e, false))
+            } else {
+                crate::watch::writes(a, e, true)
+            };
+            let Some((now, written)) = written_opt else {
+                note_stale(1);
                 return true;
             };
             let stale = self.stale_pages_in(a, e, &written);
@@ -1477,6 +1697,9 @@ impl Shadow {
                 continue;
             }
             let mut stamped_pages = Vec::new();
+            let mut merged_pages = 0u64;
+            let mut merged_runs = 0u64;
+            let mut merged_bytes = 0u64;
             {
                 let _m = self.merging.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(card) = &self.card {
@@ -1487,8 +1710,9 @@ impl Shadow {
                         let hi = ((page + 1) * PAGE).min(e);
                         let n = hi - lo;
                         if !crate::host::read_into(lo as *const u8, &mut buf[..n]) {
-                            give_back(buf);
-                            return true;
+                            note_stale(3);
+                            need_wait = true;
+                            break;
                         }
                         let off = lo - start;
                         // SAFETY: `self.data + off..+n` is mapped `card.staging`.
@@ -1496,57 +1720,18 @@ impl Shadow {
                             unsafe { std::slice::from_raw_parts_mut(self.data.add(off), n) };
                         let runs = dword_runs(lo, host_slice, &buf[..n], 0);
                         if runs.len() > *runs_left {
-                            give_back(buf);
-                            return true;
+                            note_stale(2);
+                            need_wait = true;
+                            break;
                         }
                         *runs_left -= runs.len();
+                        merged_pages += 1;
+                        merged_runs += runs.len() as u64;
                         for (r_from, r_len) in runs {
+                            merged_bytes += r_len as u64;
                             host_slice[r_from..r_from + r_len]
                                 .copy_from_slice(&buf[r_from..r_from + r_len]);
                             card.mark_dirty(off + r_from, off + r_from + r_len);
-                        }
-                        if lo == page * PAGE && hi == (page + 1) * PAGE {
-                            stamped_pages.push(page);
-                        }
-                    }
-                    give_back(buf);
-                } else if let Some((_, s)) = self.sparse_root() {
-                    let views = self.tiles_of(s, a, e);
-                    let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut buf = pooled(PAGE);
-                    buf.resize(PAGE, 0);
-                    for &page in &stale {
-                        let lo = (page * PAGE).max(a);
-                        let hi = ((page + 1) * PAGE).min(e);
-                        let n = hi - lo;
-                        let tile = (lo - start) / PAGE;
-                        let Some(seg) = before.get_mut(&(tile as u32)) else {
-                            give_back(buf);
-                            return true;
-                        };
-                        let Some(&(_, data, _)) = views.iter().find(|&&(va, _, _)| va == lo) else {
-                            give_back(buf);
-                            return true;
-                        };
-                        if !crate::host::read_into(lo as *const u8, &mut buf[..n]) {
-                            give_back(buf);
-                            return true;
-                        }
-                        let tile_off = lo % PAGE;
-                        // SAFETY: live mapped tile view at `data` for `n` bytes.
-                        let host_slice = unsafe { std::slice::from_raw_parts_mut(data as *mut u8, n) };
-                        let seg_slice = &mut seg[tile_off..tile_off + n];
-                        let runs = dword_runs(lo, host_slice, &buf[..n], 0);
-                        if runs.len() > *runs_left {
-                            give_back(buf);
-                            return true;
-                        }
-                        *runs_left -= runs.len();
-                        for (r_from, r_len) in runs {
-                            host_slice[r_from..r_from + r_len]
-                                .copy_from_slice(&buf[r_from..r_from + r_len]);
-                            seg_slice[r_from..r_from + r_len]
-                                .copy_from_slice(&buf[r_from..r_from + r_len]);
                         }
                         if lo == page * PAGE && hi == (page + 1) * PAGE {
                             stamped_pages.push(page);
@@ -1579,13 +1764,15 @@ impl Shadow {
                             sidx += 1;
                         }
                         if chk < seg_hi {
-                            give_back(buf);
-                            return true;
+                            note_stale(3);
+                            need_wait = true;
+                            break;
                         }
                         let n = hi - lo;
                         if !crate::host::read_into(lo as *const u8, &mut buf[..n]) {
-                            give_back(buf);
-                            return true;
+                            note_stale(3);
+                            need_wait = true;
+                            break;
                         }
                         // SAFETY: `self.data + seg_lo..+n` is mapped inside shadow bounds.
                         let host_slice = unsafe {
@@ -1593,11 +1780,15 @@ impl Shadow {
                         };
                         let runs = dword_runs(lo, host_slice, &buf[..n], 0);
                         if runs.len() > *runs_left {
-                            give_back(buf);
-                            return true;
+                            note_stale(2);
+                            need_wait = true;
+                            break;
                         }
                         *runs_left -= runs.len();
+                        merged_pages += 1;
+                        merged_runs += runs.len() as u64;
                         for (r_from, r_len) in runs {
+                            merged_bytes += r_len as u64;
                             let src = &buf[r_from..r_from + r_len];
                             host_slice[r_from..r_from + r_len].copy_from_slice(src);
                             let mut cur = seg_lo + r_from;
@@ -1631,26 +1822,15 @@ impl Shadow {
                     give_back(buf);
                 }
             }
-            if !stamped_pages.is_empty() {
-                let base = start / PAGE;
-                let max_p = base + self.page_epochs.len();
-                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                for p in stamped_pages {
-                    if let Some(slot) = copied.get_mut(p.wrapping_sub(base)) {
-                        *slot = (*slot).max(now);
-                    }
-                    if mode == WATCHED_GUARDED
-                        && p >= base
-                        && p < max_p
-                        && (self.sparse.is_none() || crate::watch::known_view(p * PAGE))
-                    {
-                        self.page_epochs[p - base]
-                            .store(crate::watch::block_epoch(p * PAGE), Ordering::Release);
-                    }
-                }
+            MERGED[0].fetch_add(merged_pages, Ordering::Relaxed);
+            MERGED[1].fetch_add(merged_runs, Ordering::Relaxed);
+            MERGED[2].fetch_add(merged_bytes, Ordering::Relaxed);
+            stamp_done(&stamped_pages, now);
+            if need_wait {
+                break 'busy;
             }
         }
-        false
+        need_wait
     }
 
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
