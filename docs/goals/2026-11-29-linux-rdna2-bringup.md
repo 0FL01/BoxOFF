@@ -151,7 +151,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - R11 (latest P2): Investigate memory pressure/streaming without assuming leak
   from high VRAM use; port only evidence-supported compatible mechanisms.
   - Source: user RECON P2 and leak hypothesis; EpicCrash05 residency.rs /
-    texture/ahead.rs and maakiopus/Legendary docs/20fps.md.
+    texture/ahead.rs and maakiopus/Legendary docs/20fps.md; follow-up
+    "нужно выяснить как потребление RAM/VRAM снизить ... и профилируй".
   - Acceptance: correlate live resources, VRAM/GTT, outstanding submissions,
     staging pools/deferred releases and memory trends; assess residency,
     budgets, ASK_QUIET and placed memory without whole xmem integration.
@@ -165,7 +166,11 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     external VRAM/GTT/PSS/fdinfo sampler. Residency host-commit admission lacks
     pressure evidence/retry equivalence; ASK_QUIET intentionally stales writes
     within a frame and is rejected for correctness. Existing budget/placed
-    mechanisms retained. Need post-transfer correlated observation after gate.
+    mechanisms retained. Post-transfer baseline: 58 OS/55 resource samples,
+    PSS peak 9929.9 MiB, final sampled 9382.2 MiB; process swap <1 MiB.
+    Textures peak-to-last fall, tile slots instead remain ~99% assigned, so
+    trimming empty heaps cannot address the observed tile footprint. Retired
+    records peak in the millions and later fall; no monotonic-leak verdict.
 - R12 (A1): Prepare WRITE_MARKS=0 correctness comparison in its own matching
   shader/pipeline namespace; compare geometry/light, copy-back and frametime.
   - Source: user's additional EpicCrash05 31393ec65975 RECON, docs/run-amd-6700xt.md
@@ -276,7 +281,35 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     360a23d adds nonblocking tile occupancy decomposition (assigned/reusable/
     deferred/unused/committed and idle/low-occupancy heaps), no allocator change.
     Occupancy and existing fence tests pass. Retained 32 MiB heaps with 64 KiB
-    slots are not a monotonic leak verdict; live distribution awaits next run.
+    slots are not a monotonic leak verdict. Baseline final occupancy is
+    60931/61440 assigned, zero reusable/deferred, 509 unused, zero idle heaps:
+    primarily assigned shadow copies, not mostly empty/fragmented retained heaps.
+- R20: Make the requested startup Enter reproducible without desktop-wide input.
+  - Source: latest user "подумай как там кнопки самому нажимать ... Enter ...
+    что бы загрузка в игру пошла".
+  - Acceptance: one focused Enter in a PID/title-validated Boxon window, captured
+    before/after and present in input recording; loading progresses without the
+    user. No movie skip, continuous key spam or replay/input replacement.
+  - Primary evidence: game-only captures, injection log, input JSONL and loading
+    milestone in the same bounded run.
+  - Status: in_progress
+  - Evidence: earlier records actually contain manual Enter at 18.565 s baseline
+    and 31.251 s marks-off. Prior claims of input-free startup were incorrect;
+    automated continuation must replace this manual dependency before overnight A/B.
+- R21: Run evidence-driven overnight prototypes, validated commits and pushes.
+  - Source: latest user "профилируй/прототипируй и улучшай всю ночь, ставь себе
+    там цель ... и коммиты пуши делать".
+  - Acceptance: measured resource/frametime causes, smallest supported fixes
+    tested and pushed, negative results and unresolved correctness explicit.
+    Overnight timebox ends 09:00 local (+03); do not equate it with wider goal completion.
+  - Primary evidence: correlated profiles/resource series, targeted regressions,
+    bounded isolated comparisons, commit IDs and morning report.
+  - Status: in_progress
+  - Evidence: same-session continuation every 20 min through 09:00 scheduled;
+    no new agents. Morning stop/report scheduled. First local prototype replaces
+    byte-at-a-time changed-block merge in the measured copy-back hot path;
+    existing scalar-parity matrix passes natively and under Proton. Game benefit
+    and memory reduction are not yet claimed.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -295,6 +328,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Later WRITE_MARKS/budget variants remain separate controlled configurations.
 - A5: COMPUTE_WAIT already exists; measure real waits and classify dropped work
   under R10, do not add a second wait switch. Correct image before overhead.
+- Overnight: serialize builds and profiling; one game at a time, normally 300 s,
+  at most 600 s for a stated falsifiable need. No new runs after 08:45 +03.
+  Use immutable launch-script copies; never edit a shell script while it runs.
+  Stop/report at 09:00 +03, or earlier if no approved falsifiable action remains.
 
 ### Non-goals
 - Whole xmem integration; unrelated architectural/performance R&D. Measured
@@ -310,6 +347,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   narrowly supported RDNA2/lighting fixes, runtime CLI/preparation scripts/docs.
 - Donor sources and diagnostic/proprietary artifacts stay in external cache;
   personal game/profile/runtime paths stay in ignored configuration.
+- Measured copy-back/descriptor-retirement/resource-reclamation paths and focused
+  startup input via the existing helper are included by the latest R11/R20/R21
+  instructions. Do not weaken fence/frame lifetime guards to lower a counter.
 - Matching-commit wineserver-only A/B is explicitly authorized by latest P0;
   preserve stock binaries/backups and never replace the whole Wine/driver stack.
 - Latest donor links: CaullenOmdahl/boxon-radv-runtime patches/wine-cachyos/
@@ -319,27 +359,41 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   maakiopus/Legendary docs/20fps.md. Pin inspected revisions in evidence.
 
 ## Current Checkpoint
-- P0/R9 verified. No game is running and NO NEW LAUNCH until the full justified
-  transfer batch is implemented and offline-checked (latest user directive).
-- R16 semantic port done; R17/R18 fixes verified and source commits through
-  360a23d pushed. R19 actual wave execution confirmed and occupancy counters
-  verified offline. Final native/release/diagnostics builds now pass.
-- OFFLINE GATE VERIFIED: final native/release/diagnostics builds, targeted checks,
-  both complete translations/recipe revalidations, native/Wine/full runtime
-  target parity and binary integrity pass. Two namespaces and card identity
-  recorded under R12/R14/R16. All pre-transfer/superseded caches are retained.
-- Next: bounded 300 s diagnostic baseline, existing window-only capture/input
-  recording/profiler and new Close/tile/drop/wait counters; then separate
-  marks-off arm if baseline permits. No new source batch blocks those game checks.
-- Latest fresh review adds R17 ABI first, R18 Close only after semantics evidence,
-  R19 actual wave execution/occupancy. P1 emission bisect is conditional on the
-  existing marks-off A/B; do not import WRITE_MARKS_EMIT before confirmation.
-  Keep offline validation/preparation before new game checks. No duplicated
-  wineserver/batch26/raw/publication/pooling work or speculative original RT.
-- Reuse existing diagnostics/capture/replay/caches. Keep atomic subsystem commits
-  with donor provenance and push; no subagents, game-file edits or preset dump.
+- Closes R11/R20/R21; R12 remains separate. Full transfer/offline gate was
+  verified and pushed as 9c59768. Baseline review-baseline-20261130-015813 ended
+  at 300 s (124), captures and both CPU profiles are usable; no correct world.
+- Fix focused automated Enter and immutable run harness first. The marks-off
+  020457 arm reached defective cutscene and saved OS/perf/video/input evidence,
+  but its final shell reparse (script edited while running) truncated runtime.log
+  and returned 127. This is harness failure, NOT a measured game crash/pass.
+  Repeat only after the harness fix, with builds/profiling serialized.
+- Copy-back prototype: merge_gpu_writes_mut_avx2 was 8.12% of all baseline late
+  CPU samples (1096/13499, zero lost; partial ~28 s capture at run end).
+  Changed blocks previously repeated scalar reads/writes of WC memory. SIMD
+  blend preserves GPU-wins conflicts and exact dirty byte span; existing parity
+  matrix passes. Build release/diagnostics, verify unchanged shader identities,
+  then compare the same startup input and bounded scene. No FPS gain claim yet.
+- Memory experiment after a clean comparison: existing SWEEP_TILES=2 only for
+  old tiles backed by unmapped title memory, isolated from marks/card settings.
+  If no eligible tiles, do not enable unsafe age-only mode 1 or lower lifetimes.
+- Profile attribution uses GUID-matched external PDB local/global procedures;
+  save Wine perf maps BEFORE process exit. Windows stack unwinding is incomplete.
+  Keep atomic tested commits/pushes and update this checkpoint after each result.
 
 ## Current State
+- Latest baseline: 55 resource/58 OS samples; final tile heaps 3840 MiB,
+  assigned 60931/61440 slots, zero idle heaps. Host textures 9388 peak →6667 MiB
+  final, upload 2352 peak →1622 MiB final; retirement backlog drains as well as
+  grows. Outstanding submissions normally <=1; no growing GPU flight backlog.
+  PSS peak 9929.9 MiB →9382.2 MiB last sampled; VmSwap peak0.621 MiB.
+  VRAM pressure/GTT spill is real but low FPS also has CPU copying, streaming,
+  shader worker and occasional 1.2 s/frame compute waits. No leak-only attribution.
+- Earlier runs were not unattended: input records include manual Enter. User
+  explicitly requests autonomous startup now. No source-level intro skip returns.
+- Same-session overnight continuation: aut_229939ae1001Y2goJ2omqyrrFi, every
+  20 min, expires 09:00 +03; morning stop/report aut_22993b38a0013RMnrnQrT6hFqd.
+  External nightly driver/helper are syntax-checked and use run-local immutable
+  launch snapshots, a single-run flock and one PID/title-validated startup Enter.
 - Pinned vkd3d pair/Wine/RADV, prefix, saves, input/replay and MangoHud retained.
   Approved run timed out at 300 s, exit 124; game/recorder/debugger processes ended.
   Game-only video is intact. 3D characters/vehicle appear through extreme white

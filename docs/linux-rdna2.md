@@ -696,3 +696,63 @@ The source-transfer/offline gate is now satisfied. Next is an externally bounded
 profiler, followed separately by marks-off if baseline permits. Prefix, saves,
 settings and MangoHud are unchanged. This gate completion is not yet an in-game
 correctness, control, WRITE_MARKS, occupancy or FPS result.
+
+## Post-transfer baseline: memory pressure and CPU attribution
+
+The 300 s diagnostic baseline (`review-baseline-20261130-015813`, source
+`9c59768`, exit **124**) preserved the actual RX 6700 XT target and existing
+input/window-only recorder. It reached a moving but still defective cutscene,
+not a correctly rendered controllable world. The input record contains manual
+Enter at **18.565 s** (and later 147.639 s); startup was **not** unattended.
+
+55 resource samples and 58 OS/DRM samples distinguish several costs:
+
+| Surface | Observed peak → final sample | Interpretation |
+|---|---|---|
+| Process PSS | 9,929.9 → 9,382.2 MiB | Falls late; not proof of monotonic leakage |
+| Process swap | peak 0.621 MiB | No evidence of process swap thrashing |
+| Host texture accounting | 9,388 → 6,667 MiB | Significant resources are actually released |
+| Upload accounting | 2,352 → 1,622 MiB | Retention/churn is not exclusively growth |
+| Driver local usage | 11,956 → 11,339 MiB | Real pressure on a 12 GB device |
+| Driver system usage | 5,452 → 5,170 MiB | Separate from process PSS; do not add overlapping mapped memory |
+| Tile heaps | 3,840 → 3,840 MiB | Primarily assigned copies, not empty-heap retention |
+| Retirement records | 2,358,084 → 907,360 | Very large transient backlog, demonstrably also drains |
+
+Final tile occupancy is **60,931 / 61,440 assigned 64 KiB slots**, zero reusable,
+zero deferred, 509 unused, **zero idle heaps**, one heap at <=25% assignment.
+Trimming empty heaps would not recover the main observed footprint. GPU
+submission completion normally trails by at most one and reported in-flight
+queue does not grow. No nonempty DirectStorage Close drain was observed; do not
+infer actual pending-close behavior or a memory win from the offline regression.
+
+The late CPU capture contains **13,499 samples, zero lost**, about 28 s before
+the external bound interrupted its planned 35 s interval. Wine thread shares:
+title-main **45.62%**, pipeline worker **10.68%**, wineserver **2.14%**. A
+GUID-matched external runtime PDB (local/global procedure records, not only
+public symbols) attributes **1,096 / 13,499 = 8.12%** of all CPU samples to
+`shadow::merge_gpu_writes_mut_avx2`; safe AVX2 copy contributes 3.34%. Windows
+unwinding is incomplete and some DLL/JIT addresses remain unresolved, so this
+is self CPU attribution, not an inclusive callgraph or a GPU utilization claim.
+Typical later frame intervals still cost hundreds of ms, with CPU prep/copy-back
+and intermittent compute-pipeline waits; one final interval spends **1,232 ms/f**
+waiting for compute pipelines. Memory pressure is not established as the sole
+cause of low FPS. The 35 SGPR-address translation failures still drop producer work.
+
+The separate marks-off arm (`review-marks-off-20261130-020457`) saved video,
+input, memory series and CPU data, but the launch script was edited while Bash
+was blocked in the game command. On return it re-parsed a shifted file offset,
+ran a command fragment and truncated its runtime log. **Exit 127 is harness
+failure, not game failure.** Its late profile also lost two event chunks and
+overlapped an offline build. Do not use it as a clean FPS/correctness A/B. A
+repeat needs immutable launch scripts and serialized build/profile work.
+
+### Overnight execution boundary
+
+The user explicitly requests overnight profiling/prototypes, autonomous startup
+Enter, and tested commits/pushes. The same agent resumes every 20 minutes until
+**09:00 local (+03)**; no new experiments after 08:45, and a morning stop/report
+is scheduled. Each game run stays externally bounded (normally 300 s), with one
+run at a time and all private artifacts external. The focused input driver reuses
+the existing validated-window helper for a single recorded Enter, not a movie
+skip or repeated desktop-wide key injection. Verification is pending its first
+fully unattended run.
