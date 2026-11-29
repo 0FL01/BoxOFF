@@ -3665,7 +3665,10 @@ impl<'a> Lower<'a> {
         let x = self.mask_dword(lo)?;
         let (_, y) = self.ballots[&lo];
         let c = self.cur;
-        let any = if self.x.p.wave64 {
+        // Host masks cover the host wave, including lanes 32-63 when a console
+        // wave32 graphics program runs in a host wave64. SCC must agree with
+        // host_mask_pair's numeric comparisons, not just inspect its low dword.
+        let any = if self.x.p.wave64 || self.mask_data == MaskData::Host {
             self.s.m.bin(c, Bin::Or, x, y)
         } else {
             x
@@ -16371,12 +16374,18 @@ mod tests {
         assert!(l.lower_ir().is_ok());
         assert_eq!(l.mask_data, super::MaskData::Host);
         assert_eq!(l.s.wave_size, None);
-        let &(_lo, hi) = l.ballots.values().next().unwrap();
+        let (&mask, &(_lo, hi)) = l.ballots.iter().next().unwrap();
         assert!(
             l.s.m.uses_of(hi) >= 4,
             "expected high ballot half to be used by s_bcnt1_i32_b32, s_ff1_i32_b32, v_mbcnt_lo_u32_b32, and s_cmp_eq_u32 (>= 4 uses), got {}",
             l.s.m.uses_of(hi)
         );
+        // SCC of a mask-writing scalar op asks if *any* host lane is set,
+        // too. A wave32 console program may be running on a wave64 host with
+        // only lanes 32-63 active; checking only x wrongly reports zero.
+        let before = l.s.m.uses_of(hi);
+        l.mask_any(mask).expect("a host mask's SCC");
+        assert!(l.s.m.uses_of(hi) > before, "mask SCC lost the host's high ballot half");
     }
 
     /// Lowers a one-thread compute program that copies four root constants
