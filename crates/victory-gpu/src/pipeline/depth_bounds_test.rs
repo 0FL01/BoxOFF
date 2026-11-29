@@ -60,6 +60,8 @@ fn host_shader(stage: &'static str, hw_stage: victory_shader::HwStage, bytes: &[
         by_address: false,
         resource_heap: false,
         writes_memory: true,
+        writes_buffer: true,
+        writes_texture: true,
         host: victory_shader::emit::HostShader {
             stage: hw_stage,
             dxil: bytes.to_vec(),

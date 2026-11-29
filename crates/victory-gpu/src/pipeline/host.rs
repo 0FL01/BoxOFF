@@ -590,6 +590,8 @@ pub(crate) struct HostPipeline {
     pub(crate) by_address: bool,
     pub(crate) resource_heap: bool,
     pub(crate) writes_memory: bool,
+    pub(crate) writes_buffer: bool,
+    pub(crate) writes_texture: bool,
     pub(crate) stage_spans: crate::draw::StageSpans,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
@@ -785,7 +787,11 @@ impl HostPipeline {
         }
         let by_address = bound.iter().any(|s| s.translated().by_address);
         let resource_heap = bound.iter().any(|s| s.translated().resource_heap);
-        let writes_memory = bound.iter().any(|s| s.translated().writes_memory);
+        let writes_buffer = bound
+            .iter()
+            .any(|s| s.translated().writes_buffer || s.write_marks.is_some());
+        let writes_texture = bound.iter().any(|s| s.translated().writes_texture);
+        let writes_memory = writes_buffer || writes_texture;
         let stage_spans = if bound.len() > 1 && crate::draw::table_stages() {
             crate::draw::stage_spans_from(bound.iter().map(|s| s.translated().used.as_slice()))
         } else {
@@ -846,6 +852,8 @@ impl HostPipeline {
                 by_address,
                 resource_heap,
                 writes_memory,
+                writes_buffer,
+                writes_texture,
                 stage_spans,
             });
         }
@@ -897,6 +905,8 @@ impl HostPipeline {
                 by_address,
                 resource_heap,
                 writes_memory,
+                writes_buffer,
+                writes_texture,
                 stage_spans,
             });
         }
@@ -1072,6 +1082,8 @@ impl HostPipeline {
             by_address,
             resource_heap,
             writes_memory,
+            writes_buffer,
+            writes_texture,
             stage_spans,
         })
     }

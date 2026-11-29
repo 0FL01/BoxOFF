@@ -235,6 +235,8 @@ pub(crate) struct Translated {
     /// Whether the shader may write memory (buffer, image, or global stores
     /// and atomics); `true` when its code is not known.
     pub(crate) writes_memory: bool,
+    pub(crate) writes_buffer: bool,
+    pub(crate) writes_texture: bool,
 }
 
 #[cfg(windows)]
@@ -328,7 +330,15 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     });
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = victory_shader::container_programs(&c).unwrap_or_default();
-    let writes_memory = programs.is_empty() || programs.iter().any(writes_memory);
+    let (writes_buffer, writes_texture) = if programs.is_empty() {
+        (true, true)
+    } else {
+        programs.iter().fold((false, false), |(wb, wt), p| {
+            let (b, t) = memory_writes(p);
+            (wb || b, wt || t)
+        })
+    };
+    let writes_memory = writes_buffer || writes_texture;
     let (used, native_heap) = programs
         .into_iter()
         .find(|p| {
@@ -352,34 +362,51 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         by_address,
         resource_heap: dxil_heap || native_heap,
         writes_memory,
+        writes_buffer,
+        writes_texture,
     })
 }
 
-/// Whether a native program may write memory: it has a buffer, image,
-/// flat, or global store or atomic, or code that is not all known (an
-/// instruction outside our table, an indirect jump, or code that does not
-/// decode).
+/// Whether a native program may write buffer memory and/or texture memory:
+/// buffer, flat, or global stores/atomics mark `writes_buffer`; `Mimg`
+/// stores/atomics mark `writes_texture`; unknown code or non-VS indirect
+/// jumps mark both.
 #[cfg(windows)]
-fn writes_memory(program: &victory_shader::NativeProgram) -> bool {
+fn memory_writes(program: &victory_shader::NativeProgram) -> (bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true);
     };
-    code.iter().any(|i| {
+    let mut writes_buf = false;
+    let mut writes_tex = false;
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Mimg
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(stores),
-            Encoding::Sop1 => name.is_none_or(|n| {
-                n == "s_setpc_b64"
-                    || (n == "s_swappc_b64" && program.stage != victory_shader::HwStage::Vs)
-            }),
-            _ => false,
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(stores) {
+                    writes_buf = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(stores) {
+                    writes_tex = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| {
+                    n == "s_setpc_b64"
+                        || (n == "s_swappc_b64" && program.stage != victory_shader::HwStage::Vs)
+                }) {
+                    return (true, true);
+                }
+            }
+            _ => {}
         }
-    })
+        if writes_buf && writes_tex {
+            return (true, true);
+        }
+    }
+    (writes_buf, writes_tex)
 }
 
 /// Whether a memory instruction (by name) writes memory.
@@ -459,6 +486,8 @@ pub(crate) fn translate_linked(
                     by_address: ms_by_address,
                     resource_heap: ms_orig.resource_heap,
                     writes_memory: ms_orig.writes_memory,
+                    writes_buffer: ms_orig.writes_buffer,
+                    writes_texture: ms_orig.writes_texture,
                 },
             );
             let pixel = match (ps, ps_host) {
@@ -478,6 +507,8 @@ pub(crate) fn translate_linked(
                             by_address: ps_by_address,
                             resource_heap: ps_orig.resource_heap,
                             writes_memory: ps_orig.writes_memory,
+                            writes_buffer: ps_orig.writes_buffer,
+                            writes_texture: ps_orig.writes_texture,
                         },
                     ))
                 }

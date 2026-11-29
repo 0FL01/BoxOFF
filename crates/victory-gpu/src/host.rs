@@ -1328,9 +1328,9 @@ pub(crate) struct HostList {
     /// Dispatches and buffer copies recorded since the reset: what may have
     /// written indirect arguments (`crate::indirect` clamps hoisted before).
     writes: std::sync::atomic::AtomicU64,
-    /// Whether any shader writing memory (`writes_memory`), resolve, or clear
+    /// Pending buffer/texture UAV write dirty bits (`UAV_DIRTY_BUF | UAV_DIRTY_TEX`)
     /// recorded since the previous UAV barrier on this list.
-    uav_dirty: std::sync::atomic::AtomicBool,
+    uav_dirty: std::sync::atomic::AtomicU8,
     /// Buffers for clamped indirect arguments when this list holds the
     /// clamps of the list after it (`clamp_room`).
     clamp_chunks: Mutex<ClampChunks>,
@@ -1365,17 +1365,19 @@ struct ClampChunks {
     bound: bool,
 }
 
+pub(crate) const UAV_DIRTY_BUF: u8 = 1;
+pub(crate) const UAV_DIRTY_TEX: u8 = 2;
+pub(crate) const UAV_DIRTY_ALL: u8 = UAV_DIRTY_BUF | UAV_DIRTY_TEX;
+
 #[derive(Default)]
 struct Gather {
     closed: bool,
+    buf_written: bool,
     sets: Vec<crate::indirect::GatherSet>,
     budget: Option<ID3D12Resource>,
     spare: Vec<ID3D12Resource>,
     runs: Vec<crate::indirect::GatherSet>,
     run_spare: Vec<(ID3D12Resource, bool)>,
-    /// Single-record indirect dispatches clamped together between two title
-    /// waits (`VICTORY_DISPATCH_RUNS`, [`HostList::dispatch_slot`]).
-    dispatch_runs: Vec<crate::indirect::GatherSet>,
 }
 
 const GATHER_SETS: usize = 8;
@@ -1958,7 +1960,7 @@ impl Host {
                 kept: Mutex::default(),
                 work: Mutex::default(),
                 writes: Default::default(),
-                uav_dirty: std::sync::atomic::AtomicBool::new(true),
+                uav_dirty: std::sync::atomic::AtomicU8::new(UAV_DIRTY_ALL),
                 clamp_chunks: Mutex::default(),
                 gather: Mutex::default(),
                 pipelines: Mutex::default(),
@@ -3744,30 +3746,27 @@ impl HostList {
         // COMMON at list end so the next recording starts from COMMON.
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let Gather { runs, run_spare, dispatch_runs, .. } = &mut *gather;
+            let mut end_barriers = Vec::new();
+            let Gather { runs, run_spare, sets, .. } = &mut *gather;
             run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
-            run_spare.extend(dispatch_runs.drain(..).map(|set| (set.into_scratch(), true)));
             for (scratch, readable) in run_spare.iter_mut().filter(|s| s.1) {
-                // SAFETY: an open list and a live buffer left in INDIRECT_ARGUMENT.
-                unsafe {
-                    self.list.ResourceBarrier(&[transition(
-                        scratch,
-                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    )]);
-                }
+                end_barriers.push(transition(
+                    scratch,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
                 *readable = false;
             }
-        }
-        for set in gather.sets.iter().filter(|s| s.records() > 0) {
-            // SAFETY: an open list and a live scratch buffer left in INDIRECT_ARGUMENT
-            // by this list's prelude.
-            unsafe {
-                self.list.ResourceBarrier(&[transition(
+            for set in sets.iter().filter(|s| s.records() > 0) {
+                end_barriers.push(transition(
                     &set.scratch,
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                     D3D12_RESOURCE_STATE_COMMON,
-                )]);
+                ));
+            }
+            if !end_barriers.is_empty() {
+                // SAFETY: an open list and live scratch buffers left in INDIRECT_ARGUMENT.
+                unsafe { self.list.ResourceBarrier(&end_barriers) };
             }
         }
         drop(gather);
@@ -3829,7 +3828,7 @@ impl HostList {
         self.deferred().clear();
         *self.work.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         self.writes.store(0, Ordering::Relaxed);
-        self.uav_dirty.store(true, Ordering::Relaxed);
+        self.uav_dirty.store(UAV_DIRTY_ALL, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run() = None;
         self.title_calls.store(0, Ordering::Relaxed);
@@ -3852,21 +3851,21 @@ impl HostList {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
             let Gather {
                 closed,
+                buf_written,
                 sets,
                 spare,
                 runs,
                 run_spare,
-                dispatch_runs,
                 ..
             } = &mut *gather;
             *closed = false;
+            *buf_written = false;
             for set in sets.drain(..) {
                 if spare.len() < GATHER_SETS {
                     spare.push(set.into_scratch());
                 }
             }
             run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), false)));
-            run_spare.extend(dispatch_runs.drain(..).map(|set| (set.into_scratch(), false)));
             run_spare.truncate(GATHER_SETS);
             for spare in run_spare.iter_mut() {
                 spare.1 = false;
@@ -4367,7 +4366,7 @@ impl HostList {
 
     /// A wait for a memory value.
     pub(crate) fn note_wait(&self, wait: crate::memwait::Wait) {
-        self.dispatch_runs_close();
+        self.close_runs_on_sync(true);
         let mut deferred = self.deferred();
         let before = deferred.writes.len();
         deferred.waits.push((before, wait));
@@ -4413,76 +4412,97 @@ impl HostList {
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Counts a dispatch or a copy: what may write indirect arguments.
+    /// Counts a copy: what may immediately write indirect arguments.
     pub(crate) fn count_write(&self) {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.gather_close();
-        self.dispatch_runs_close();
     }
 
-    pub(crate) fn mark_uav_dirty(&self) {
-        self.uav_dirty.store(true, Ordering::Relaxed);
+    pub(crate) fn mark_uav_dirty_kinds(&self, buf: bool, tex: bool) {
+        let bits = (if buf { UAV_DIRTY_BUF } else { 0 })
+            | (if tex { UAV_DIRTY_TEX } else { 0 });
+        if bits != 0 {
+            self.uav_dirty.fetch_or(bits, Ordering::Relaxed);
+        }
     }
 
-    pub(crate) fn take_uav_dirty(&self) -> bool {
-        self.uav_dirty.swap(false, Ordering::Relaxed)
+    pub(crate) fn clear_uav_dirty(&self) {
+        self.uav_dirty.store(0, Ordering::Relaxed);
     }
 
-    /// Counts a title dispatch: as [`HostList::count_write`], except that
-    /// the dispatches' run of clamped records stays open: what a dispatch
-    /// writes is not there for a later command before the title waits for
-    /// it (a barrier or a pipeline sync, which close the run).
-    pub(crate) fn count_dispatch(&self) {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.gather_close();
+    pub(crate) fn restore_uav_dirty(&self, prev: u8) {
+        if prev != 0 {
+            self.uav_dirty.fetch_or(prev, Ordering::Relaxed);
+        }
     }
 
-    /// Counts a plain (direct) title dispatch: if it may write memory, it ends
-    /// the dispatches' run of clamped records unless `VICTORY_DISPATCH_RUNS=2`.
-    pub(crate) fn count_direct_dispatch(&self, writes_memory: bool) {
-        if writes_memory {
-            self.count_dispatch();
-            if crate::indirect::dispatch_runs_mode() != 2 {
-                self.dispatch_runs_close();
+    /// If any dirty bit in `(need_buf, need_tex)` is set, clears all dirty bits
+    /// (since the caller is about to emit a global `UAV(NULL)` barrier, which
+    /// synchronizes both buffers and textures on the GPU) and returns the
+    /// previous mask; otherwise leaves `uav_dirty` untouched and returns `0`.
+    pub(crate) fn take_uav_dirty_for_global(&self, need_buf: bool, need_tex: bool) -> u8 {
+        let mask = (if need_buf { UAV_DIRTY_BUF } else { 0 })
+            | (if need_tex { UAV_DIRTY_TEX } else { 0 });
+        if mask == 0 {
+            return 0;
+        }
+        let mut cur = self.uav_dirty.load(Ordering::Relaxed);
+        loop {
+            if (cur & mask) == 0 {
+                return 0;
+            }
+            match self.uav_dirty.compare_exchange_weak(
+                cur,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return cur,
+                Err(actual) => cur = actual,
             }
         }
     }
 
-    /// Ends the run of clamped dispatch records ([`HostList::dispatch_slot`]):
-    /// the title waits for earlier work, or a command may write arguments.
-    pub(crate) fn dispatch_runs_close(&self) {
+    /// Consumes only `UAV_DIRTY_TEX` (for texture-specific `UAV(host_tex)` barriers
+    /// that do not synchronize buffer UAVs).
+    pub(crate) fn take_uav_dirty_tex_only(&self) -> bool {
+        (self.uav_dirty.fetch_and(!UAV_DIRTY_TEX, Ordering::Relaxed) & UAV_DIRTY_TEX) != 0
+    }
+
+    /// Records that a shader with `writes_buffer` ran: stops prelude gathering
+    /// and marks `buf_written` so the next barrier/sync drains `gather.runs`.
+    pub(crate) fn note_buffer_write(&self) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        if gather.dispatch_runs.is_empty() {
-            return;
+        gather.closed = true;
+        if !gather.runs.is_empty() {
+            gather.buf_written = true;
         }
-        let Gather { dispatch_runs, run_spare, .. } = &mut *gather;
-        run_spare.extend(dispatch_runs.drain(..).map(|set| (set.into_scratch(), true)));
     }
 
-    /// A slot for the single record of an indirect dispatch at `offset` in
-    /// `src` (`src_id`), clamped by the run's pass opened at the first
-    /// dispatch after the title last waited (`VICTORY_DISPATCH_RUNS`).
-    pub(crate) fn dispatch_slot(
-        &self,
-        src: &ID3D12Resource,
-        src_id: u64,
-        offset: u32,
-        spec: (u32, u32),
-    ) -> Option<(ID3D12Resource, u64, bool)> {
-        self.gather_run_slot(src, src_id, offset, spec, true)
+    /// At a title barrier, pipeline sync, or memory wait: stops prelude gathering
+    /// when `stop_prelude` is set, and drains `gather.runs` if any buffer write
+    /// was recorded since the open runs began.
+    pub(crate) fn close_runs_on_sync(&self, stop_prelude: bool) {
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        if stop_prelude {
+            gather.closed = true;
+        }
+        if gather.buf_written {
+            gather.buf_written = false;
+            let Gather { runs, run_spare, .. } = &mut *gather;
+            run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
+        }
     }
 
-    /// Stops gathering single-record indirect draws for this list's prelude:
-    /// a command just recorded may write argument memory.
+    /// Stops gathering single-record indirect calls for this list's prelude and
+    /// immediately closes any open mid-list gather runs.
     pub(crate) fn gather_close(&self) {
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         gather.closed = true;
+        gather.buf_written = false;
         let Gather { runs, run_spare, .. } = &mut *gather;
         run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
-    }
-
-    pub(crate) fn gather_stop_prelude(&self) {
-        self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
     }
 
     fn gather_run_slot(
@@ -4491,22 +4511,16 @@ impl HostList {
         src_id: u64,
         offset: u32,
         (kind, stride): (u32, u32),
-        dispatch: bool,
     ) -> Option<(ID3D12Resource, u64, bool)> {
         let budget = self.budget()?;
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        let open = if dispatch { &mut gather.dispatch_runs } else { &mut gather.runs };
-        for set in open
-            .iter_mut()
-            .filter(|s| s.is_of(src, src_id, (kind, stride)))
-        {
-            if let Some(slot) = set.slot(offset) {
-                if dispatch {
-                    crate::indirect::DISPATCH_RUNS[1].fetch_add(1, Ordering::Relaxed);
-                }
-                return Some((set.scratch.clone(), u64::from(slot) * u64::from(stride), false));
+        for set in &mut gather.runs {
+            if let Some(dst_at) = set.slot(src, src_id, offset, (kind, stride)) {
+                crate::indirect::GATHER_RUN_STATS[1].fetch_add(1, Ordering::Relaxed);
+                return Some((set.scratch.clone(), u64::from(dst_at), false));
             }
         }
+        let recent = crate::draw::recent_gather_copies();
         let (scratch, readable) = match gather.run_spare.pop() {
             Some(spare) => spare,
             None => {
@@ -4517,47 +4531,53 @@ impl HostList {
                 (scratch, false)
             }
         };
-        let Some(table) = self.scratch(u64::from(crate::indirect::RUN_MOST) * 4) else {
+        let Some(table) = self.scratch(u64::from(crate::indirect::RUN_MOST) * 8) else {
             gather.run_spare.push((scratch, readable));
             return None;
         };
-        let mut set =
-            crate::indirect::GatherSet::new_run(src.clone(), src_id, (kind, stride), scratch, table);
+        let mut sources = Vec::with_capacity(crate::indirect::GATHER_SOURCES);
+        sources.push((src_id, src.clone()));
+        for (id, buf) in &recent {
+            if sources.len() >= crate::indirect::GATHER_SOURCES {
+                break;
+            }
+            if *id != src_id && sources.iter().all(|(sid, _)| *sid != *id) {
+                // SAFETY: live D3D12 buffer resource.
+                if unsafe { buf.GetGPUVirtualAddress() }.is_multiple_of(4) {
+                    self.keep(buf);
+                    sources.push((*id, buf.clone()));
+                }
+            }
+        }
+        let mut set = crate::indirect::GatherSet::new_run(sources, scratch, table);
         let before = if readable {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
         } else {
             D3D12_RESOURCE_STATE_COMMON
         };
         self.flush_indirect();
-        let emit_uav = !crate::list::uav_elide() || self.take_uav_dirty();
-        if !crate::indirect::record_run(&self.list, &set, before, budget, emit_uav) {
-            if emit_uav {
-                self.mark_uav_dirty();
+        let taken = if crate::list::uav_elide() {
+            self.take_uav_dirty_for_global(true, false)
+        } else {
+            UAV_DIRTY_ALL
+        };
+        if !crate::indirect::record_run(&self.list, &set, before, budget, taken != 0) {
+            if crate::list::uav_elide() {
+                self.restore_uav_dirty(taken);
             }
             gather.run_spare.push((set.into_scratch(), readable));
             return None;
         }
-        let slot = set.slot(offset)?;
+        let dst_at = set.slot(src, src_id, offset, (kind, stride))?;
         let scratch = set.scratch.clone();
-        if dispatch {
-            let opened = crate::indirect::DISPATCH_RUNS[0].fetch_add(1, Ordering::Relaxed) + 1;
-            if opened.is_power_of_two() && opened >= 1024 {
-                tracing::info!(
-                    opened,
-                    joined = crate::indirect::DISPATCH_RUNS[1].load(Ordering::Relaxed),
-                    mode = crate::indirect::dispatch_runs_mode(),
-                    "indirect dispatch runs (VICTORY_DISPATCH_RUNS)"
-                );
-            }
-            gather.dispatch_runs.push(set);
-        } else {
-            gather.runs.push(set);
-        }
-        Some((scratch, u64::from(slot) * u64::from(stride), true))
+        crate::indirect::GATHER_RUN_STATS[0].fetch_add(1, Ordering::Relaxed);
+        gather.runs.push(set);
+        Some((scratch, u64::from(dst_at), true))
     }
 
     /// Assigns a slot for the scattered record at `offset` in `src` (`src_id`)
-    /// to be clamped once per list in `prelude` (or by draw-run after `gather_close`).
+    /// to be clamped once per list in `prelude` (or by multi-source run after
+    /// `gather.closed`).
     pub(crate) fn gather_slot(
         &self,
         src: &ID3D12Resource,
@@ -4569,60 +4589,47 @@ impl HostList {
         if gather.closed {
             if crate::indirect::gather_runs() {
                 drop(gather);
-                return self.gather_run_slot(src, src_id, offset, (kind, stride), false);
+                return self.gather_run_slot(src, src_id, offset, (kind, stride));
             }
             return None;
         }
-        let found = gather
-            .sets
-            .iter()
-            .position(|s| s.is_of(src, src_id, (kind, stride)));
-        let at = match found {
-            Some(at) => at,
+        for set in &mut gather.sets {
+            if let Some(dst_at) = set.slot(src, src_id, offset, (kind, stride)) {
+                return Some((set.scratch.clone(), u64::from(dst_at), false));
+            }
+        }
+        if gather.sets.len() >= GATHER_SETS {
+            return None;
+        }
+        if self.list.cast::<ID3D12GraphicsCommandList2>().is_err() {
+            return None;
+        }
+        let host = host()?;
+        if gather.budget.is_none() {
+            let budget = host.uav_buffer(256)?;
+            name(&budget, || "indirect budget of gathered records".to_owned());
+            gather.budget = Some(budget);
+        }
+        let scratch = match gather.spare.pop() {
+            Some(scratch) => scratch,
             None => {
-                if gather.sets.len() >= GATHER_SETS {
-                    return None;
-                }
-                if self.list.cast::<ID3D12GraphicsCommandList2>().is_err() {
-                    return None;
-                }
-                let host = host()?;
-                if gather.budget.is_none() {
-                    let budget = host.uav_buffer(256)?;
-                    name(&budget, || "indirect budget of gathered records".to_owned());
-                    gather.budget = Some(budget);
-                }
-                let scratch = match gather.spare.pop() {
-                    Some(scratch) => scratch,
-                    None => {
-                        let scratch = host.uav_buffer(
-                            u64::from(crate::indirect::GATHER_MOST)
-                                * u64::from(crate::indirect::GATHER_STRIDE),
-                        )?;
-                        name(&scratch, || "indirect arguments, gathered".to_owned());
-                        scratch
-                    }
-                };
-                let Some(table) = self.scratch(u64::from(crate::indirect::GATHER_MOST) * 4) else {
-                    gather.spare.push(scratch);
-                    return None;
-                };
-                gather.sets.push(crate::indirect::GatherSet::new(
-                    src.clone(),
-                    src_id,
-                    (kind, stride),
-                    scratch,
-                    table,
-                ));
-                gather.sets.len() - 1
+                let scratch = host.uav_buffer(
+                    u64::from(crate::indirect::GATHER_MOST)
+                        * u64::from(crate::indirect::GATHER_STRIDE),
+                )?;
+                name(&scratch, || "indirect arguments, gathered".to_owned());
+                scratch
             }
         };
-        let slot = gather.sets[at].slot(offset)?;
-        Some((
-            gather.sets[at].scratch.clone(),
-            u64::from(slot) * u64::from(stride),
-            false,
-        ))
+        let Some(table) = self.scratch(u64::from(crate::indirect::GATHER_MOST) * 8) else {
+            gather.spare.push(scratch);
+            return None;
+        };
+        let mut set = crate::indirect::GatherSet::new(src.clone(), src_id, scratch, table);
+        let dst_at = set.slot(src, src_id, offset, (kind, stride))?;
+        let out_scratch = set.scratch.clone();
+        gather.sets.push(set);
+        Some((out_scratch, u64::from(dst_at), false))
     }
 
     /// Dispatches and copies since the reset.
@@ -7327,9 +7334,12 @@ impl Meter {
                 });
                 let uav_emit = crate::list::UAV_BARRIERS[0].swap(0, Ordering::Relaxed);
                 let uav_skip = crate::list::UAV_BARRIERS[1].swap(0, Ordering::Relaxed);
+                let run_open = crate::indirect::GATHER_RUN_STATS[0].swap(0, Ordering::Relaxed);
+                let run_join = crate::indirect::GATHER_RUN_STATS[1].swap(0, Ordering::Relaxed);
                 tracing::info!(
-                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms; uav barriers: {uav_emit} emitted, {uav_skip} elided ({:.1}/f)",
+                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms; uav barriers: {uav_emit} emitted, {uav_skip} elided ({:.1}/f); gather runs: {run_open} ({:.1}/f) +{run_join} joined",
                     uav_skip as f64 / beside_frames,
+                    run_open as f64 / beside_frames,
                 );
             }
             #[cfg(feature = "diagnostics")]

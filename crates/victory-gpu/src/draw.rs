@@ -434,9 +434,14 @@ struct Batch {
 /// as the executions after the first may read theirs from another one.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
     std::sync::Mutex::new(Vec::new());
+static LAST_ARG_COPY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+fn note_argument_copy(first: &std::sync::Arc<crate::shadow::Shadow>) {
+    let ptr = std::sync::Arc::as_ptr(first) as usize;
+    if LAST_ARG_COPY.load(Ordering::Relaxed) == ptr {
+        return;
+    }
+    LAST_ARG_COPY.store(ptr, Ordering::Relaxed);
     let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let live: Vec<_> = copies
         .iter()
@@ -445,10 +450,32 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .collect();
     *copies = std::iter::once(first)
         .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
+        .take(crate::indirect::GATHER_SOURCES)
         .map(std::sync::Arc::downgrade)
         .collect();
-    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+}
+
+pub(crate) fn recent_gather_copies() -> Vec<(u64, ID3D12Resource)> {
+    use windows::core::Interface;
+    let copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    copies
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|s| (s.buffer.as_raw() as u64, s.buffer.clone()))
+        .collect()
+}
+
+/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
+fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+    note_argument_copy(first);
+    let copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    copies
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|s| s.id() != first.id())
+        .take(crate::indirect::batch::SOURCES - 1)
+        .map(|s| (s.id(), s.buffer.clone()))
+        .collect()
 }
 
 /// The host address of a root view: its buffer's host copy, or for a
@@ -1649,7 +1676,7 @@ impl State {
     /// closing list-prelude indirect gathering (`crate::indirect::gather`).
     fn may_store(&self) -> bool {
         crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
-            .is_none_or(|p| p.writes_memory)
+            .is_none_or(|p| p.writes_buffer)
     }
 
     /// Runs a dispatch on the host.
@@ -1739,11 +1766,10 @@ impl State {
                 at += MAX_GROUPS;
             }
         }
-        list.count_direct_dispatch(p.writes_memory);
         list.count_work();
-        if p.writes_memory {
-            list.mark_uav_dirty();
-            list.gather_stop_prelude();
+        list.mark_uav_dirty_kinds(p.writes_buffer, p.writes_texture);
+        if p.writes_buffer {
+            list.note_buffer_write();
             self.buffers_written();
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -1888,10 +1914,14 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     list.count_work();
-                    list.dispatch_runs_close();
-                    if self.may_store() {
-                        list.mark_uav_dirty();
-                        list.gather_close();
+                    let (wb, wt) = crate::pipeline::host_pipeline_for(
+                        self.pipeline as This,
+                        &self.target_formats,
+                    )
+                    .map_or((true, true), |p| (p.writes_buffer, p.writes_texture));
+                    list.mark_uav_dirty_kinds(wb, wt);
+                    if wb {
+                        list.note_buffer_write();
                         self.batch = None;
                     }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -2312,7 +2342,6 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             list.count_work();
-            list.dispatch_runs_close();
             self.drew(
                 list,
                 crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats),
@@ -2415,7 +2444,6 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             list.count_work();
-            list.dispatch_runs_close();
             self.drew(
                 list,
                 crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats),
@@ -2521,9 +2549,10 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.writes_memory) {
-            list.mark_uav_dirty();
-            list.gather_stop_prelude();
+        let (wb, wt) = p.map_or((true, true), |p| (p.writes_buffer, p.writes_texture));
+        list.mark_uav_dirty_kinds(wb, wt);
+        if wb {
+            list.note_buffer_write();
             self.buffers_written();
         }
     }
@@ -2658,53 +2687,40 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let may_store = self.may_store();
         // Fast path (`VICTORY_INDIRECT_GATHER`, on by default): gather single
-        // scattered indirect draw records so `list.prelude` clamps all of them
-        // in one batched dispatch instead of a separate dispatch + UAV barrier
-        // per draw.
-        let dispatch_run = kind == DISPATCH
-            && max == 1
-            && count.is_none()
-            && crate::indirect::dispatch_runs();
-        let gathered = ((kind != DISPATCH
-            && max == 1
+        // scattered indirect records across draws, meshes, and dispatches into
+        // multi-source `GatherSet` passes instead of per-call clamp dispatches.
+        let can_gather = max == 1
             && count.is_none()
             && !rects_indirect
-            && gathers())
-            || dispatch_run)
-        .then(|| {
-            use windows::core::Interface;
-            let src_id = args.buffer.as_raw() as u64;
-            let (scratch, at, recorded) = if dispatch_run {
-                crate::indirect::gather_dispatch(
-                    list,
-                    (&args.buffer, src_id),
-                    args.offset(arguments),
-                    (kind, stride),
-                )?
+            && (if kind == DISPATCH {
+                crate::indirect::dispatch_runs()
             } else {
-                crate::indirect::gather(
+                gathers()
+            });
+        let gathered = can_gather
+            .then(|| {
+                use windows::core::Interface;
+                note_argument_copy(&args);
+                let src_id = args.buffer.as_raw() as u64;
+                let (scratch, at, recorded) = crate::indirect::gather(
                     list,
                     (&args.buffer, src_id),
                     args.offset(arguments),
                     (kind, stride),
-                )?
-            };
-            args.refresh(list, arguments, len);
-            if recorded {
-                if let Some((r, _)) = list.indirect_run().as_mut() {
-                    r.settled = false;
+                )?;
+                args.refresh(list, arguments, len);
+                if recorded {
+                    if let Some((r, _)) = list.indirect_run().as_mut() {
+                        r.settled = false;
+                    }
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    self.host_const[1] = None;
+                    self.host_root_views[1].clear();
                 }
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                self.host_const[1] = None;
-                self.host_root_views[1].clear();
-            }
-            Some((scratch, at, stride, recorded))
-        })
-        .flatten();
-        if kind == DISPATCH {
-            list.gather_close();
-        }
+                Some((scratch, at, stride, recorded))
+            })
+            .flatten();
         let batch = (gathered.is_none()
             && batches() > 0
             && max == 1
@@ -2945,11 +2961,10 @@ impl State {
             }
         }
         if kind == DISPATCH {
-            list.count_dispatch();
             list.count_work();
-            if p.writes_memory {
-                list.mark_uav_dirty();
-                list.gather_close();
+            list.mark_uav_dirty_kinds(p.writes_buffer, p.writes_texture);
+            if p.writes_buffer {
+                list.note_buffer_write();
                 self.buffers_written();
             }
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -2972,7 +2987,6 @@ impl State {
             }
         } else {
             list.count_work();
-            list.dispatch_runs_close();
             self.drew(list, Some(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

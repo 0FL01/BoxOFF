@@ -313,13 +313,18 @@ fn clamp_into(
     spec: (u32, u32, u32),
 ) -> bool {
     let before = list.indirect_state(dst);
-    let emit_uav = !crate::list::uav_elide() || list.take_uav_dirty();
+    let taken = if crate::list::uav_elide() {
+        list.take_uav_dirty_for_global(true, false)
+    } else {
+        crate::host::UAV_DIRTY_ALL
+    };
+    let emit_uav = taken != 0;
     let recorded =
         record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, emit_uav);
     if recorded {
         list.indirect_readable(dst);
-    } else if emit_uav {
-        list.mark_uav_dirty();
+    } else if crate::list::uav_elide() {
+        list.restore_uav_dirty(taken);
     }
     recorded
 }
@@ -649,19 +654,210 @@ pub(crate) fn batch_for(
 pub(crate) const GATHER_MOST: u32 = 4096;
 /// The widest record gathered: its slot stride in the scratch buffer.
 pub(crate) const GATHER_STRIDE: u32 = 32;
+/// Source argument buffers a single `GatherSet` can bind (`t0..t7`).
+pub(crate) const GATHER_SOURCES: usize = 8;
 
-/// Scattered records of one argument buffer that a list's draws read, clamped
-/// in one pass by the list's prelude (`gather`).
+const GATHER_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1)"
+cbuffer Gather : register(b0) {
+    uint records;
+};
+ByteAddressBuffer src0 : register(t0);
+ByteAddressBuffer src1 : register(t1);
+ByteAddressBuffer src2 : register(t2);
+ByteAddressBuffer src3 : register(t3);
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
+// Each 8-byte entry:
+//   word0: src_idx (bits 0..2), kind (3..6), stride_words (7..10), dst_words (11..31)
+//   word1: src_offset in bytes
+ByteAddressBuffer table : register(t8);
+RWByteAddressBuffer dst_args : register(u0);
+RWByteAddressBuffer budget : register(u1);
+static const uint BUDGET = 1u << 27;
+static const uint MOST_DRAW = 1u << 23;
+static const uint GROUPS = 1u << 20;
+groupshared uint costs[64];
+groupshared uint fits[64];
+uint load1(uint s, uint at) {
+    [branch] switch (s) {
+        case 0u: return src0.Load(at);
+        case 1u: return src1.Load(at);
+        case 2u: return src2.Load(at);
+        case 3u: return src3.Load(at);
+        case 4u: return src4.Load(at);
+        case 5u: return src5.Load(at);
+        case 6u: return src6.Load(at);
+        default: return src7.Load(at);
+    }
+}
+uint3 load3(uint s, uint at) {
+    [branch] switch (s) {
+        case 0u: return src0.Load3(at);
+        case 1u: return src1.Load3(at);
+        case 2u: return src2.Load3(at);
+        case 3u: return src3.Load3(at);
+        case 4u: return src4.Load3(at);
+        case 5u: return src5.Load3(at);
+        case 6u: return src6.Load3(at);
+        default: return src7.Load3(at);
+    }
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool active = id.x < records;
+    uint2 entry = uint2(0xffffffffu, 0u);
+    if (active) {
+        entry = table.Load2(id.x * 8u);
+        if (entry.x == 0xffffffffu) {
+            active = false;
+        }
+    }
+    uint src_idx = entry.x & 7u;
+    uint kind = (entry.x >> 3) & 15u;
+    uint words = min((entry.x >> 7) & 15u, 8u);
+    uint dst_at = (entry.x >> 11) * 4u;
+    uint src_at = entry.y;
+    uint cost = 0u;
+    uint2 draw_counts = uint2(0u, 0u);
+    uint3 groups = uint3(0u, 0u, 0u);
+    if (active && kind <= 1u) {
+        uint count = min(load1(src_idx, src_at), 1u << 24);
+        uint instances = min(load1(src_idx, src_at + 4u), (1u << 26) / max(count, 1u));
+        cost = count * instances;
+        if (count >= MOST_DRAW) {
+            count = 0u;
+            instances = 0u;
+            cost = 0u;
+        }
+        draw_counts = uint2(count, instances);
+    } else if (active && kind == 2u) {
+        uint3 g = min(load3(src_idx, src_at), uint3(65535u, 65535u, 65535u));
+        if ((g.y != 0u && g.x > GROUPS / g.y) || (g.z != 0u && g.x * g.y > GROUPS / g.z)) {
+            g = uint3(0u, 0u, 0u);
+        }
+        cost = g.x * g.y * g.z * 64u;
+        groups = g;
+    } else if (active) {
+        uint3 g = load3(src_idx, src_at);
+        if (g.x > 65535u || g.x == 0u || g.y == 0u || g.z == 0u) {
+            g = uint3(0u, 0u, 0u);
+        } else {
+            uint y = min(g.y, 65535u);
+            uint z = min(g.z, 65535u);
+            uint xy = (g.x > 65535u / y) ? 65535u : (g.x * y);
+            uint total = (xy > 65535u / z) ? 65535u : (xy * z);
+            g = uint3(total, 1u, 1u);
+        }
+        cost = g.x * 128u;
+        groups = g;
+    }
+    costs[gi] = cost;
+    GroupMemoryBarrierWithGroupSync();
+    uint first = id.x - gi;
+    uint n = records > first ? min(64u, records - first) : 0u;
+    if (gi == 0u && n > 0u) {
+        uint group_or = 0u;
+        for (uint q = 0u; q < n; q++) {
+            group_or |= costs[q];
+        }
+        if (group_or == 0u) {
+            for (uint k = 0u; k < n; k++) {
+                fits[k] = 1u;
+            }
+        } else {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            bool settled = false;
+            [allow_uav_condition]
+            for (uint tries = 0u; tries < 256u && before < BUDGET; tries++) {
+                uint next = before;
+                for (uint j = 0u; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0u && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) { settled = true; break; }
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) { settled = true; break; }
+                before = prev;
+            }
+            uint at = before;
+            for (uint k = 0u; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1u;
+                if (c > 0u) {
+                    fit = (settled && at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                }
+                fits[k] = fit;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!active) return;
+    bool over = fits[gi] == 0u;
+    if (kind <= 1u) {
+        if (over) {
+            draw_counts = uint2(0u, 0u);
+        }
+        dst_args.Store2(dst_at, draw_counts);
+        for (uint w = 2u; w < words; w++) {
+            dst_args.Store(dst_at + w * 4u, load1(src_idx, src_at + w * 4u));
+        }
+    } else {
+        if (over) {
+            groups = uint3(0u, 0u, 0u);
+        }
+        dst_args.Store3(dst_at, groups);
+        for (uint w = 3u; w < words; w++) {
+            dst_args.Store(dst_at + w * 4u, load1(src_idx, src_at + w * 4u));
+        }
+    }
+}
+"#;
+
+fn gather_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let made = host()
+                .ok_or_else(windows::core::Error::empty)
+                .and_then(|h| {
+                    make_from(
+                        &h.device,
+                        &format!("#define REST {}\n{GATHER_SOURCE}", rest()),
+                    )
+                });
+            match made {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no multi-source gather clamp");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Scattered records across up to [`GATHER_SOURCES`] argument buffers and mixed
+/// indirect kinds (`DRAW`, `INDEXED`, `DISPATCH`, `MESH`) clamped in a single
+/// compute dispatch.
 pub(crate) struct GatherSet {
-    pub(crate) src: ID3D12Resource,
-    pub(crate) src_id: u64,
-    pub(crate) kind: u32,
-    pub(crate) stride: u32,
+    pub(crate) sources: Vec<(u64, ID3D12Resource)>,
     pub(crate) scratch: ID3D12Resource,
     table_gpu: u64,
     table: usize,
     most: u32,
-    slots: std::collections::HashMap<u32, u32>,
+    cap: u32,
+    next_dst: u32,
+    fixed_sources: bool,
+    slots: std::collections::HashMap<(u8, u32, u32, u32), u32>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `table` is list upload memory
@@ -672,72 +868,89 @@ impl GatherSet {
     pub(crate) fn new(
         src: ID3D12Resource,
         src_id: u64,
-        (kind, stride): (u32, u32),
         scratch: ID3D12Resource,
         (table_gpu, table): (u64, *mut u8),
     ) -> Self {
         Self {
-            src,
-            src_id,
-            kind,
-            stride,
+            sources: vec![(src_id, src)],
             scratch,
             table_gpu,
             table: table as usize,
             most: GATHER_MOST,
+            cap: GATHER_MOST * GATHER_STRIDE,
+            next_dst: 0,
+            fixed_sources: false,
             slots: Default::default(),
         }
     }
 
     /// A set of one run inside a list ([`gather_runs`]): `RUN_MOST` slots,
-    /// its table initialized to "no record" until later draws take slots.
+    /// its 8-byte table initialized to "no record" (`0xff`) until later calls
+    /// take slots.
     pub(crate) fn new_run(
-        src: ID3D12Resource,
-        src_id: u64,
-        (kind, stride): (u32, u32),
+        sources: Vec<(u64, ID3D12Resource)>,
         scratch: ID3D12Resource,
         (table_gpu, table): (u64, *mut u8),
     ) -> Self {
-        // SAFETY: the table holds `RUN_MOST` words of the list's upload memory.
-        unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 4) };
+        // SAFETY: the table holds `RUN_MOST` 8-byte entries of upload memory.
+        unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 8) };
         Self {
-            src,
-            src_id,
-            kind,
-            stride,
+            sources,
             scratch,
             table_gpu,
             table: table as usize,
             most: RUN_MOST,
+            cap: RUN_MOST * GATHER_STRIDE,
+            next_dst: 0,
+            fixed_sources: true,
             slots: Default::default(),
         }
-    }
-
-    /// Whether the set is of `src` (`src_id`), `kind` and `stride`.
-    pub(crate) fn is_of(&self, src: &ID3D12Resource, src_id: u64, (kind, stride): (u32, u32)) -> bool {
-        use windows::core::Interface;
-        self.src_id == src_id
-            && self.kind == kind
-            && self.stride == stride
-            && self.src.as_raw() == src.as_raw()
     }
 
     pub(crate) fn records(&self) -> u32 {
         self.slots.len() as u32
     }
 
-    pub(crate) fn slot(&mut self, offset: u32) -> Option<u32> {
-        if let Some(&slot) = self.slots.get(&offset) {
-            return Some(slot);
+    pub(crate) fn slot(
+        &mut self,
+        src: &ID3D12Resource,
+        src_id: u64,
+        offset: u32,
+        (kind, stride): (u32, u32),
+    ) -> Option<u32> {
+        use windows::core::Interface;
+        let src_idx = match self
+            .sources
+            .iter()
+            .position(|(id, res)| *id == src_id && res.as_raw() == src.as_raw())
+        {
+            Some(i) => i as u8,
+            None if !self.fixed_sources && self.sources.len() < GATHER_SOURCES => {
+                let i = self.sources.len() as u8;
+                self.sources.push((src_id, src.clone()));
+                i
+            }
+            None => return None,
+        };
+        if let Some(&dst_at) = self.slots.get(&(src_idx, kind, stride, offset)) {
+            return Some(dst_at);
         }
         let slot = self.slots.len() as u32;
-        if slot >= self.most {
+        let end_dst = self.next_dst.checked_add(stride)?;
+        if slot >= self.most || end_dst > self.cap {
             return None;
         }
-        // SAFETY: `self.table` holds `self.most` u32 entries.
-        unsafe { (self.table as *mut u32).add(slot as usize).write_volatile(offset) };
-        self.slots.insert(offset, slot);
-        Some(slot)
+        let dst_at = self.next_dst;
+        let word0 = u32::from(src_idx)
+            | ((kind & 15) << 3)
+            | (((stride / 4) & 15) << 7)
+            | ((dst_at / 4) << 11);
+        let packed = u64::from(word0) | (u64::from(offset) << 32);
+        // SAFETY: `self.table` is 256-byte aligned upload memory holding `self.most` u64 entries.
+        unsafe { (self.table as *mut u64).add(slot as usize).write_volatile(packed) };
+        self.next_dst = end_dst;
+        self.slots.insert((src_idx, kind, stride, offset), dst_at);
+        Some(dst_at)
     }
 
     pub(crate) fn into_scratch(self) -> ID3D12Resource {
@@ -745,14 +958,35 @@ impl GatherSet {
     }
 }
 
-/// The slots of a run's set ([`gather_runs`]): a pass of four groups.
-pub(crate) const RUN_MOST: u32 = 256;
+/// The slots of a run's set ([`gather_runs`]): 8 groups of 64 threads.
+pub(crate) const RUN_MOST: u32 = 512;
+pub(crate) static GATHER_RUN_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// Whether records are also gathered by runs inside a list after `gather_close`
 /// (`VICTORY_INDIRECT_GATHER_RUNS=0` disables it).
 pub(crate) fn gather_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_GATHER_RUNS").is_none_or(|v| v != "0"))
+}
+
+fn source_gpus(set: &GatherSet) -> Option<[u64; GATHER_SOURCES]> {
+    let first = set.sources.first()?;
+    // SAFETY: live D3D12 buffer resources.
+    let gpu0 = unsafe { first.1.GetGPUVirtualAddress() };
+    if !gpu0.is_multiple_of(4) {
+        return None;
+    }
+    let mut gpus = [gpu0; GATHER_SOURCES];
+    for (i, (_, res)) in set.sources.iter().enumerate().take(GATHER_SOURCES).skip(1) {
+        // SAFETY: live D3D12 buffer resources.
+        let gpu = unsafe { res.GetGPUVirtualAddress() };
+        if !gpu.is_multiple_of(4) {
+            return None;
+        }
+        gpus[i] = gpu;
+    }
+    Some(gpus)
 }
 
 /// Records in `l`, where it stands, the clamp pass for a run's set `set`.
@@ -763,19 +997,47 @@ pub(crate) fn record_run(
     budget: u64,
     emit_uav: bool,
 ) -> bool {
-    let Some(c) = clamp() else {
+    let (Some(c), Some(srcs)) = (gather_clamp(), source_gpus(set)) else {
         return false;
     };
-    record_gather_as(
-        c,
-        l,
-        (&set.scratch, before),
-        budget,
-        &set.src,
-        set.table_gpu,
-        (set.kind, set.stride, RUN_MOST),
-        emit_uav,
-    )
+    // SAFETY: live D3D12 buffer resource.
+    let dst_gpu = unsafe { set.scratch.GetGPUVirtualAddress() };
+    if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) || !set.table_gpu.is_multiple_of(4) {
+        return false;
+    }
+    let after = transition(
+        &set.scratch,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
+    // SAFETY: an open list; our multi-source root signature and pipeline; live
+    // source, table, scratch destination and budget buffers.
+    unsafe {
+        if emit_uav {
+            l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(&set.scratch, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            l.ResourceBarrier(&[transition(
+                &set.scratch,
+                before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstant(0, RUN_MOST, 0);
+        for (i, &gpu) in srcs.iter().enumerate() {
+            l.SetComputeRootShaderResourceView((1 + i) as u32, gpu);
+        }
+        l.SetComputeRootShaderResourceView(9, set.table_gpu);
+        l.SetComputeRootUnorderedAccessView(10, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(11, budget);
+        l.Dispatch(RUN_MOST.div_ceil(64), 1, 1);
+        l.ResourceBarrier(&[after]);
+    }
+    true
 }
 
 pub(crate) fn gatherable(src_gpu: u64, offset: u64, (kind, stride): (u32, u32)) -> Option<u32> {
@@ -810,9 +1072,9 @@ pub(crate) fn dispatch_runs() -> bool {
 pub(crate) fn dispatch_runs_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_RUNS").as_deref() {
+        Ok("0") => 0,
         Ok("1") => 1,
-        Ok("2") => 2,
-        _ => 0,
+        _ => 2,
     })
 }
 
@@ -820,22 +1082,8 @@ pub(crate) fn dispatch_runs_mode() -> u8 {
 pub(crate) static DISPATCH_RUNS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-/// As [`gather`], for an indirect dispatch's record: its slot in the run
-/// of dispatches opened since the title last waited ([`dispatch_runs`]).
-pub(crate) fn gather_dispatch(
-    list: &HostList,
-    (src, src_id): (&ID3D12Resource, u64),
-    offset: u64,
-    spec: (u32, u32),
-) -> Option<(ID3D12Resource, u64, bool)> {
-    clamp()?;
-    // SAFETY: a live D3D12 buffer resource.
-    let offset = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec)?;
-    list.dispatch_slot(src, src_id, offset, spec)
-}
-
-/// Gathers a single scattered indirect record for `list`'s prelude or current
-/// run to clamp in one batched pass instead of a serialized dispatch per draw.
+/// Gathers a single scattered indirect record (draw, mesh, or dispatch) for
+/// `list`'s prelude or current run to clamp in one batched multi-source pass.
 /// The third return value is `true` if a clamp pass was recorded inline now
 /// (requiring compute root/pipeline cache invalidation).
 pub(crate) fn gather(
@@ -844,12 +1092,13 @@ pub(crate) fn gather(
     offset: u64,
     spec: (u32, u32),
 ) -> Option<(ID3D12Resource, u64, bool)> {
-    clamp()?;
+    gather_clamp()?;
     // SAFETY: a live D3D12 buffer resource.
     let offset = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec)?;
     list.gather_slot(src, src_id, offset, spec)
 }
 
+#[cfg(test)]
 fn record_gather_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -913,7 +1162,7 @@ pub(crate) fn record_gathers(
     budget: &ID3D12Resource,
 ) -> bool {
     use windows::core::Interface;
-    let (Some(c), Ok(l2)) = (clamp(), l.cast::<ID3D12GraphicsCommandList2>()) else {
+    let (Some(c), Ok(l2)) = (gather_clamp(), l.cast::<ID3D12GraphicsCommandList2>()) else {
         return false;
     };
     let active: Vec<&GatherSet> = sets.iter().filter(|s| s.records() > 0).collect();
@@ -953,36 +1202,34 @@ pub(crate) fn record_gathers(
         l.ResourceBarrier(&pre_barriers);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
-        l.SetComputeRootUnorderedAccessView(4, at);
+        l.SetComputeRootUnorderedAccessView(11, at);
     }
     let mut all = true;
     let mut post_barriers = Vec::with_capacity(active.len() + 1);
     for set in &active {
         let records = set.records();
-        if validate_layout((set.kind, set.stride, records), 0, None).is_none()
-            || !set.table_gpu.is_multiple_of(4)
-        {
+        let Some(srcs) = source_gpus(set) else {
             all = false;
             continue;
-        }
-        // SAFETY: live buffers.
-        let (src_gpu, dst_gpu) = unsafe {
-            (
-                set.src.GetGPUVirtualAddress(),
-                set.scratch.GetGPUVirtualAddress(),
-            )
         };
-        if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+        if records == 0 || records > GATHER_MOST || !set.table_gpu.is_multiple_of(4) {
             all = false;
             continue;
         }
-        let constants = [set.kind, set.stride, records, 0u32, 4u32, 0u32];
-        // SAFETY: compute root signature, PSO, and slot 4 bound above; independent scratch buffers.
+        // SAFETY: live scratch buffer.
+        let dst_gpu = unsafe { set.scratch.GetGPUVirtualAddress() };
+        if !dst_gpu.is_multiple_of(4) {
+            all = false;
+            continue;
+        }
+        // SAFETY: compute root signature, PSO, and slot 11 bound above; independent scratch buffers.
         unsafe {
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, set.table_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.SetComputeRoot32BitConstant(0, records, 0);
+            for (i, &gpu) in srcs.iter().enumerate() {
+                l.SetComputeRootShaderResourceView((1 + i) as u32, gpu);
+            }
+            l.SetComputeRootShaderResourceView(9, set.table_gpu);
+            l.SetComputeRootUnorderedAccessView(10, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         post_barriers.push(transition(
