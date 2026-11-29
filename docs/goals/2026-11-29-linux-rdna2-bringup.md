@@ -228,8 +228,46 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     resinfo and interpolation failures reproduced before. Broad packed filter
     has one unrelated f16 failure, identical on clean 414ef60. Source pushed;
     matching native release/Windows release/diagnostics builds now pass.
-    Refreshed baseline/marks-off translations and recipe revalidation running;
-    the card-budget arm must retain baseline's identity. No game started.
+    That preparation is now superseded by R17–R19 and was stopped with caches
+    retained; all final binaries must match the new source-based identity.
+    Card-budget arm must retain baseline's identity. No game started.
+- R17: Correct ResourceDesc1 ABI and allocation_info2 array stride.
+  - Source: fresh user review P0; weaselrock ddbe09896aa0 resource.rs.
+  - Acceptance: confirm flat 64-byte layout (flags 48, mip region 52), regression
+    using several independently encoded descriptors; preserve ResourceDesc ABI.
+  - Primary evidence: layout/SDK comparison and allocation_info2 multi-entry test.
+  - Status: verified
+  - Evidence: 1398977 flat 64-byte ABI, flags 48/mip-region 52, SDK comparison,
+    independently encoded three-record allocation regression; Windows resource
+    suite 11/0. Original ResourceDesc remains 56 bytes; no temporary Vec needed.
+    Native GPU test build still has unrelated existing platform/cfg errors.
+- R18: Verify pending work and Xbox DirectStorage Close semantics before changing.
+  - Source: fresh user review P2; weaselrock ddbe09896aa0 dstorage.rs.
+  - Acceptance: distinguish unsubmitted/held/submitted/running work at Close;
+    change completion semantics only with confirmation, not donor guesswork.
+  - Primary evidence: Xbox IDStorageQueueX::Close documentation and focused
+    pending-read/status regression; later live close counts if reached.
+  - Status: verified
+  - Evidence: public Microsoft Xbox Series docs explicitly require Close to
+    block until ALL enqueued requests complete or fail. Boxon clears pending
+    queues/statuses. df05b57 drains unsubmitted/held/submitted/running work and
+    statuses with existing waiter accounting. Regression fails before with
+    E_PENDING, passes after; full Windows HLE 150/0/1 ignored. Old logs have no
+    live Close counts; new lines log each queue category at nonempty Close.
+- R19: Eliminate vacuous wave GPU passes and assess tile heap occupancy separately.
+  - Source: fresh user review P4.
+  - Acceptance: no empty zip masquerades as GPU execution; report actual supported
+    widths/case counts. Measure live/committed/free tile capacity rather than
+    inferring leak from total VRAM.
+  - Primary evidence: batch GPU execution counts and tile allocator source/stats.
+  - Status: in_progress
+  - Evidence: ed5ee0d removes empty-vector success and asserts supported-width,
+    input/readback/dword counts. Actual hardware: wave32 36 + wave64 36 gather/
+    scatter dispatches, 29 other cases; batch 9/0, native 273/0/6 ignored.
+    360a23d adds nonblocking tile occupancy decomposition (assigned/reusable/
+    deferred/unused/committed and idle/low-occupancy heaps), no allocator change.
+    Occupancy and existing fence tests pass. Retained 32 MiB heaps with 64 KiB
+    slots are not a monotonic leak verdict; live distribution awaits next run.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -252,6 +290,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 ### Non-goals
 - Whole xmem integration; unrelated architectural/performance R&D. Measured
   profiling of the observed scene is now explicitly authorized under R9.
+- Fresh P3 original-RT/spilled-root/BVH readiness package is explicitly deferred
+  until the non-RT baseline is stable; current 35 unsupported programs remain
+  tracked, not silently reclassified or addressed by importing that package now.
 - Inferring gameplay progress from Present/FPS/loading screens.
 - Session-wide skipping of story movies; inventing game phase/address hooks.
 
@@ -271,10 +312,17 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 ## Current Checkpoint
 - P0/R9 verified. No game is running and NO NEW LAUNCH until the full justified
   transfer batch is implemented and offline-checked (latest user directive).
-- Latest user adds R16 translator batch. Complete the semantic port/regressions
-  and remaining-hunk audit: done in 50561d9, all three builds pass. Check the
-  running offline preparation under the new shader identity. Prior preparation stopped
-  before binary replacement, preserving its caches. No new game launch yet.
+- R16 semantic port done; R17/R18 fixes verified and source commits through
+  360a23d pushed. R19 actual wave execution confirmed and occupancy counters
+  verified offline. Final native/release/diagnostics rebuild is running.
+- After builds, prepare both isolated marks namespaces plus the card1024
+  identity, then evaluate bounded baseline/marks-off only after that offline
+  gate. Earlier superseded preparations stopped with all caches preserved.
+- Latest fresh review adds R17 ABI first, R18 Close only after semantics evidence,
+  R19 actual wave execution/occupancy. P1 emission bisect is conditional on the
+  existing marks-off A/B; do not import WRITE_MARKS_EMIT before confirmation.
+  Keep offline validation/preparation before new game checks. No duplicated
+  wineserver/batch26/raw/publication/pooling work or speculative original RT.
 - Reuse existing diagnostics/capture/replay/caches. Keep atomic subsystem commits
   with donor provenance and push; no subagents, game-file edits or preset dump.
 

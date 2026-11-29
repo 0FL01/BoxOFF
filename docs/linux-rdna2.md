@@ -563,7 +563,104 @@ preparation was stopped before replacing binaries, with caches/logs retained;
 it cannot validate the new translator namespace. The ignored profiles now use
 a fresh batch-26 root to preserve even the earlier preparation's caches.
 Native release, Windows release and diagnostics rebuilds have now succeeded
-for 50561d9. Refreshed offline-only preparation is running (native/Wine identity
-checks, full translations and declarative recipe revalidation for baseline and
-WRITE_MARKS=0, plus the separate card-budget identity check). The no-game gate
-remains closed until those actual preparation results have been checked.
+for 50561d9. That preparation was subsequently superseded by the fresh review
+below and stopped, preserving all artifacts, rather than continuing redundant
+archive scans while the final source-based identity changes. The no-game gate
+remains closed until the refreshed preparation results have been checked.
+
+## Fresh ABI, storage and execution review
+
+### ResourceDesc1 (1398977)
+
+Adapt weaselrock/Victory-RDNA3-LINUX **ddbe09896aa0**, `resource.rs`
+(GPL-3.0-or-later). The Xbox-facing device method at slot **0x360** accepts an
+array of the newer descriptor. Boxon nested the **56-byte** `ResourceDesc`, then
+appended the 12-byte feedback region: **72-byte** stride, region at 56. The flat
+field order in the donor and public
+[D3D12_RESOURCE_DESC1 SDK definition](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc1)
+has flags at **48**, region at **52**, total **64**. The first feedback word
+occupies the old descriptor's tail padding; nesting is not ABI-equivalent.
+
+The corrected flat structure has compile-time size/offset checks and converts
+fields to the original descriptor by value while iterating, without a temporary
+allocation. Original `ResourceDesc` stays 56 bytes; placement/alignment policy
+does not change. The regression independently encodes **three 64-byte external
+records**, verifies SDK offsets on Windows, and checks total/per-resource sizes,
+alignments, offsets and returned output pointer. **11 Windows resource tests
+pass.** Native GPU unit-test compilation is blocked by the pre-existing ungated
+Windows host calls/signature mismatches in list/queue tests; this is not reported
+as a native test pass. No live corruption or FPS gain is inferred from this fix.
+
+### DirectStorage Close: semantics confirmed before change (df05b57)
+
+The public **Xbox Series**, not desktop-only, contract is explicit:
+[IDStorageQueueX::Close](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/dstorage/interfaces/idstoragequeuex/methods/idstoragequeuex_close)
+"blocks until all enqueued requests either complete or fail" (`dstorage_xs.h`).
+After it returns no more requests complete. Existing Boxon cleared unsubmitted,
+held and submitted-not-started requests/statuses and waited only for running
+reads. This contradicts the confirmed contract, not merely a donor preference.
+
+Adapt ddbe09896aa0 to Boxon's extra held-command and waiter-count paths: reject
+new work, submit both deferred queues, wake workers and wait for every earlier
+read/status to finish. Preserve counted file/status ownership and condvar waiter
+accounting. A deterministic regression has **two held and two unsubmitted
+commands** at Close; before the fix status 1 remains E_PENDING, afterwards all
+earlier data/statuses complete and post-Close work stays rejected. Two old tests
+were corrected to distinguish draining earlier work from rejecting later work.
+Full Windows HLE suite: **150 passed / 1 ignored**.
+
+Old game logs have no Close queue counts, so whether this occurred in the
+observed scene remains unknown. New nonempty-Close lines report unsubmitted,
+held, submitted, status and running counts for the next bounded observation.
+No claim that this explains the current geometry or memory pressure.
+
+### Actual wave execution, no empty zip (ed5ee0d)
+
+The review correctly found that returning an empty Vec for an unsupported width
+could vacuously satisfy `zip`. Unsupported widths are now explicitly excluded
+before scheduling, at least one supported width is required, and every scheduled
+batch checks exact input/readback cardinality and output dword count. `--nocapture`
+records supported widths and completed dispatch counts. On this RX 6700 XT:
+
+- **wave32: 24 gather + 12 scatter = 36 actual GPU dispatches**;
+- **wave64: 24 gather + 12 scatter = 36 actual GPU dispatches**;
+- **29** additional scalar/fixup/swizzle dispatches; **9 batch tests pass**;
+- native shader library: **273 passed / 6 ignored**.
+
+This test-only edit still changes the repository's source-based shader identity;
+use matching rebuilt native/Wine preparation, not renamed opaque caches.
+
+### Tile occupancy, not total VRAM (360a23d)
+
+Source audit: sparse tiles are uniform **64 KiB**, allocated independently from
+**32 MiB** heaps. Free eligible tiles are reused before growing heaps. Heaps in
+`TILES.heaps` are retained for the pool's lifetime, so committed capacity is a
+high-water mark, not live occupancy. Since mappings may use arbitrary individual
+tiles, this is not a contiguous-range allocator's external-fragmentation problem.
+Partially occupied and fully idle retained heaps still matter for residency.
+
+New nonblocking diagnostics separately report assigned slots, reusable returns,
+fence-deferred returns, never-used head capacity, committed slots, fully idle
+heaps and heaps with <=25% assigned capacity. Assigned includes tiles still held
+by retirement outside the pool; deferred slots are not called releasable just
+because their assigned count is zero. The decomposition regression and existing
+unmap-fence reuse regression both pass. Allocation/reuse/release policy remains
+unchanged. Actual post-transfer occupancy distributions need the later game log;
+the previously collected VRAM figures do **not** establish a monotonic leak.
+
+### WRITE_MARKS evidence and original RT boundary
+
+EpicCrash05 **b4ae3a77a9cc** narrows its darker image to conditional atomic OR
+after reading the same bitmap. Boxon's `lower/marks.rs::emit_load_or_atomic_or`
+has that load → needs-bit comparison → conditional atomic pattern in both the
+coalesced and divergent paths. This establishes a relevant hypothesis, **not**
+the defect on this driver/title scene. Continue baseline vs WRITE_MARKS=0 using
+their matching isolated namespaces; compare geometry/light, copy-back and frame
+time. Only if that confirms a local defect consider keyed emission-only bisects
+(`none`/`load`/`select`). No donor emitter/bisect switches were imported now.
+
+The spilled-root/BVH all-or-none readiness donor package remains separate future
+original-RT work, conditional on a stable non-RT baseline. The current scene has
+not met that condition; the 35 unsupported translations are still explicit.
+All fresh source changes are committed/pushed; final builds/preparation must
+finish before any new game run.
