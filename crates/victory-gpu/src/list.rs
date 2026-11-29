@@ -202,8 +202,12 @@ unsafe impl Send for Submitted {}
 #[cfg(windows)]
 impl Submitted {
     /// The host list itself, to keep past the submission's return.
+    #[allow(dead_code)]
     pub(crate) fn shared(&self) -> Arc<crate::host::HostList> {
         self.0.clone()
+    }
+    pub(crate) fn into_shared(self) -> Arc<crate::host::HostList> {
+        self.0
     }
 }
 

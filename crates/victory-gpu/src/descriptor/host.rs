@@ -92,6 +92,8 @@ pub(crate) struct HostHeap {
     recheck_at: AtomicU64,
     /// The rewritten textures ([`crate::resource::rewrites`]) seen.
     rewrites_seen: AtomicU64,
+    /// Frame (`presented + 1`) `bindless_plan` last checked epochs on.
+    plan_looked: AtomicU64,
     /// The views of memory by address made ([`crate::memory::fill`]).
     memory_seen: Mutex<u64>,
 }
@@ -1371,6 +1373,7 @@ impl HostHeap {
             record_looked: [AtomicU64::new(0), AtomicU64::new(0)],
             recheck_at: AtomicU64::new(u64::MAX),
             rewrites_seen: AtomicU64::new(0),
+            plan_looked: AtomicU64::new(0),
             memory_seen: Mutex::new(0),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -1630,12 +1633,24 @@ impl HostHeap {
     /// Copies or builds dynamic slot `index` from `LIST_VIEWS` for `recording`.
     /// Returns `None` for sampler heaps, `View::Constant` (uses `port_cbv`/scratch),
     /// full `ListViews`, or views `make()` refuses (falls back to `make_at`/`make_null_kind`).
+    #[allow(dead_code)]
     pub(crate) fn make_listed(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
     ) -> Option<Listed> {
+        self.make_listed_with_view(recording, words, index, None)
+            .map(|(listed, _)| listed)
+    }
+
+    pub(crate) fn make_listed_with_view(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        srv_ready_at: Option<u64>,
+    ) -> Option<(Listed, Option<View>)> {
         if self.sampler {
             return None;
         }
@@ -1713,7 +1728,11 @@ impl HostHeap {
             self.copy_from(index, views.slot(made.at));
             self.keep_owner_ref(index, made.kept.as_ref(), made.texture.clone());
             self.set_slot_meta(index, made.stride, made.count, made.address);
-            Some(made.listed)
+            let need_view = match srv_ready_at {
+                Some(ep) => made.listed.ready_epoch != ep,
+                None => true,
+            };
+            Some((made.listed, need_view.then(|| made.view.clone())))
         })
     }
 
@@ -1909,8 +1928,8 @@ impl HostHeap {
     }
 
     /// GPU virtual address and upload resource of the per-slot element byte stride table.
-    pub(crate) fn stride_table_resource(&self) -> Option<(u64, ID3D12Resource)> {
-        self.strides.as_ref().map(|t| (t.gpu, t.resource.clone()))
+    pub(crate) fn stride_table(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.strides.as_ref().map(|t| (t.gpu, &t.resource))
     }
 
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
@@ -2012,6 +2031,14 @@ impl HostHeap {
         STAGING.set(true);
         let _staging = Staging;
         self.bindless_plan()
+    }
+
+    /// Returns the currently cached bindless plan without mutating descriptor slots.
+    pub(crate) fn peek_plan_reads_for_ask(&self) -> Option<Arc<BindlessPlan>> {
+        if self.sampler {
+            return None;
+        }
+        self.bindless.lock().unwrap_or_else(|e| e.into_inner()).plan.clone()
     }
 
     /// Copies staged slots into the shader-visible heap in contiguous runs
@@ -2274,7 +2301,6 @@ impl HostHeap {
         raw_tex: *mut std::ffi::c_void,
     ) {
         use windows::core::Interface;
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let same_tex = self
             .kept
             .get((index / KEPT_PIECE) as usize)
@@ -2287,6 +2313,10 @@ impl HostHeap {
                     .and_then(Option::as_ref)
                     .is_some_and(|r| r.as_raw() == raw_tex)
             });
+        if same_tex && key != 0 && self.made_now[index as usize].load(Ordering::Acquire) == key {
+            return;
+        }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if made[index as usize] != key || !same_tex {
             self.made_now[index as usize].store(0, Ordering::Release);
             let kept = make(shader_view, self.cpu(index));
@@ -2303,6 +2333,19 @@ impl HostHeap {
     }
 
     fn ensure_buffer_slot(&self, index: u32, key: u64, view: &View) -> Option<ID3D12Resource> {
+        if key != 0 && self.made_now[index as usize].load(Ordering::Acquire) == key {
+            return self
+                .kept
+                .get((index / KEPT_PIECE) as usize)
+                .and_then(|piece| {
+                    piece
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .resources
+                        .get((index % KEPT_PIECE) as usize)
+                        .and_then(Option::clone)
+                });
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if made[index as usize] != key {
             self.made_now[index as usize].store(0, Ordering::Release);
@@ -2385,17 +2428,21 @@ impl HostHeap {
         key: u64,
         address: u64,
         capped: u32,
-        bounce_active: bool,
+        pre_bounce: Option<(u64, usize, ID3D12Resource, u32, bool)>,
     ) -> Option<CbvMaterialized> {
         let host = host()?;
         let aligned = constant_view_size(capped);
+        let bounce_active = pre_bounce.as_ref().is_some_and(|b| b.4);
         let raw_cbv = crate::port_cbv::on();
         let req_align = if raw_cbv { 16 } else { 256 };
         if address.is_multiple_of(req_align)
             && let Some(shadow) = crate::shadow::find(address, u64::from(capped))
             && shadow.gpu(address).is_multiple_of(req_align)
         {
-            {
+            let already = key != 0
+                && !bounce_active
+                && self.made_now[index as usize].load(Ordering::Acquire) == key;
+            if !already {
                 let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
                 if made[index as usize] != key || bounce_active {
                     self.made_now[index as usize].store(0, Ordering::Release);
@@ -2436,8 +2483,14 @@ impl HostHeap {
             });
         }
 
-        let (gpu, cpu, resource, was_active) = self.ensure_cbv_bounce(index, aligned)?;
-        {
+        let (gpu, cpu, resource, was_active) = match pre_bounce {
+            Some((gpu, cpu, res, cap, active)) if cap >= aligned => (gpu, cpu, res, active),
+            _ => self.ensure_cbv_bounce(index, aligned)?,
+        };
+        let already = key != 0
+            && was_active
+            && self.made_now[index as usize].load(Ordering::Acquire) == key;
+        if !already {
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             if made[index as usize] != key || !was_active {
                 self.made_now[index as usize].store(0, Ordering::Release);
@@ -2733,18 +2786,21 @@ impl HostHeap {
         // Asked before taking the heap's lock: the placed textures' lock and
         // the global views lock are taken outside `self.bindless`.
         let frame = crate::queue::presented() + 1;
-        let (check_viewed, evictions, freed_seen) = {
-            let b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
-            let look = b.looked[0] != frame;
-            (
-                look && b.checked.0 != epochs.0,
-                look && b.checked.1 != epochs.1,
-                b.freed_seen,
-            )
-        };
+        let (check_viewed, evictions, freed_seen) =
+            if !cfg!(test) && self.plan_looked.load(Ordering::Acquire) == frame {
+                (false, false, 0)
+            } else {
+                let b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
+                let look = b.looked[0] != frame;
+                (
+                    look && b.checked.0 != epochs.0,
+                    look && b.checked.1 != epochs.1,
+                    b.freed_seen,
+                )
+            };
         let live = evictions.then(crate::resource::placed_live);
         let freed = check_viewed.then(|| freed_views_since(freed_seen));
-        let (mut todo, mut check, remade, exempt) = {
+        let (mut todo, mut check, remade, exempt, left) = {
             let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
             let b = &mut *b;
             // Released views, evicted textures, and remapped memory are looked for once a frame.
@@ -2771,8 +2827,9 @@ impl HostHeap {
             if look {
                 b.checked = epochs;
                 b.looked[0] = frame;
+                self.plan_looked.store(frame, Ordering::Release);
             }
-            let mapped = if mem_changed || viewed {
+            let mapped = if mem_changed {
                 let (ranges, seen) = mapped_since(b.mapped_seen);
                 b.mapped_seen = seen;
                 ranges
@@ -2830,13 +2887,17 @@ impl HostHeap {
                     0
                 };
                 plan_note(0, t, walked, remade.len());
-                for &i in &b.unmapped_slots {
-                    if let Some(u) = b.uses.get(&i)
-                        && (cfg!(test)
-                            || (i + frame as u32).is_multiple_of(64)
-                            || mapped.as_ref().is_none_or(|m| meets(m, u.at)))
-                    {
-                        dirty.insert(i);
+                if mem_changed || cfg!(test) {
+                    for &i in &b.unmapped_slots {
+                        if let Some(u) = b.uses.get(&i)
+                            && (cfg!(test)
+                                || match &mapped {
+                                    None => (i + frame as u32).is_multiple_of(64),
+                                    Some(m) => !m.is_empty() && meets(m, u.at),
+                                })
+                        {
+                            dirty.insert(i);
+                        }
                     }
                 }
             }
@@ -2889,16 +2950,23 @@ impl HostHeap {
                 dirty.remove(i);
             }
             let exempt = urgent.len();
-            let todo: Vec<(u32, Option<(u32, u32)>, bool)> = urgent
+            let left = b.budget()[0];
+            let todo: Vec<(
+                u32,
+                Option<(u32, u32)>,
+                Option<(u64, usize, ID3D12Resource, u32, bool)>,
+            )> = urgent
                 .into_iter()
                 .chain(dirty)
                 .map(|i| {
                     let entry = b.slots.get(&i).copied();
-                    let bounce_active = b.cbv_bounce.get(&i).is_some_and(|s| s.active);
-                    (i, entry, bounce_active)
+                    let pre_bounce = b.cbv_bounce.get(&i).map(|s| {
+                        (s.gpu, s.cpu, s.resource.clone(), s.cap, s.active)
+                    });
+                    (i, entry, pre_bounce)
                 })
                 .collect();
-            (todo, check, remade, exempt)
+            (todo, check, remade, exempt, left)
         };
         if !remade.is_empty() {
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2917,8 +2985,8 @@ impl HostHeap {
         } else {
             Vec::new()
         };
-        todo.extend(stale.into_iter().map(|(i, v)| (i, Some(v), false)));
-        let (started, left) = (std::time::Instant::now(), self.budget_left(0));
+        todo.extend(stale.into_iter().map(|(i, v)| (i, Some(v), None)));
+        let started = std::time::Instant::now();
         let mut made_any = false;
         let mut fresh = Vec::new();
         let mut fresh_reads = Vec::new();
@@ -2937,28 +3005,36 @@ impl HostHeap {
                 end = exempt;
             }
             let n = end - pos;
-            for (dst, &(_, entry, _)) in batch_entries[..n].iter_mut().zip(&todo[pos..end]) {
+            for (dst, &( _, entry, _)) in batch_entries[..n].iter_mut().zip(&todo[pos..end]) {
                 *dst = entry;
             }
             views_at_batch(&batch_entries[..n], &mut view_buf);
-            for (&(index, entry, bounce_active), view) in
-                todo[pos..end].iter().zip(view_buf.drain(..))
+            for ((index, entry, pre_bounce), view) in
+                todo[pos..end].iter_mut().zip(view_buf.drain(..))
             {
-                made_any = true;
-                let result = match entry {
+                let index = *index;
+                let result = match *entry {
                     None => SlotResult::Untracked,
-                    Some(e) => match self.use_slot_view(index, e, view, bounce_active) {
-                        Some(eval) => SlotResult::Ready(eval),
-                        None => SlotResult::Stale(e),
+                    Some(e) => match self.use_slot_view(index, e, view, pre_bounce.take()) {
+                        Some(eval) => {
+                            made_any = true;
+                            SlotResult::Ready(eval)
+                        }
+                        None => {
+                            made_any = true;
+                            SlotResult::Stale(e)
+                        }
                     },
                 };
                 results.push((index, result));
             }
             pos = end;
         }
-        self.budget_spend(0, started.elapsed().as_micros() as u64);
+        let spent = started.elapsed().as_micros() as u64;
         plan_note(3, started, pos, 0);
         let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
+        let budget_slot = &mut b.budget()[0];
+        *budget_slot = budget_slot.saturating_sub(spent);
         let t_apply = std::time::Instant::now();
         let applied = results.len();
         // Whether a slot made reads, writes or keeps something else than
@@ -3020,14 +3096,25 @@ impl HostHeap {
                 } else {
                     b.loose = true;
                     let held = new.filter(|n| n.read.is_some()).and_then(|n| n.retained.clone());
-                    b.extra.extend(held);
+                    if let Some(res) = held {
+                        use windows::core::Interface;
+                        let raw = res.as_raw();
+                        if !b.extra.iter().any(|r| r.as_raw() == raw) {
+                            b.extra.push(res);
+                        }
+                    }
                 }
             }
             match result {
                 SlotResult::Untracked => b.set_use(index, None),
                 SlotResult::Ready(SlotEval { slot: u, clear_bounce }) => {
-                    if clear_bounce && let Some(slot) = b.cbv_bounce.get_mut(&index) {
-                        slot.active = false;
+                    let is_dirty = b.dirty.contains(&index);
+                    if let Some(slot) = b.cbv_bounce.get_mut(&index) {
+                        if clear_bounce {
+                            slot.active = false;
+                        } else if u.bounce.is_some() && !is_dirty {
+                            slot.active = true;
+                        }
                     }
                     fresh.extend(u.bounce);
                     fresh_reads.extend(u.read.clone());
@@ -3126,7 +3213,7 @@ impl HostHeap {
         index: u32,
         (vi, generation): (u32, u32),
         view: Option<View>,
-        bounce_active: bool,
+        pre_bounce: Option<(u64, usize, ID3D12Resource, u32, bool)>,
     ) -> Option<SlotEval> {
         use windows::core::Interface;
         let Some(view) = view else {
@@ -3163,7 +3250,7 @@ impl HostHeap {
                 if !valid_title_address(address, u64::from(capped)) {
                     return unmapped(&view, address, u64::from(capped));
                 }
-                match self.materialize_bindless_cbv(index, key, address, capped, bounce_active) {
+                match self.materialize_bindless_cbv(index, key, address, capped, pre_bounce) {
                     Some(cbv) => {
                         slot.retained = Some(cbv.resource);
                         clear_bounce = cbv.clear_bounce;
@@ -6006,6 +6093,7 @@ fn list_view_kind(view: &View) -> Option<victory_shader::ResourceType> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();

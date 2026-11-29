@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -83,12 +83,19 @@ extern "system" fn release(this: This) -> u32 {
 impl Drop for Fence {
     fn drop(&mut self) {
         let this = &raw const *self as usize;
-        waited().retain(|&f| f != this);
+        if WAITED_NONEMPTY.load(Ordering::Acquire) {
+            let mut all = waited();
+            all.retain(|&f| f != this);
+            WAITED_NONEMPTY.store(!all.is_empty(), Ordering::Release);
+        }
     }
 }
 
 /// Fences with events waiting for them.
 static WAITED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static WAITED_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static NULL_WAIT_LOCK: Mutex<()> = Mutex::new(());
+static NULL_WAIT_CV: std::sync::Condvar = std::sync::Condvar::new();
 fn waited() -> std::sync::MutexGuard<'static, Vec<usize>> {
     WAITED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -96,13 +103,19 @@ fn waited() -> std::sync::MutexGuard<'static, Vec<usize>> {
 /// Sets the events of fences whose value was written in memory (by a list's
 /// bottom-of-pipe write, say).
 pub(crate) fn wake() {
-    waited().retain(|&f| {
+    NULL_WAIT_CV.notify_all();
+    if !WAITED_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut all = waited();
+    all.retain(|&f| {
         // SAFETY: fences leave the list before they are freed.
         let fence = unsafe { &*(f as *const Fence) };
         let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
         fence.set_reached(&mut waiters);
         !waiters.is_empty()
     });
+    WAITED_NONEMPTY.store(!all.is_empty(), Ordering::Release);
 }
 
 impl Fence {
@@ -149,6 +162,12 @@ extern "system" fn completed(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
@@ -162,6 +181,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // title's other threads aside), so fail instead of hanging if there
         // is none.
         drop(waiters);
+        for _ in 0..256 {
+            if fence.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            std::hint::spin_loop();
+        }
         while fence.value.load(Ordering::Acquire) < value {
             if !crate::timeline::active() {
                 // It may just have run.
@@ -171,7 +196,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 tracing::warn!(value, "blocking fence wait not implemented");
                 return E_NOTIMPL;
             }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            let guard = NULL_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = NULL_WAIT_CV.wait_timeout(guard, std::time::Duration::from_micros(500));
         }
         return S_OK;
     }
@@ -182,6 +208,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     if !all.contains(&at) {
         all.push(at);
     }
+    WAITED_NONEMPTY.store(true, Ordering::Release);
     drop(all);
     // The value may have been written since (nothing locks memory writes).
     if fence.value.load(Ordering::Acquire) >= value {
@@ -196,6 +223,7 @@ fn set(this: This, value: u64) {
     fence.queued.fetch_max(value, Ordering::Release);
     fence.value.store(value, Ordering::Release);
     fence.set_reached(&mut waiters);
+    NULL_WAIT_CV.notify_all();
 }
 /// The CPU's signal: queues may wait for it.
 extern "system" fn signal(this: This, value: u64) -> HRESULT {

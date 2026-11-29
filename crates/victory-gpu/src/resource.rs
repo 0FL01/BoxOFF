@@ -1113,6 +1113,15 @@ pub(crate) fn depth_twin<'a>(this: This) -> Option<&'a crate::twin::Twin> {
     host.twin.get_or_init(|| crate::twin::make(&host.texture)).as_ref()
 }
 
+/// A title texture's host copy, borrowed.
+#[cfg(windows)]
+pub(crate) fn host_tex<'a>(this: This) -> Option<&'a HostTexture> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.as_deref()
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {

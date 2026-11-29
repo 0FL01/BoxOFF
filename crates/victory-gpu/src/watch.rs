@@ -789,6 +789,7 @@ fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
 fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usize, usize)> {
     let mut clips: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(byte_spans.len());
     let mut last_ww: Option<(usize, usize)> = None;
+    let mut last_view: Option<(usize, usize)> = None;
     for &(start, end) in byte_spans {
         if start >= end {
             continue;
@@ -800,12 +801,20 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
             clips.push((alo, ahi, start, end));
             continue;
         }
-        if !is_known_view_span(start, end) {
-            let before = clips.len();
-            resolve_private_clips(start, end, &mut clips);
-            if clips.len() == before + 1 && clips[before].2 == start && clips[before].3 == end {
-                last_ww = Some((clips[before].0, clips[before].1));
-            }
+        if let Some((vlo, vhi)) = last_view
+            && start >= vlo
+            && end <= vhi
+        {
+            continue;
+        }
+        if is_known_view_span(start, end) {
+            last_view = Some((start, end));
+            continue;
+        }
+        let before = clips.len();
+        resolve_private_clips(start, end, &mut clips);
+        if clips.len() == before + 1 && clips[before].2 == start && clips[before].3 == end {
+            last_ww = Some((clips[before].0, clips[before].1));
         }
     }
     if clips.is_empty() {
@@ -822,27 +831,40 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
         return Vec::new();
     }
     page_clips.sort_unstable_by_key(|&(alo, _, first, last)| (alo, first, last));
-    const AHEAD_GAP: usize = (8 << 20) / PAGE;
+    const AHEAD_GAP: usize = (64 << 20) / PAGE;
     const AHEAD_MAX: usize = (1 << 30) / PAGE;
+    const WHOLE_ALLOC_MAX: usize = 64 << 20;
     let mut covered: Vec<(usize, usize)> = Vec::with_capacity(page_clips.len());
     let mut retry_spans: Vec<(usize, usize)> = Vec::new();
     let mut g_start = 0;
     while g_start < page_clips.len() {
-        let (alo, ahi, g_first, mut g_last) = page_clips[g_start];
+        let (alo, ahi, orig_first, mut orig_last) = page_clips[g_start];
         let mut g_end = g_start + 1;
         while g_end < page_clips.len() {
             let (next_alo, _, first, last) = page_clips[g_end];
             if next_alo == alo
-                && first <= g_last.saturating_add(AHEAD_GAP)
-                && last.saturating_sub(g_first) <= AHEAD_MAX
+                && first <= orig_last.saturating_add(AHEAD_GAP)
+                && last.saturating_sub(orig_first) <= AHEAD_MAX
             {
-                g_last = g_last.max(last);
+                orig_last = orig_last.max(last);
                 g_end += 1;
             } else {
                 break;
             }
         }
         g_start = g_end;
+        let (g_first, g_last, expanded) = if alo.is_multiple_of(PAGE)
+            && ahi.is_multiple_of(PAGE)
+            && ahi.saturating_sub(alo) <= WHOLE_ALLOC_MAX
+        {
+            (
+                alo / PAGE,
+                ahi / PAGE,
+                (alo / PAGE, ahi / PAGE) != (orig_first, orig_last),
+            )
+        } else {
+            (orig_first, orig_last, false)
+        };
         let ww_lo = (g_first * PAGE).max(alo) & !(KERNEL_PAGE - 1);
         let ww_hi = ((g_last * PAGE).min(ahi).saturating_add(KERNEL_PAGE - 1) & !(KERNEL_PAGE - 1))
             .min(ahi);
@@ -850,7 +872,22 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
             continue;
         }
         let ww = lock_write_watch(ww_lo, ww_hi);
-        if let Some(pages) = query_write_watch_bytes_locked(ww_lo, ww_hi) {
+        let queried = query_write_watch_bytes_locked(ww_lo, ww_hi);
+        let (pages_opt, cov_range) = if queried.is_some() || !expanded {
+            (queried, (g_first, g_last))
+        } else {
+            let u_lo = (orig_first * PAGE).max(alo) & !(KERNEL_PAGE - 1);
+            let u_hi = ((orig_last * PAGE).min(ahi).saturating_add(KERNEL_PAGE - 1)
+                & !(KERNEL_PAGE - 1))
+                .min(ahi);
+            (
+                (u_lo < u_hi)
+                    .then(|| query_write_watch_bytes_locked(u_lo, u_hi))
+                    .flatten(),
+                (orig_first, orig_last),
+            )
+        };
+        if let Some(pages) = pages_opt {
             let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
             if !pages.is_empty() {
                 let _ = journal_record_and_read_marked(&pages, step_now, 0, 0, true, None);
@@ -870,7 +907,7 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
             {
                 entry.write_watch = Some(true);
             }
-            covered.push((g_first, g_last));
+            covered.push(cov_range);
         } else {
             drop(ww);
             let mut should_retry = false;
@@ -969,7 +1006,7 @@ pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
 
 /// Records our own write to title memory during a submission while [`ask_once`]
 /// is active so subsequent refreshes in the same submission see the new bytes.
-pub(crate) fn ask_once_wrote(start: usize, len: usize) {
+pub fn ask_once_wrote(start: usize, len: usize) {
     if !AHEAD_ACTIVE.load(Ordering::Acquire) || len == 0 {
         return;
     }
@@ -1008,6 +1045,47 @@ pub(crate) fn ahead_covers(start: usize, end: usize) -> Option<u64> {
     let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
     let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
     (idx > 0 && ahead.ranges[idx - 1].1 >= last).then_some(ahead.asked)
+}
+
+/// Zero-allocation fast check for clean watched spans covered by [`ask_once`]:
+/// returns `Some(current_region_epoch)` iff `[start, end)` is covered by `AHEAD`
+/// and has no journal entry newer than `last_asked`.
+pub(crate) fn clean_ahead_or_journal(
+    start: usize,
+    end: usize,
+    last_asked: u64,
+    clean_epoch: Option<u64>,
+) -> Option<u64> {
+    if !AHEAD_ACTIVE.load(Ordering::Acquire) || start >= end {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
+        return None;
+    }
+    let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+    let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
+    if idx == 0 || ahead.ranges[idx - 1].1 < last {
+        return None;
+    }
+    drop(ahead);
+    let ep = region_epoch(start, end);
+    if clean_epoch == Some(ep) {
+        return Some(ep);
+    }
+    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
+    for stripe in s0..=s1 {
+        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
+        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
+        let j = JOURNALS[stripe & (JOURNAL_SHARDS - 1)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if j.range(lo..hi).any(|(_, &w)| w > last_asked) {
+            return None;
+        }
+    }
+    Some(ep)
 }
 
 /// Calls `f` with a monotonically advancing page-coverage predicate backed by a
@@ -2804,6 +2882,30 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     clear_cached_guardable(at / BLOCK, end.div_ceil(BLOCK));
     clear_alloc_cache(at, end);
     remapped_notify(at, end);
+}
+
+/// Invalidates journal/subpage, epoch, shadow, staging, and placed-texture caches
+/// for a freed sub-allocation `[at, at + len)` inside a still-live `MEM_PRIVATE`
+/// write-watched slab without calling `VirtualFree`, clearing `ALLOC_CACHE`, or
+/// destroying `DIRECT` windows.
+pub fn title_memory_recycled(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    journal_record_range(first, last, now);
+    if AHEAD_ACTIVE.load(Ordering::Acquire) {
+        let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
+        if AHEAD_ACTIVE.load(Ordering::Relaxed) {
+            ahead.asked = ahead.asked.max(now);
+        }
+    }
+    crate::texback::remapped(at, len);
+    crate::shadow::recycled(at as u64, end as u64);
+    crate::resource::evict_placed_textures(at as u64, end as u64);
+    crate::descriptor::host::bindless_memory_changed(at as u64, end as u64);
 }
 
 /// The title committed memory `[at, at + len)` it had reserved.

@@ -2152,11 +2152,13 @@ impl Shadow {
         if !self.page_epochs.is_empty() {
             let base = start / PAGE;
             let max_p = base + self.page_epochs.len();
-            let all_clean = crate::watch::with_ahead_pages(|page_in_ahead| {
-                clamped.iter().all(|&(from, to)| {
+            let mut dirty_only: Vec<(usize, usize)> = Vec::new();
+            let mut any_clean = false;
+            crate::watch::with_ahead_pages(|page_in_ahead| {
+                for (idx, &(from, to)) in clamped.iter().enumerate() {
                     let p0 = from / PAGE;
                     let p1 = (to - 1) / PAGE;
-                    from >= (p0 * PAGE).max(start)
+                    let clean = from >= (p0 * PAGE).max(start)
                         && to <= ((p1 + 1) * PAGE).min(end)
                         && p1 < max_p
                         && (p0..=p1).all(|p| {
@@ -2171,22 +2173,31 @@ impl Shadow {
                             } else {
                                 false
                             }
-                        })
-                })
-            });
-            if all_clean {
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    for &(from, to) in &clamped {
-                        let n = (to - from) as u64;
-                        add(C::Checked, n);
-                        add(C::Unchanged, n);
-                        add(C::Skipped, 1);
-                        add(C::SkippedBytes, n);
+                        });
+                    if clean {
+                        if !any_clean {
+                            any_clean = true;
+                            dirty_only.extend_from_slice(&clamped[..idx]);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            let n = (to - from) as u64;
+                            add(C::Checked, n);
+                            add(C::Unchanged, n);
+                            add(C::Skipped, 1);
+                            add(C::SkippedBytes, n);
+                        }
+                    } else if any_clean {
+                        dirty_only.push((from, to));
                     }
                 }
-                return 0;
+            });
+            if any_clean {
+                if dirty_only.is_empty() {
+                    return 0;
+                }
+                clamped = dirty_only;
             }
         }
         if guarded_epochs {
@@ -2226,7 +2237,11 @@ impl Shadow {
                 if let Some((now, written)) =
                     crate::watch::writes_marked(c_start, c_end, false, skip.then_some(&mut marks))
                 {
-                    let subs = crate::watch::subpages(c_start, c_end);
+                    let subs = if written.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::watch::subpages(c_start, c_end)
+                    };
                     let marks = skip.then_some(marks.as_slice());
                     for &(from, to) in &clamped[i..j] {
                         let p0 = from / PAGE;
@@ -2414,7 +2429,11 @@ impl Shadow {
                 crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
             {
                 self.watched.store(1, Ordering::Relaxed);
-                let subs = crate::watch::subpages(from, to);
+                let subs = if written.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::watch::subpages(from, to)
+                };
                 let copied =
                     self.copy_stale(from, to, now, &written, &subs, skip.then_some(marks.as_slice()));
                 if !pre.is_empty() {
@@ -2556,7 +2575,6 @@ impl Shadow {
         let max_p = base + self.page_epochs.len();
         let (p0, p1) = (from / PAGE, ((to - 1) / PAGE).min(max_p.saturating_sub(1)));
         let use_sparse_epochs = sparse_epochs_enabled() && !self.page_epochs.is_empty();
-        let ahead_covered = use_sparse_epochs && crate::watch::ahead_covers(from, to).is_some();
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let mut ww_runs: Vec<(usize, usize)> = Vec::new();
         crate::watch::with_ahead_pages(|page_in_ahead| {
@@ -2564,7 +2582,7 @@ impl Shadow {
                 let ep = self.page_epochs[p - base].load(Ordering::Acquire);
                 if use_sparse_epochs && (ep & PAGE_FLAG_WW) != 0 {
                     let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
-                    if (ahead_covered || page_in_ahead(p))
+                    if page_in_ahead(p)
                         && (ep & PAGE_EPOCH_MASK) != 0
                         && (ep & PAGE_EPOCH_MASK) == live
                     {
@@ -2615,7 +2633,11 @@ impl Shadow {
             if let Some((now, written)) =
                 crate::watch::writes_marked(rs, re, false, skip.then_some(&mut marks))
             {
-                let subs = crate::watch::subpages(rs, re);
+                let subs = if written.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::watch::subpages(rs, re)
+                };
                 let n = self.copy_stale(rs, re, now, &written, &subs, skip.then_some(marks.as_slice()));
                 copied += n;
                 if use_sparse_epochs {
@@ -2672,8 +2694,10 @@ impl Shadow {
             }
             marks.clear();
             let pre: Vec<u64> = (rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(rs, re, skip.then_some(&mut marks))
+            let private_ahead = crate::watch::ahead_covers(rs, re).is_some();
+            if !private_ahead
+                && let Some((now, written)) =
+                    crate::watch::writes_guarded_marked(rs, re, skip.then_some(&mut marks))
             {
                 let n = self.copy_stale(rs, re, now, &written, &[], skip.then_some(marks.as_slice()));
                 copied += n;
@@ -2698,7 +2722,11 @@ impl Shadow {
                     crate::watch::writes_marked(rs, re, false, skip.then_some(&mut marks))
                 }
             {
-                let subs = crate::watch::subpages(rs, re);
+                let subs = if written.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::watch::subpages(rs, re)
+                };
                 let n = self.copy_stale(rs, re, now, &written, &subs, skip.then_some(marks.as_slice()));
                 copied += n;
                 if use_sparse_epochs {
@@ -2934,10 +2962,13 @@ impl Shadow {
             0
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+        let mut verified = marks
+            .is_some()
+            .then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
         let pages = base..base + copied.len();
-        let mut chunks =
-            marks.map(|marks| crate::cold_skip::Chunks::new(&mut verified, pages, marks));
+        let mut chunks = marks
+            .zip(verified.as_deref_mut())
+            .map(|(marks, v)| crate::cold_skip::Chunks::new(v, pages, marks));
         let mut writes = written.iter().peekable();
         let mut sub_iter = subs.iter().peekable();
         let (mut to_copy, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
@@ -3637,6 +3668,44 @@ pub(crate) fn remapped(start: u64, end: u64) {
         if count.is_power_of_two() {
             tracing::info!(count, "title memory in place was mapped anew");
         }
+    }
+}
+
+/// Invalidates cached shadow state for a recycled sub-allocation `[start, end)`
+/// inside a live `MEM_PRIVATE | MEM_WRITE_WATCH` slab without tearing down any
+/// slab-wide `DIRECT` (`OpenExistingHeapFromAddress1`) window.
+pub(crate) fn recycled(start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    filled(start, end);
+    let roots = sparse_in(start, end);
+    let page = PAGE as u64;
+    for root in roots {
+        let first = ((start.max(root.start) - root.start) / page) as usize;
+        let last = ((end.min(root.start + root.len) - root.start).div_ceil(page)) as usize;
+        for tile in first..last.min(root.page_epochs.len()) {
+            root.page_epochs[tile].store(0, Ordering::Release);
+        }
+        {
+            let mut copied = root.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let hi = last.min(copied.len());
+            if first < hi {
+                copied[first..hi].fill(0);
+            }
+        }
+        {
+            let mut verified = root.verified.lock().unwrap_or_else(|e| e.into_inner());
+            let (c0, c1) = (
+                first / crate::cold_skip::CHUNK_PAGES,
+                last.div_ceil(crate::cold_skip::CHUNK_PAGES),
+            );
+            let hi = c1.min(verified.len());
+            if c0 < hi {
+                verified[c0..hi].fill(0);
+            }
+        }
+        *root.ranged.lock().unwrap_or_else(|e| e.into_inner()) = [(0, 0, 0); 2];
     }
 }
 
@@ -5659,6 +5728,18 @@ pub(crate) fn in_buffer(address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len.max(1)) else {
         return false;
     };
+    if lookup_cache() {
+        let generation = buffer_generation();
+        let key = (address, len.max(1));
+        let hit = FIND_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            cache.generation == generation
+                && cache.map.get(&key).and_then(Weak::upgrade).is_some()
+        });
+        if hit && buffer_generation() == generation {
+            return true;
+        }
+    }
     buffers_read().containing(address, end).is_some()
 }
 
@@ -7010,7 +7091,7 @@ mod find_cache_tests {
     fn avx2_slices_equal_matches_scalar_for_unaligned_and_short_inputs() {
         for offset in 0..7usize {
             for n in [0usize, 1, 7, 16, 31, 32, 33, 127, 128, 129, 255, 513] {
-                let mut a = vec![0x3Cu8; offset + n + 8];
+                let a = vec![0x3Cu8; offset + n + 8];
                 let mut b = a.clone();
                 assert_eq!(
                     super::slices_equal(&a[offset..offset + n], &b[offset..offset + n]),

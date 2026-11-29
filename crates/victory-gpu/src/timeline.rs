@@ -30,6 +30,12 @@ pub(crate) trait Lists: Send {
     fn take(&mut self, n: usize) -> Box<dyn FnOnce()>;
     /// What the first waits for (for the log).
     fn waits(&self) -> String;
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+    fn merge(&mut self, _other: &mut dyn Lists) -> bool {
+        false
+    }
 }
 
 /// One step of a queue's work.
@@ -200,14 +206,19 @@ struct SubmitState {
     served: u64,
     pending_runs: usize,
     pending_presents: usize,
+    waiters: usize,
+    worker_sleeping: bool,
     woke: bool,
 }
 
+static SUBMIT_ASKED: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_STATE: Mutex<SubmitState> = Mutex::new(SubmitState {
     asked: 0,
     served: 0,
     pending_runs: 0,
     pending_presents: 0,
+    waiters: 0,
+    worker_sleeping: false,
     woke: false,
 });
 static SUBMIT_WAKE: std::sync::Condvar = std::sync::Condvar::new();
@@ -276,10 +287,28 @@ fn start_submit_worker() -> bool {
             // SAFETY: sets priority on this newly spawned worker thread only.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             ON_SUBMIT_THREAD.with(|c| c.set(true));
+            let mut all: Vec<Arc<Timeline>> = Vec::new();
             loop {
                 let asked = {
+                    let spin_deadline = Instant::now() + Duration::from_micros(40);
+                    loop {
+                        let _ = SUBMIT_ASKED.load(Ordering::Acquire);
+                        {
+                            let s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                            if s.asked != s.served || s.woke {
+                                break;
+                            }
+                        }
+                        if Instant::now() >= spin_deadline {
+                            break;
+                        }
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
+                    }
                     let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
                     while s.asked == s.served && !s.woke {
+                        s.worker_sleeping = true;
                         if !held() {
                             s = SUBMIT_WAKE.wait(s).unwrap_or_else(|e| e.into_inner());
                         } else {
@@ -292,20 +321,23 @@ fn start_submit_worker() -> bool {
                             }
                         }
                     }
+                    s.worker_sleeping = false;
                     s.woke = false;
                     s.asked
                 };
                 let mut moved = false;
                 loop {
-                    let all = {
+                    all.clear();
+                    {
                         let mut q = queues();
                         q.retain(|q| Arc::strong_count(q) > 1 || !q.idle());
-                        q.clone()
-                    };
+                        all.extend(q.iter().cloned());
+                    }
                     let mut step_moved = false;
                     for queue in &all {
                         step_moved |= queue.step(false);
                     }
+                    all.clear();
                     if !step_moved {
                         break;
                     }
@@ -317,7 +349,9 @@ fn start_submit_worker() -> bool {
                 }
                 let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 s.served = s.served.max(asked);
-                SUBMIT_MOVED.notify_all();
+                if s.waiters > 0 {
+                    SUBMIT_MOVED.notify_all();
+                }
             }
         };
         match std::thread::Builder::new()
@@ -341,9 +375,15 @@ fn start_submit_worker() -> bool {
 }
 
 fn wake_submit() {
+    if ON_SUBMIT_THREAD.with(|c| c.get()) {
+        return;
+    }
     let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
     s.woke = true;
-    SUBMIT_WAKE.notify_one();
+    if s.worker_sleeping {
+        s.worker_sleeping = false;
+        SUBMIT_WAKE.notify_one();
+    }
 }
 
 impl Timeline {
@@ -363,10 +403,26 @@ impl Timeline {
         let is_run = matches!(op, Op::Lists(_));
         let is_present = matches!(op, Op::Present(_));
         if submit_off_thread() {
-            self.lock().ops.push_back(op);
+            let merged = {
+                let mut st = self.lock();
+                if let Op::Lists(mut next) = op {
+                    if let Some(Op::Lists(prev)) = st.ops.back_mut()
+                        && prev.merge(&mut *next)
+                    {
+                        true
+                    } else {
+                        st.ops.push_back(Op::Lists(next));
+                        false
+                    }
+                } else {
+                    st.ops.push_back(op);
+                    false
+                }
+            };
             let on_worker = ON_SUBMIT_THREAD.with(|c| c.get());
+            SUBMIT_ASKED.fetch_add(1, Ordering::Release);
             let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if is_run {
+            if is_run && !merged {
                 s.pending_runs += 1;
             }
             if is_present {
@@ -374,18 +430,29 @@ impl Timeline {
             }
             s.asked += 1;
             let asked = s.asked;
-            s.woke = true;
-            SUBMIT_WAKE.notify_one();
             if !on_worker {
+                s.woke = true;
+                if s.worker_sleeping {
+                    s.worker_sleeping = false;
+                    SUBMIT_WAKE.notify_one();
+                }
                 if is_run {
                     let depth = submit_depth();
-                    while s.pending_runs > depth && s.served < asked {
-                        s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                    if s.pending_runs > depth && s.served < asked {
+                        s.waiters += 1;
+                        while s.pending_runs > depth && s.served < asked {
+                            s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        s.waiters -= 1;
                     }
                 } else if is_present {
                     let frames = submit_frames();
-                    while s.pending_presents > frames && (!held() || s.served < asked) {
-                        s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                    if s.pending_presents > frames && (!held() || s.served < asked) {
+                        s.waiters += 1;
+                        while s.pending_presents > frames && (!held() || s.served < asked) {
+                            s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        s.waiters -= 1;
                     }
                 }
             }
@@ -410,7 +477,7 @@ impl Timeline {
             if s.busy {
                 return moved;
             }
-            let (popped_lists, is_present_op, work): (bool, bool, Box<dyn FnOnce()>) =
+            let (popped_lists, is_present_op, work): (usize, bool, Box<dyn FnOnce()>) =
                 match s.ops.front_mut() {
                     None => {
                         s.hold(false);
@@ -448,10 +515,10 @@ impl Timeline {
                                 finisher::ask();
                                 return moved;
                             }
-                            (false, false, Box::new(finish))
+                            (0, false, Box::new(finish))
                         } else {
                             let op = s.ops.pop_front();
-                            (false, false, Box::new(move || drop(op)))
+                            (0, false, Box::new(move || drop(op)))
                         }
                     }
                     Some(Op::Lists(lists)) => {
@@ -479,20 +546,55 @@ impl Timeline {
                                 finisher::ask();
                                 return moved;
                             }
-                            (false, false, Box::new(finish))
-                        } else {
+                            (0, false, Box::new(finish))
+                        } else if n < len {
                             let work = lists.take(n);
-                            let popped = n == len;
-                            if popped {
-                                s.ops.pop_front();
+                            (0, false, work)
+                        } else {
+                            let Some(Op::Lists(mut first)) = s.ops.pop_front() else {
+                                unreachable!();
+                            };
+                            let mut popped = 1usize;
+                            loop {
+                                match s.ops.front_mut() {
+                                    Some(Op::Wait(fence, value))
+                                        if fence.reached(*value)
+                                            || {
+                                                #[cfg(windows)]
+                                                {
+                                                    crate::host::relay()
+                                                        && fence.queued_reached(*value)
+                                                }
+                                                #[cfg(not(windows))]
+                                                {
+                                                    false
+                                                }
+                                            } =>
+                                    {
+                                        s.ops.pop_front();
+                                    }
+                                    Some(Op::Lists(_)) => {
+                                        if let Some(Op::Lists(next)) = s.ops.front_mut()
+                                            && next.ready() == next.len()
+                                            && first.merge(&mut **next)
+                                        {
+                                            s.ops.pop_front();
+                                            popped += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
                             }
-                            (popped, false, work)
+                            let total = first.len();
+                            (popped, false, first.take(total))
                         }
                     }
                     Some(Op::Signal(..) | Op::Work(_) | Op::Present(_)) => {
                         match s.ops.pop_front() {
                             Some(Op::Signal(fence, value)) => (
-                                false,
+                                0,
                                 false,
                                 Box::new(move || {
                                     #[cfg(windows)]
@@ -515,7 +617,7 @@ impl Timeline {
                                 }),
                             ),
                             Some(Op::Work(work)) => (
-                                false,
+                                0,
                                 false,
                                 Box::new(move || {
                                     #[cfg(windows)]
@@ -526,7 +628,7 @@ impl Timeline {
                                 }),
                             ),
                             Some(Op::Present(work)) => (
-                                false,
+                                0,
                                 true,
                                 Box::new(move || {
                                     #[cfg(windows)]
@@ -545,15 +647,17 @@ impl Timeline {
             drop(s);
             work();
             self.lock().busy = false;
-            if (popped_lists || is_present_op) && submit_off_thread() {
+            if (popped_lists > 0 || is_present_op) && submit_off_thread() {
                 let mut st = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                if popped_lists {
-                    st.pending_runs = st.pending_runs.saturating_sub(1);
+                if popped_lists > 0 {
+                    st.pending_runs = st.pending_runs.saturating_sub(popped_lists);
                 }
                 if is_present_op {
                     st.pending_presents = st.pending_presents.saturating_sub(1);
                 }
-                SUBMIT_MOVED.notify_all();
+                if st.waiters > 0 {
+                    SUBMIT_MOVED.notify_all();
+                }
             }
             progress();
             (moved, force) = (true, false);
@@ -644,18 +748,17 @@ fn watch() {
         .name("victory-queues".into())
         .spawn(|| {
             loop {
-                let wait = if held() {
-                    Duration::from_micros(500)
-                } else {
-                    Duration::from_millis(5)
-                };
                 {
                     let mut woke = WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     if !*woke {
-                        let (g, _) = WAKE_CV
-                            .wait_timeout(woke, wait)
-                            .unwrap_or_else(|e| e.into_inner());
-                        woke = g;
+                        if held() {
+                            let (g, _) = WAKE_CV
+                                .wait_timeout(woke, Duration::from_micros(500))
+                                .unwrap_or_else(|e| e.into_inner());
+                            woke = g;
+                        } else {
+                            woke = WAKE_CV.wait(woke).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     *woke = false;
                 }

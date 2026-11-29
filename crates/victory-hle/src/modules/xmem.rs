@@ -237,6 +237,183 @@ const WATCHED_FROM: usize = 64 << 10;
 static WATCHED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Keep 64-bit slabs at 63 MiB (`< 64 MiB`) so `shadow::run_of` under Wine routes
+/// them into the 2 GiB sparse buffer (`VICTORY_SPARSE_BUFFERS=1`, copy-back safe)
+/// while packing up to 16 MiB `graphics_block`s into shared `AllocationBase`s.
+const SLAB_64_SIZE: usize = 63 * MIB;
+const SLAB_64_MAX_BLOCK: usize = 16 * MIB;
+const SLAB_32_SIZE: usize = 8 * MIB;
+const SLAB_32_MAX_BLOCK: usize = 2 * MIB;
+
+struct Slab {
+    base: usize,
+    size: usize,
+    /// Monotonically advancing high-water offset of OS-zeroed untouched pages.
+    bump: usize,
+    /// Coalesced 64 KiB-aligned free ranges `(offset -> len)` in `[0, bump)`.
+    free_by_off: BTreeMap<usize, usize>,
+    /// Live sub-allocations `(offset -> len)` inside `[0, size)`.
+    live: BTreeMap<usize, usize>,
+}
+
+impl Slab {
+    fn take(&mut self, aligned_size: usize) -> Option<(usize, bool)> {
+        let found = self
+            .free_by_off
+            .iter()
+            .find(|&(_, &len)| len >= aligned_size)
+            .map(|(&off, &len)| (off, len));
+        if let Some((off, len)) = found {
+            self.free_by_off.remove(&off);
+            if len > aligned_size {
+                self.free_by_off
+                    .insert(off + aligned_size, len - aligned_size);
+            }
+            self.live.insert(off, aligned_size);
+            return Some((self.base + off, true));
+        }
+        let next = self.bump.checked_add(aligned_size)?;
+        if next <= self.size {
+            let off = self.bump;
+            self.bump = next;
+            self.live.insert(off, aligned_size);
+            return Some((self.base + off, false));
+        }
+        None
+    }
+
+    fn insert_free(&mut self, mut off: usize, mut len: usize) {
+        if let Some((&prev_off, &prev_len)) = self.free_by_off.range(..off).next_back()
+            && prev_off + prev_len == off
+        {
+            self.free_by_off.remove(&prev_off);
+            off = prev_off;
+            len += prev_len;
+        }
+        if let Some(&next_len) = self.free_by_off.get(&(off + len)) {
+            self.free_by_off.remove(&(off + len));
+            len += next_len;
+        }
+        self.free_by_off.insert(off, len);
+    }
+}
+
+struct SlabPool {
+    max_idle_empty: usize,
+    slabs: BTreeMap<usize, Slab>,
+}
+
+impl SlabPool {
+    const fn new(max_idle_empty: usize) -> Self {
+        Self {
+            max_idle_empty,
+            slabs: BTreeMap::new(),
+        }
+    }
+
+    fn try_alloc(&mut self, aligned_size: usize) -> Option<(usize, bool)> {
+        for slab in self.slabs.values_mut() {
+            if let Some(hit) = slab.take(aligned_size) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn remove_live(&mut self, addr: usize) -> Option<(usize, usize)> {
+        let (&base, slab) = self.slabs.range_mut(..=addr).next_back()?;
+        let off = addr - base;
+        if off >= slab.size {
+            return None;
+        }
+        let len = slab.live.remove(&off)?;
+        Some((base, len))
+    }
+
+    fn finish_free(&mut self, base: usize, off: usize, len: usize) -> Option<usize> {
+        let empty_slabs = self.slabs.values().filter(|s| s.live.is_empty()).count();
+        if let Some(slab) = self.slabs.get_mut(&base) {
+            if slab.live.is_empty() && empty_slabs > self.max_idle_empty {
+                self.slabs.remove(&base);
+                return Some(base);
+            }
+            slab.insert_free(off, len);
+        }
+        None
+    }
+}
+
+static SLABS_64: Mutex<SlabPool> = Mutex::new(SlabPool::new(2));
+static SLABS_32: Mutex<SlabPool> = Mutex::new(SlabPool::new(1));
+
+fn slab_alloc(
+    pool: &Mutex<SlabPool>,
+    size: usize,
+    xmem_flags: u64,
+    slab_size: usize,
+) -> Option<*mut c_void> {
+    let aligned_size = size.max(WATCHED_FROM).next_multiple_of(WATCHED_FROM);
+    let hit = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        p.try_alloc(aligned_size)
+    };
+    let (addr, recycled) = match hit {
+        Some(hit) => hit,
+        None => {
+            let base = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                slab_size,
+                MEM_RESERVE | MEM_COMMIT,
+                xmem_flags,
+                PAGE_READWRITE,
+            );
+            if base.is_null() {
+                return None;
+            }
+            victory_gpu::title_memory_remapped(base as usize, slab_size);
+            let mut slab = Slab {
+                base: base as usize,
+                size: slab_size,
+                bump: 0,
+                free_by_off: BTreeMap::new(),
+                live: BTreeMap::new(),
+            };
+            let (addr, recycled) = slab
+                .take(aligned_size)
+                .expect("fresh slab must fit aligned_size <= max_block");
+            let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+            p.slabs.insert(base as usize, slab);
+            (addr, recycled)
+        }
+    };
+    if recycled {
+        // SAFETY: `addr..addr + aligned_size` is uniquely owned and committed RW.
+        unsafe { std::ptr::write_bytes(addr as *mut u8, 0, aligned_size) };
+        victory_gpu::ask_once_wrote(addr, aligned_size);
+    }
+    Some(addr as *mut c_void)
+}
+
+fn slab_free_in(pool: &Mutex<SlabPool>, addr: usize) -> bool {
+    let removed = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        p.remove_live(addr)
+    };
+    let Some((base, len)) = removed else {
+        return false;
+    };
+    victory_gpu::title_memory_recycled(addr, len);
+    let release_base = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        p.finish_free(base, addr - base, len)
+    };
+    if let Some(base) = release_base {
+        // SAFETY: entire slab has zero live sub-allocations and is owned by us.
+        unsafe { victory_gpu::release_title_allocation(base as *mut c_void) };
+    }
+    true
+}
+
 /// Allocates >= 64 KiB D3D graphics blocks as write-watched `XMemVirtualAlloc`
 /// reservations so the GPU side copies only changed pages instead of the whole
 /// host heap.
@@ -244,6 +421,11 @@ fn graphics_block(size: usize, attributes: u64) -> Option<*mut c_void> {
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
     if (attributes >> 16) & 0xff != D3D_ALLOCATOR || size < WATCHED_FROM || align > WATCHED_FROM {
         return None;
+    }
+    if size <= SLAB_64_MAX_BLOCK
+        && let Some(at) = slab_alloc(&SLABS_64, size, GRAPHICS, SLAB_64_SIZE)
+    {
+        return Some(at);
     }
     let at = XMemVirtualAlloc(
         std::ptr::null_mut(),
@@ -330,6 +512,13 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
+        let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+        if size <= SLAB_32_MAX_BLOCK
+            && align <= WATCHED_FROM
+            && let Some(at) = slab_alloc(&SLABS_32, size, GRAPHICS | ADDRESS_32BIT, SLAB_32_SIZE)
+        {
+            return at;
+        }
         let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
@@ -376,6 +565,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
+        if slab_free_in(&SLABS_64, address as usize) || slab_free_in(&SLABS_32, address as usize) {
+            return;
+        }
         let watched = WATCHED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2159,11 +2351,21 @@ mod tests {
         // SAFETY: `p` is committed for at least `len` bytes.
         unsafe { p.cast::<u8>().add(len - 1).write_volatile(7) };
         XMemFreeDefault(p, graphics);
+        let p2 = XMemAllocDefault(len, graphics);
+        assert!(!p2.is_null());
+        assert!(watched(p2, len), "reused slab block stays write-watched");
+        // SAFETY: `p2` is committed and zero-filled on reuse.
+        assert_eq!(unsafe { p2.cast::<u8>().add(len - 1).read_volatile() }, 0);
+        XMemFreeDefault(p2, graphics);
+        let big = SLAB_64_MAX_BLOCK + WATCHED_FROM;
+        let bp = XMemAllocDefault(big, graphics);
+        assert!(!bp.is_null() && watched(bp, big));
+        XMemFreeDefault(bp, graphics);
         // SAFETY: zero-initializing plain `MEMORY_BASIC_INFORMATION` struct.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: querying the freed address into a valid output struct.
-        unsafe { VirtualQuery(p, &mut info, size_of_val(&info)) };
-        assert_eq!(info.State, MEM_FREE, "released");
+        unsafe { VirtualQuery(bp, &mut info, size_of_val(&info)) };
+        assert_eq!(info.State, MEM_FREE, "oversized allocation released");
         for (size, attributes) in [(1000, graphics), (len, 0x10 << ALIGNMENT_SHIFT)] {
             let q = XMemAllocDefault(size, attributes);
             assert!(

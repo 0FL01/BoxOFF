@@ -311,6 +311,8 @@ struct Last {
     /// next in.
     still: u32,
     next: u64,
+    /// True after byte 0 faulted unmapped on an uncommitted/partially-streamed texture.
+    unmapped_head: bool,
     /// Subresources (and optional element row ranges) dirtied by the last
     /// refresh; empty means every subresource whole.
     dirty: Vec<(u32, Option<std::ops::Range<u32>>)>,
@@ -624,10 +626,14 @@ impl Staging {
         if !self.not_watched.load(Ordering::Relaxed) {
             if use_ahead
                 && last.asked != 0
-                && let Some(clean_ep) = last.clean_epoch
-                && crate::watch::ahead_covers(start, start + size).is_some()
-                && crate::watch::region_epoch(start, start + size) == clean_ep
+                && let Some(new_ep) = crate::watch::clean_ahead_or_journal(
+                    start,
+                    start + size,
+                    last.asked,
+                    last.clean_epoch,
+                )
             {
+                last.clean_epoch = Some(new_ep);
                 return (0, false);
             }
             let res = if use_ahead {
@@ -730,6 +736,7 @@ impl Staging {
             || mode == crate::resource::Textures::Always;
         if rewritten {
             last.still = 0;
+            last.unmapped_head = false;
         }
         if !cfg!(test) && last.hash.is_some() && mode == crate::resource::Textures::Keep {
             return (0, false);
@@ -773,7 +780,7 @@ impl Staging {
         } else {
             false
         };
-        if !cfg!(test) && !guarded && last.hash.is_some() && frame < last.next && !rewritten {
+        if !cfg!(test) && !guarded && frame < last.next && !rewritten {
             return (0, false);
         }
         let (gen_match, new_digest) = check_gen_digest(
@@ -786,7 +793,9 @@ impl Staging {
         if !rewritten && gen_match && !hash_oracle_enabled() {
             return (0, false);
         }
-        if !any_mapped(self.memory, size) {
+        let (mapped, head_ok) = any_mapped_hint(self.memory, size, !last.unmapped_head);
+        last.unmapped_head = !head_ok;
+        if !mapped {
             #[cfg(feature = "diagnostics")]
             tracing::debug!(
                 memory = ?self.memory,
@@ -794,6 +803,11 @@ impl Staging {
                 desc = ?self.layout.desc,
                 "a sampled texture's memory is not committed"
             );
+            last.still = (last.still + 1).min(3);
+            last.next = match last.still {
+                0 | 1 => 0,
+                k => frame + (1 << (k - 1).min(2)) - (self.memory as u64 >> 16) % 2,
+            };
             return (0, false);
         }
         if last.hash.is_some()
@@ -1268,25 +1282,30 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     true
 }
 
+#[cfg(test)]
+fn any_mapped(at: *const u8, len: usize) -> bool {
+    any_mapped_hint(at, len, true).0
+}
+
 /// Whether any byte of `[at, at + len)` is committed readable memory
 /// (partially-streamed sparse textures may have only lower or interior mips
 /// mapped while higher mips are still streaming).
-fn any_mapped(at: *const u8, len: usize) -> bool {
+fn any_mapped_hint(at: *const u8, len: usize, probe_head: bool) -> (bool, bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     if len == 0 {
-        return false;
+        return (false, false);
     }
     let start = at as usize;
     let end = start.saturating_add(len);
     if crate::shadow::in_place(start as u64, end as u64) {
-        return true;
+        return (true, true);
     }
-    if !cfg!(test) {
+    if !cfg!(test) && probe_head {
         let mut byte = [0u8; 1];
         if crate::host::read_into(at, &mut byte) {
-            return true;
+            return (true, true);
         }
     }
     let mut p = start;
@@ -1296,18 +1315,18 @@ fn any_mapped(at: *const u8, len: usize) -> bool {
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
         if n == 0 || info.RegionSize == 0 {
-            return false;
+            return (false, false);
         }
         if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 {
-            return true;
+            return (true, p == start && probe_head);
         }
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= p {
-            return false;
+            return (false, false);
         }
         p = next;
     }
-    false
+    (false, false)
 }
 
 /// Whether a texture in `layout` at `memory` has a base pipe/bank XOR. In an

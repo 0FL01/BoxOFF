@@ -542,6 +542,9 @@ struct Pipeline {
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
+    /// Whether any stage is skipped (`shader.hair` or `VICTORY_SKIP_PIPELINES`).
+    #[cfg(windows)]
+    skipped: bool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
@@ -645,23 +648,31 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    // O(1) per-draw lookup; a Vec with many skip hashes scales poorly on
-    // hot recording threads.
+fn skip_hashes() -> &'static std::collections::HashSet<String> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value).into_iter().collect()
-    });
-    p.shaders
+    })
+}
+
+#[cfg(windows)]
+fn skipped_shader_in(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = skip_hashes();
+    shaders
         .iter()
         .find(|shader| shader.hair || !hashes.is_empty() && hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    skipped_shader_in(&p.shaders)
+}
+
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -730,6 +741,8 @@ fn hand_out(
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     make::early(&host);
+    #[cfg(windows)]
+    let skipped = skipped_shader_in(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -737,6 +750,8 @@ fn hand_out(
         host,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        skipped,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

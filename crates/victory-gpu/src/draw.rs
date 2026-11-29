@@ -292,6 +292,28 @@ pub(crate) struct Hoist {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+struct CachedBoundBuffer {
+    address: u64,
+    size: u32,
+    gpu: u64,
+    refresh: Option<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    refreshed: bool,
+}
+
+struct CachedVbs([Option<CachedBoundBuffer>; 32]);
+
+impl Default for CachedVbs {
+    fn default() -> Self {
+        Self([const { None }; 32])
+    }
+}
+
+impl CachedVbs {
+    fn clear(&mut self) {
+        self.0 = [const { None }; 32];
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -383,6 +405,14 @@ pub(crate) struct State {
     spare_batch_table: Option<crate::indirect::batch::Table>,
     /// Records clamped by the open batch clamp pass ([`batches`]).
     batch: Option<Batch>,
+    /// Cached `(list_ptr, list_epoch, writes_depth_stencil)` at which
+    /// `self.targets` and `self.depth` were ensured in RT / DSV state.
+    targets_ensured: Option<(usize, u64, bool)>,
+    /// Cached active VB/IB `shadow::find` + refresh state valid while
+    /// `cached_buffers_epoch == (list_ptr, list.copy_epoch(), shadow::buffer_generation(), shadow::died())`.
+    cached_vbs: CachedVbs,
+    cached_ib: Option<CachedBoundBuffer>,
+    cached_buffers_epoch: (usize, u64, u64, u64),
 }
 
 impl Drop for State {
@@ -781,6 +811,10 @@ impl State {
         self.root_views_epoch = (0, 0, 0);
         self.batch_list = 0;
         self.drop_batch();
+        self.targets_ensured = None;
+        self.cached_vbs.clear();
+        self.cached_ib = None;
+        self.cached_buffers_epoch = (0, 0, 0, 0);
         self.hoist = None;
     }
 
@@ -953,6 +987,7 @@ impl State {
         self.host_ib = None;
         self.host_topology = 0;
         self.host_targets = None;
+        self.targets_ensured = None;
         if self.topology != 0 {
             let _ = self.set_topology(list, self.topology);
         }
@@ -985,6 +1020,9 @@ impl State {
         self.indirect_shadows.clear();
         self.root_views_epoch = (0, 0, 0);
         self.batch_list = 0;
+        self.cached_vbs.clear();
+        self.cached_ib = None;
+        self.cached_buffers_epoch = (0, 0, 0, 0);
         self.drop_batch();
         self.host_state_lost(list);
     }
@@ -1132,6 +1170,7 @@ impl State {
         {
             return false;
         }
+        self.targets_ensured = None;
         self.targets.clear();
         let mut formats = [0u32; 9];
         let mut fixed_targets = Vec::with_capacity(keys.len());
@@ -1567,52 +1606,103 @@ impl State {
         }
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
-    }
-
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    /// Resolves and validates the active graphics/mesh pipeline once per draw.
+    fn resolve_graphics_pipeline<'a>(&self, mesh: bool) -> Option<&'a HostPipeline> {
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return no("skipped by name");
+            let _ = no("skipped by name");
+            return None;
         }
         let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
         else {
-            return no("no host pipeline");
+            let _ = no("no host pipeline");
+            return None;
         };
         if p.compute || p.mesh != mesh {
             once!(
                 mesh,
                 "a draw or mesh dispatch with another kind of pipeline"
             );
-            return no("another kind of pipeline");
+            let _ = no("another kind of pipeline");
+            return None;
         }
+        Some(p)
+    }
+
+    /// Brings the host list up to date for a draw; false if the draw cannot
+    /// run on the host.
+    #[allow(dead_code)]
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+        let Some(p) = self.resolve_graphics_pipeline(false) else {
+            return false;
+        };
+        self.prepare_with_pipeline(list, p, indexed)
+    }
+
+    fn prepare_with_pipeline(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
         if self.bind(list, p, false).is_none() {
             return false;
         }
         let l = &list.list;
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        let buf_epoch = (
+            list_ptr,
+            list.copy_epoch(),
+            crate::shadow::buffer_generation(),
+            crate::shadow::died(),
+        );
+        if self.cached_buffers_epoch != buf_epoch {
+            self.cached_vbs.clear();
+            self.cached_ib = None;
+            self.cached_buffers_epoch = buf_epoch;
+        }
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
+        let mut mark_vb_mask = 0u32;
         self.refreshes_buf.clear();
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+        for (slot, view) in views.iter_mut().enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
             }
+            let v = self.vertex[slot];
             count = slot + 1;
             if v.address == 0 || v.size == 0 {
                 continue;
             }
-            let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                continue;
+            let gpu = if let Some(c) = &self.cached_vbs.0[slot]
+                && c.address == v.address
+                && c.size == v.size
+            {
+                if !c.refreshed
+                    && let Some(entry) = &c.refresh
+                {
+                    self.refreshes_buf.push(entry.clone());
+                    mark_vb_mask |= 1u32 << slot;
+                }
+                c.gpu
+            } else {
+                let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                let gpu = shadow.gpu(v.address);
+                let refresh = shadow
+                    .refresh_params(v.address, u64::from(v.size))
+                    .map(|(address, len)| (shadow, address, len));
+                let refreshed = refresh.is_none();
+                if let Some(entry) = &refresh {
+                    self.refreshes_buf.push(entry.clone());
+                    mark_vb_mask |= 1u32 << slot;
+                }
+                self.cached_vbs.0[slot] = Some(CachedBoundBuffer {
+                    address: v.address,
+                    size: v.size,
+                    gpu,
+                    refresh,
+                    refreshed,
+                });
+                gpu
             };
-            let gpu = shadow.gpu(v.address);
-            if let Some((address, len)) = shadow.refresh_params(v.address, u64::from(v.size)) {
-                self.refreshes_buf.push((shadow, address, len));
-            }
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
                 SizeInBytes: v.size,
@@ -1635,15 +1725,42 @@ impl State {
             self.host_vbs.0[..count].copy_from_slice(&views[..count]);
             self.host_vbs.1 = count;
         }
+        let mut mark_ib = false;
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                return no("no index buffer");
+            let gpu = if let Some(c) = &self.cached_ib
+                && c.address == v.address
+                && c.size == v.size
+            {
+                if !c.refreshed
+                    && let Some(entry) = &c.refresh
+                {
+                    self.refreshes_buf.push(entry.clone());
+                    mark_ib = true;
+                }
+                c.gpu
+            } else {
+                let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                    return no("no index buffer");
+                };
+                let gpu = shadow.gpu(v.address);
+                let refresh = shadow
+                    .refresh_params(v.address, u64::from(v.size))
+                    .map(|(address, len)| (shadow, address, len));
+                let refreshed = refresh.is_none();
+                if let Some(entry) = &refresh {
+                    self.refreshes_buf.push(entry.clone());
+                    mark_ib = true;
+                }
+                self.cached_ib = Some(CachedBoundBuffer {
+                    address: v.address,
+                    size: v.size,
+                    gpu,
+                    refresh,
+                    refreshed,
+                });
+                gpu
             };
-            let gpu = shadow.gpu(v.address);
-            if let Some((address, len)) = shadow.refresh_params(v.address, u64::from(v.size)) {
-                self.refreshes_buf.push((shadow, address, len));
-            }
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: gpu,
                 SizeInBytes: v.size,
@@ -1661,20 +1778,36 @@ impl State {
         }
         if !self.refreshes_buf.is_empty() {
             list.defer_refreshes(&self.refreshes_buf);
+            while mark_vb_mask != 0 {
+                let slot = mark_vb_mask.trailing_zeros() as usize;
+                mark_vb_mask &= mark_vb_mask - 1;
+                if let Some(c) = &mut self.cached_vbs.0[slot] {
+                    c.refreshed = true;
+                }
+            }
+            if mark_ib
+                && let Some(c) = &mut self.cached_ib
+            {
+                c.refreshed = true;
+            }
         }
-        const RENDER_TARGET: u32 = 0x4;
-        const DEPTH_WRITE: u32 = 0x10;
-        const DEPTH_READ_SRV: u32 = 0x20 | 0x40 | 0x80;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            let depth_state = if p.writes_depth_stencil {
-                DEPTH_WRITE
-            } else {
-                DEPTH_READ_SRV
-            };
-            crate::list::ensure_state(list, self.depth as This, depth_state);
+        let depth_write = p.writes_depth_stencil;
+        if self.targets_ensured != Some((list_ptr, list.epoch(), depth_write)) {
+            const RENDER_TARGET: u32 = 0x4;
+            const DEPTH_WRITE: u32 = 0x10;
+            const DEPTH_READ_SRV: u32 = 0x20 | 0x40 | 0x80;
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                let depth_state = if depth_write {
+                    DEPTH_WRITE
+                } else {
+                    DEPTH_READ_SRV
+                };
+                crate::list::ensure_state(list, self.depth as This, depth_state);
+            }
+            self.targets_ensured = Some((list_ptr, list.epoch(), depth_write));
         }
         true
     }
@@ -1941,13 +2074,13 @@ impl State {
                 let table = (self.heaps[0] != 0)
                     .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
                     .flatten()
-                    .and_then(|h| h.stride_table_resource());
+                    .and_then(|h| h.stride_table());
                 if let Some((gpu, resource)) = table {
                     let already = self.host_root_views[cidx]
                         .iter()
                         .any(|(p, k, g)| *p == param && *k == 1 && *g == gpu);
                     if !already {
-                        list.keep(&resource);
+                        list.keep(resource);
                         self.bind_root_view_cached(l, compute, 1, param, gpu);
                     }
                 } else {
@@ -1973,6 +2106,7 @@ impl State {
     /// Whether the shaders of the pipeline currently bound may write memory:
     /// a draw with them can modify indirect arguments for subsequent draws,
     /// closing list-prelude indirect gathering (`crate::indirect::gather`).
+    #[allow(dead_code)]
     fn may_store(&self) -> bool {
         crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
             .is_none_or(|p| p.writes_buffer)
@@ -2072,6 +2206,7 @@ impl State {
             list.note_buffer_write();
             self.buffers_written();
         }
+        self.targets_ensured = None;
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         // Depth textures it wrote as images get what it wrote; then the
         // title's state goes back on the list.
@@ -2204,9 +2339,10 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let ran = self.prepare_for(list, false, true)
-            && match list.list6.as_ref() {
-                Some(l6) => {
+        let p = self.resolve_graphics_pipeline(true);
+        let ran = p.is_some_and(|p| self.prepare_with_pipeline(list, p, false))
+            && match (p, list.list6.as_ref()) {
+                (Some(p), Some(l6)) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false, false));
                     #[cfg(feature = "diagnostics")]
@@ -2215,20 +2351,15 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     list.count_work();
-                    let (wb, wt) = crate::pipeline::host_pipeline_for(
-                        self.pipeline as This,
-                        &self.target_formats,
-                    )
-                    .map_or((true, true), |p| (p.writes_buffer, p.writes_texture));
-                    list.mark_uav_dirty_kinds(wb, wt);
-                    if wb {
+                    list.mark_uav_dirty_kinds(p.writes_buffer, p.writes_texture);
+                    if p.writes_buffer {
                         list.note_buffer_write();
                         self.batch = None;
                     }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                None => false,
+                _ => false,
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2417,7 +2548,6 @@ impl State {
             };
             let entries = &group.entries;
             let has_half = !group.half_records.is_empty();
-            let once = use_ready_once && !group.has_uav;
             let max_needed_n = spans.iter().find(|s| s.0 == slot).map_or(
                 group.base_len,
                 |&(_, wf, all)| group.base_len.max(wf).max(all),
@@ -2439,13 +2569,15 @@ impl State {
                 let bt = bind_cache.tables[bt_pos].unwrap();
                 let table_epoch = list.table_epoch();
                 if let Some(key) = bt.fresh_key {
-                    let hit_ready = once
+                    let srv_ready = use_ready_once
                         && self
                             .fresh_tables
                             .get(&key)
                             .is_some_and(|known| known.epoch == table_epoch && known.ready.contains(&plan_id));
-                    if !hit_ready {
-                        for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    if !srv_ready || group.has_uav {
+                        for u in entries.iter().filter(|u| {
+                            u.kind != ResourceType::Cbv && !(srv_ready && u.kind == ResourceType::Srv)
+                        }) {
                             let handle = table + u64::from(u.table_offset_dwords) * 4;
                             let ep = list.table_epoch();
                             bind_cache.sync_epoch(ep);
@@ -2462,7 +2594,7 @@ impl State {
                                 bind_cache.push_direct(handle, u.kind);
                             }
                         }
-                        if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                        if !srv_ready && use_ready_once && let Some(known) = self.fresh_tables.get_mut(&key) {
                             let epoch = list.table_epoch();
                             if known.epoch != epoch {
                                 known.epoch = epoch;
@@ -2496,7 +2628,7 @@ impl State {
                         if let Some(slot_bt) = &mut bind_cache.tables[bt_pos] {
                             slot_bt.verified_len = slot_bt.verified_len.max(group.used_len);
                         }
-                        let hit_ready = once
+                        let srv_ready = use_ready_once
                             && self
                                 .large_tables
                                 .get(&table)
@@ -2504,8 +2636,10 @@ impl State {
                                 .is_some_and(|lt| {
                                     lt.epoch == table_epoch && lt.ready.contains(&plan_id)
                                 });
-                        if !hit_ready {
-                            for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        if !srv_ready || group.has_uav {
+                            for u in entries.iter().filter(|u| {
+                                u.kind != ResourceType::Cbv && !(srv_ready && u.kind == ResourceType::Srv)
+                            }) {
                                 let handle = table + u64::from(u.table_offset_dwords) * 4;
                                 let ep = list.table_epoch();
                                 bind_cache.sync_epoch(ep);
@@ -2522,7 +2656,8 @@ impl State {
                                     bind_cache.push_direct(handle, u.kind);
                                 }
                             }
-                            if once
+                            if !srv_ready
+                                && use_ready_once
                                 && let Some(lt) =
                                     self.large_tables.get_mut(&table).and_then(|v| v.get_mut(idx))
                             {
@@ -2581,16 +2716,18 @@ impl State {
                     })
                 })
             {
-                let (first, records_len, hit_ready) = {
+                let (first, records_len, srv_ready) = {
                     let lt = &self.large_tables.get(&table).unwrap()[idx];
                     (
                         lt.first,
                         lt.records.len() as u32,
-                        once && lt.epoch == table_epoch && lt.ready.contains(&plan_id),
+                        use_ready_once && lt.epoch == table_epoch && lt.ready.contains(&plan_id),
                     )
                 };
-                if !hit_ready {
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                if !srv_ready || group.has_uav {
+                    for u in entries.iter().filter(|u| {
+                        u.kind != ResourceType::Cbv && !(srv_ready && u.kind == ResourceType::Srv)
+                    }) {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
                         let ep = list.table_epoch();
                         bind_cache.sync_epoch(ep);
@@ -2607,7 +2744,8 @@ impl State {
                             bind_cache.push_direct(handle, u.kind);
                         }
                     }
-                    if once
+                    if !srv_ready
+                        && use_ready_once
                         && let Some(lt) = self.large_tables.get_mut(&table).and_then(|v| v.get_mut(idx))
                     {
                         let epoch = list.table_epoch();
@@ -2643,8 +2781,12 @@ impl State {
             };
             if let Some(known) = self.fresh_tables.get(&key) {
                 let first = known.first;
-                if !once || known.epoch != table_epoch || !known.ready.contains(&plan_id) {
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                let srv_ready =
+                    use_ready_once && known.epoch == table_epoch && known.ready.contains(&plan_id);
+                if !srv_ready || group.has_uav {
+                    for u in entries.iter().filter(|u| {
+                        u.kind != ResourceType::Cbv && !(srv_ready && u.kind == ResourceType::Srv)
+                    }) {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
                         let ep = list.table_epoch();
                         bind_cache.sync_epoch(ep);
@@ -2661,7 +2803,7 @@ impl State {
                             bind_cache.push_direct(handle, u.kind);
                         }
                     }
-                    if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                    if !srv_ready && use_ready_once && let Some(known) = self.fresh_tables.get_mut(&key) {
                         let epoch = list.table_epoch();
                         if known.epoch != epoch {
                             known.epoch = epoch;
@@ -2736,6 +2878,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            self.refreshes_buf.clear();
             for k in 0..n {
                 let index = first + k;
                 let used = group.entry(k);
@@ -2743,7 +2886,15 @@ impl State {
                 if use_list_views
                     && !is_half
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some((mut listed, maybe_view)) = host.make_listed_with_view(
+                        recording,
+                        words,
+                        index,
+                        used.and_then(|u| {
+                            (u.kind == ResourceType::Srv && use_ready_once)
+                                .then(|| list.epoch())
+                        }),
+                    )
                 {
                     if let Some(u) = used {
                         if u.kind == ResourceType::Srv
@@ -2751,9 +2902,7 @@ impl State {
                             && listed.ready_epoch == list.epoch()
                         {
                             // Already ready at this list epoch.
-                        } else if let Some(view) =
-                            crate::descriptor::host::listed_view(recording, words)
-                        {
+                        } else if let Some(view) = maybe_view {
                             readable(list, u, &view);
                             if u.kind == ResourceType::Srv && use_ready_once {
                                 listed.ready_epoch = list.epoch();
@@ -2776,8 +2925,10 @@ impl State {
                                 )
                             {
                                 let len = u64::from(size.min(65_536)).min(shadow.left(address));
-                                if len > 0 {
-                                    shadow.refresh(list, address, len);
+                                if len > 0
+                                    && let Some((addr, bytes)) = shadow.refresh_params(address, len)
+                                {
+                                    self.refreshes_buf.push((shadow, addr, bytes));
                                 }
                                 crate::port_cbv::in_copy(size);
                                 continue;
@@ -2820,7 +2971,10 @@ impl State {
                     }
                 }
             }
-            if once {
+            if !self.refreshes_buf.is_empty() {
+                list.defer_refreshes(&self.refreshes_buf);
+            }
+            if use_ready_once {
                 let done_epoch = list.table_epoch();
                 if let Some(known) = self.fresh_tables.get_mut(&key) {
                     known.epoch = done_epoch;
@@ -2914,8 +3068,12 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let rects = self.topology == RECTANGLES && !self.draws_rectangles();
-        let ran = self.prepare(list, false) && (!rects || self.rectangles(list, vertices, first));
+        let p = self.resolve_graphics_pipeline(false);
+        let rects = self.topology == RECTANGLES && p.is_none_or(|p| !p.rectangles);
+        let ran = p.is_some_and(|p| {
+            self.prepare_with_pipeline(list, p, false)
+                && (!rects || self.rectangles_with(list, p, vertices, first))
+        });
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -2934,10 +3092,7 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             list.count_work();
-            self.drew(
-                list,
-                crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats),
-            );
+            self.drew(list, p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -2948,17 +3103,15 @@ impl State {
         }
     }
 
-    /// The pipeline takes rectangle lists as they are.
-    fn draws_rectangles(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rectangles)
-    }
-
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    fn rectangles_with(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        count: u32,
+        first: u32,
+    ) -> bool {
         let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
@@ -3020,11 +3173,12 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        let rects = self.topology == RECTANGLES && !self.draws_rectangles();
+        let p = self.resolve_graphics_pipeline(false);
+        let rects = self.topology == RECTANGLES && p.is_none_or(|p| !p.rectangles);
         if rects {
             once!("indexed rectangles not drawn");
         }
-        let ran = !rects && self.prepare(list, true);
+        let ran = !rects && p.is_some_and(|p| self.prepare_with_pipeline(list, p, true));
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false, false));
@@ -3037,10 +3191,7 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             list.count_work();
-            self.drew(
-                list,
-                crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats),
-            );
+            self.drew(list, p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3062,19 +3213,16 @@ impl State {
     fn indirect_rectangles(
         &mut self,
         list: &HostList,
+        p: &HostPipeline,
         kind: u32,
         bounded: &ID3D12Resource,
         stride: u32,
         max: u32,
     ) -> Option<(ID3D12Resource, Vec<(u32, D3D12_VERTEX_BUFFER_VIEW)>)> {
-        if kind != 0 {
+        if kind != 0 || p.compute || p.mesh {
             return None;
         }
         let host = crate::host::host()?;
-        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if p.compute || p.mesh {
-            return None;
-        }
         let mut views = Vec::new();
         let mut invalidated = false;
         for slot in 0..32u32 {
@@ -3159,6 +3307,9 @@ impl State {
         self.root_limits.clear();
         self.indirect_shadows.clear();
         self.root_views_epoch = (0, 0, 0);
+        self.cached_vbs.clear();
+        self.cached_ib = None;
+        self.cached_buffers_epoch = (0, 0, 0, 0);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -3244,7 +3395,12 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let p_opt = if kind == DISPATCH {
+            crate::pipeline::host_pipeline(self.pipeline as This)
+        } else {
+            crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
+        };
+        let Some(p) = p_opt else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -3301,9 +3457,9 @@ impl State {
         }
         let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
         let rects_indirect =
-            matches!(kind, DRAW | INDEXED) && self.topology == RECTANGLES && !self.draws_rectangles();
+            matches!(kind, DRAW | INDEXED) && self.topology == RECTANGLES && !p.rectangles;
         #[cfg(feature = "diagnostics")]
-        let may_store = self.may_store();
+        let may_store = p.writes_buffer;
         // Fast path (`VICTORY_INDIRECT_GATHER`, on by default): gather single
         // scattered indirect records across draws, meshes, and dispatches into
         // multi-source `GatherSet` passes instead of per-call clamp dispatches.
@@ -3486,7 +3642,7 @@ impl State {
             let mut rect_args: Option<ID3D12Resource> = None;
             let mut rect_vertices: Vec<(u32, D3D12_VERTEX_BUFFER_VIEW)> = Vec::new();
             if rects_indirect {
-                match self.indirect_rectangles(list, kind, &bounded, stride, max) {
+                match self.indirect_rectangles(list, p, kind, &bounded, stride, max) {
                     Some((a, views)) => {
                         rect_args = Some(a);
                         rect_vertices = views;
@@ -3499,7 +3655,7 @@ impl State {
             }
             let ran = match kind {
                 DRAW if rect_args.is_some() => {
-                    let ok = self.prepare(list, false);
+                    let ok = self.prepare_with_pipeline(list, p, false);
                     if ok {
                         for (slot, view) in &rect_vertices {
                             // SAFETY: an open list; the view names a buffer the list keeps.
@@ -3509,39 +3665,33 @@ impl State {
                     }
                     ok
                 }
-                DRAW | INDEXED => !rects_indirect && self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
-                DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
-                    Some(p) if p.compute => {
-                        crate::twin::begin();
-                        match self.bind(list, p, true) {
-                            Some(made) => {
-                                compute_made = made;
-                                let skip = self.null_uav && skip_null_uav_dispatches();
-                                if skip {
-                                    null_uav_dropped(&p.name);
-                                }
-                                !skip
+                DRAW | INDEXED => !rects_indirect && self.prepare_with_pipeline(list, p, kind == INDEXED),
+                MESH => self.prepare_with_pipeline(list, p, false),
+                DISPATCH => {
+                    crate::twin::begin();
+                    match self.bind(list, p, true) {
+                        Some(made) => {
+                            compute_made = made;
+                            let skip = self.null_uav && skip_null_uav_dispatches();
+                            if skip {
+                                null_uav_dropped(&p.name);
                             }
-                            None => false,
+                            !skip
                         }
+                        None => false,
                     }
-                    _ => false,
-                },
+                }
                 _ => false,
             };
             if !ran {
                 #[cfg(feature = "diagnostics")]
-                match crate::pipeline::host_pipeline(self.pipeline as This) {
-                    None => crate::pipeline::note_drop(self.pipeline as This),
-                    Some(p) => why(&format!(
-                        "prepare failed: {} (topology {}, vertex slots {:#x}, {})",
-                        std::mem::take(&mut *WHY_NOT.lock().unwrap_or_else(|e| e.into_inner())),
-                        self.topology,
-                        p.slots,
-                        p.name
-                    )),
-                }
+                why(&format!(
+                    "prepare failed: {} (topology {}, vertex slots {:#x}, {})",
+                    std::mem::take(&mut *WHY_NOT.lock().unwrap_or_else(|e| e.into_inner())),
+                    self.topology,
+                    p.slots,
+                    p.name
+                ));
                 return false;
             }
             #[cfg(feature = "diagnostics")]
@@ -3615,6 +3765,7 @@ impl State {
                 list.note_buffer_write();
                 self.buffers_written();
             }
+            self.targets_ensured = None;
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             if !joined {
                 let has_twin = crate::twin::any_written();

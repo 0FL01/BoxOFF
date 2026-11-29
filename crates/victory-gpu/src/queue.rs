@@ -136,11 +136,29 @@ impl crate::timeline::Lists for Submission {
         self.runs.front().is_some_and(|l| l.write_early())
     }
     fn take(&mut self, n: usize) -> Box<dyn FnOnce()> {
-        let (host, runs) = (self.host, self.runs.drain(..n).collect::<Vec<_>>());
-        Box::new(move || host.execute_title(&runs.iter().map(|l| l.shared()).collect::<Vec<_>>()))
+        let host = self.host;
+        let runs: Vec<_> = self
+            .runs
+            .drain(..n)
+            .map(crate::list::Submitted::into_shared)
+            .collect();
+        Box::new(move || host.execute_title(runs))
     }
     fn waits(&self) -> String {
         self.runs.iter().map(|l| l.script()).collect::<Vec<_>>().join(" || ")
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+    fn merge(&mut self, other: &mut dyn crate::timeline::Lists) -> bool {
+        let Some(other) = other.as_any_mut().and_then(|a| a.downcast_mut::<Self>()) else {
+            return false;
+        };
+        if !std::ptr::eq(self.host, other.host) || self.runs.len() + other.runs.len() > 32 {
+            return false;
+        }
+        self.runs.append(&mut other.runs);
+        true
     }
 }
 
