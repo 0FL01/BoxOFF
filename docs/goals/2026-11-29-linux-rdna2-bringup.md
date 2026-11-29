@@ -287,15 +287,25 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - R20: Make the requested startup Enter reproducible without desktop-wide input.
   - Source: latest user "подумай как там кнопки самому нажимать ... Enter ...
     что бы загрузка в игру пошла".
-  - Acceptance: one focused Enter in a PID/title-validated Boxon window, captured
-    before/after and present in input recording; loading progresses without the
-    user. No movie skip, continuous key spam or replay/input replacement.
+  - Acceptance: one process-contained Enter through existing Boxon scripted
+    input (focused X11 only if unlocked/viewable), captured before/after and
+    present in input recording; loading progresses without the user. No movie
+    skip, continuous key spam or replay/input replacement; never unlock desktop.
   - Primary evidence: game-only captures, injection log, input JSONL and loading
     milestone in the same bounded run.
-  - Status: in_progress
+  - Status: verified
   - Evidence: earlier records actually contain manual Enter at 18.565 s baseline
     and 31.251 s marks-off. Prior claims of input-free startup were incorrect;
     automated continuation must replace this manual dependency before overnight A/B.
+    First night attempt found the user desktop locked and Xwayland window
+    unmapped: no X11 key was sent. Existing VICTORY_KEYS=20:Enter / KEYS_FILE
+    already feed only the title even without focus and preserve recording;
+    existing diagnostics VICTORY_CAPTURE can capture only the game resource.
+    Revised night-merge-before-internal-022110 records Enter at 20.422 s;
+    frame-679 before the pulse is black, frame-2048 after it is a loading
+    illustration. Desktop remained locked; no XTest, focus change, unlock,
+    new input mechanism or runtime source edit. This verifies loading only,
+    not controllable gameplay.
 - R21: Run evidence-driven overnight prototypes, validated commits and pushes.
   - Source: latest user "профилируй/прототипируй и улучшай всю ночь, ставь себе
     там цель ... и коммиты пуши делать".
@@ -362,11 +372,18 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - Closes R11/R20/R21; R12 remains separate. Full transfer/offline gate was
   verified and pushed as 9c59768. Baseline review-baseline-20261130-015813 ended
   at 300 s (124), captures and both CPU profiles are usable; no correct world.
-- Fix focused automated Enter and immutable run harness first. The marks-off
+- Fix process-contained automated Enter and immutable run harness first. The marks-off
   020457 arm reached defective cutscene and saved OS/perf/video/input evidence,
   but its final shell reparse (script edited while running) truncated runtime.log
   and returned 127. This is harness failure, NOT a measured game crash/pass.
   Repeat only after the harness fix, with builds/profiling serialized.
+- Night merge-before 021554 did not get startup input/capture: desktop is locked,
+  Xwayland window unmapped; no desktop unlock or injection attempted. Master
+  nightly driver now uses existing VICTORY_KEYS=20:Enter and input recording,
+  plus internal game-resource captures requested with want files. Revised old
+  binary run night-merge-before-internal-022110 is now active (300 s bound) and
+  R20 input/loading evidence verified. After completion, run the new merge diag
+  with the exact same internal input/capture settings; do not overlap a build.
 - Copy-back prototype: merge_gpu_writes_mut_avx2 was 8.12% of all baseline late
   CPU samples (1096/13499, zero lost; partial ~28 s capture at run end).
   Changed blocks previously repeated scalar reads/writes of WC memory. SIMD
@@ -393,10 +410,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   shader worker and occasional 1.2 s/frame compute waits. No leak-only attribution.
 - Earlier runs were not unattended: input records include manual Enter. User
   explicitly requests autonomous startup now. No source-level intro skip returns.
-- Same-session overnight continuation: aut_229939ae1001Y2goJ2omqyrrFi, every
+- Same-session overnight continuation: aut_2299b3e500017uakLhp5Jdn7gr, every
   20 min, expires 09:00 +03; morning stop/report aut_22993b38a0013RMnrnQrT6hFqd.
   External nightly driver/helper are syntax-checked and use run-local immutable
-  launch snapshots, a single-run flock and one PID/title-validated startup Enter.
+  launch snapshots and a single-run flock. X11 helper now refuses input on a
+  locked/unknown desktop or unmapped window; use existing runtime-only key and
+  game-resource capture mechanisms for locked-desktop overnight work.
 - Pinned vkd3d pair/Wine/RADV, prefix, saves, input/replay and MangoHud retained.
   Approved run timed out at 300 s, exit 124; game/recorder/debugger processes ended.
   Game-only video is intact. 3D characters/vehicle appear through extreme white

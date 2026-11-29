@@ -167,6 +167,28 @@ versions ignore slot 4 and cannot reproduce new mouse recordings. The format is
 wall-clock state replay, not deterministic simulation or a guarantee that every
 short event is observed at a different playback frame rate.
 
+### Unattended startup confirmation
+
+The existing per-process `VICTORY_KEYS='20:Enter'` debugging input sends one
+200 ms Enter pulse 20 seconds after the input source starts. It passes through
+the same keyboard-to-pad mapping and `VICTORY_INPUT_RECORD` as ordinary input;
+it does not send a desktop key or require an unlocked/focused window. Use a
+single scoped pulse for a confirmed startup prompt, not repeated story/menu
+skipping. This does not alter live keyboard/mouse focus gating.
+
+`VICTORY_KEYS_FILE` is the existing on-demand equivalent: append a supported
+key name such as `Enter` on a new line; each line is consumed once. Linux
+absolute paths use the same Wine Z: resolution as input recordings. Do not
+combine these with an active replay unless its gate/scripted semantics are
+specifically intended.
+
+On a locked Wayland desktop, Xwayland windows can be unmapped even while
+`_NET_ACTIVE_WINDOW` still names the title. That stale property is not permission
+to inject XTest input, unlock the desktop or fall back to desktop-wide capture.
+For diagnostics, use the existing `VICTORY_CAPTURE` game-resource capture and
+one-shot `want` requests instead; keep its Windows/Wine destination outside the
+repository. This preserves the user's desktop lock and does not capture it.
+
 ## Donor decisions / provenance (GPL-3.0-or-later)
 
 - **D1 FiveNine/victory-proton**, `030b1415980d6ebb986152626c4b1cb161ca35e3`

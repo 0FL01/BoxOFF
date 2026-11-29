@@ -752,10 +752,18 @@ The user explicitly requests overnight profiling/prototypes, autonomous startup
 Enter, and tested commits/pushes. The same agent resumes every 20 minutes until
 **09:00 local (+03)**; no new experiments after 08:45, and a morning stop/report
 is scheduled. Each game run stays externally bounded (normally 300 s), with one
-run at a time and all private artifacts external. The focused input driver reuses
-the existing validated-window helper for a single recorded Enter, not a movie
-skip or repeated desktop-wide key injection. Verification is pending its first
-fully unattended run.
+run at a time and all private artifacts external. The initial focused-X11 attempt
+found the desktop locked and the game window unmapped, so it sent **no** key and
+produced no usable scene comparison. The desktop lock remains untouched. The
+revised driver reuses existing `VICTORY_KEYS=20:Enter` (one 200 ms per-process
+pulse, included in input recording) and `VICTORY_KEYS_FILE`, not desktop key
+injection or a new input mechanism. Existing diagnostics `VICTORY_CAPTURE` and
+one-shot `want` files capture only the game's presented resource even with an
+unmapped desktop window. Revised `night-merge-before-internal-022110` records
+Enter at **20.422 s**: internal frame 679 before the pulse is black, frame 2048
+after it is the loading illustration. This confirms unattended loading with
+the desktop still locked; it does **not** establish gameplay/control. No input
+source change, XTest/focus injection, desktop unlock or intro/movie bypass.
 
 ### Profile-led copy-back prototype
 
