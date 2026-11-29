@@ -756,3 +756,29 @@ run at a time and all private artifacts external. The focused input driver reuse
 the existing validated-window helper for a single recorded Enter, not a movie
 skip or repeated desktop-wide key injection. Verification is pending its first
 fully unattended run.
+
+### Profile-led copy-back prototype
+
+`merge_gpu_writes_mut_avx2` already vector-compared each 32-byte block, but a
+single changed byte sent the whole block through scalar byte loads/stores.
+That is particularly costly for its mapped WC/GPU-upload input. The prototype
+keeps the loaded vectors and blends GPU-changed bytes with unchanged title CPU
+bytes, updates both shadows, and obtains the **exact** dirty-byte interval from
+the resulting equality mask. GPU-wins conflict priority, min-slice bounds,
+unaligned operation, scalar fallback and tail behavior remain unchanged. No
+write-mark, memory budget, lifetime, sweep or submission policy changes.
+
+The existing 1,152-case scalar-parity matrix passes natively (extracted exact
+production functions and unchanged test) and in the Windows GPU test binary
+under Proton. Release and diagnostics cross-builds succeed. An ordinary cached
+RAM microbenchmark (64 KiB, not mapped WC and not a game result) measured:
+
+| GPU-changed byte stride | Previous merge | Vector blend |
+|---|---:|---:|
+| 1 | 80.286 us | 6.258 us |
+| 7 | 98.955 us | 4.419 us |
+| 64 | 43.690 us | 2.428 us |
+
+This is a scoped CPU-copy improvement, **not** a demonstrated reduction in live
+RAM/VRAM or a measured game FPS gain. A serialized, focused-Enter, same-settings
+before/after runtime observation is next; no unrelated presets are combined.

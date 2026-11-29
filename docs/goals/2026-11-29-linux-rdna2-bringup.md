@@ -371,8 +371,11 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   CPU samples (1096/13499, zero lost; partial ~28 s capture at run end).
   Changed blocks previously repeated scalar reads/writes of WC memory. SIMD
   blend preserves GPU-wins conflicts and exact dirty byte span; existing parity
-  matrix passes. Build release/diagnostics, verify unchanged shader identities,
-  then compare the same startup input and bounded scene. No FPS gain claim yet.
+  matrix passes natively/under Proton. Release/diagnostics builds/configs pass;
+  both preserve exact prepared shader identities/targets (d31e24d39693c6e1 and
+  261fa3ce7c86b0a8); external binary/PDB SHA manifests validate. Compare old/new
+  diagnostics with the same automated Enter and bounded scene next. No FPS or
+  RAM/VRAM gain claim yet; old and new binaries retained separately.
 - Memory experiment after a clean comparison: existing SWEEP_TILES=2 only for
   old tiles backed by unmapped title memory, isolated from marks/card settings.
   If no eligible tiles, do not enable unsafe age-only mode 1 or lower lifetimes.

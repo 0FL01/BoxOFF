@@ -6007,8 +6007,8 @@ unsafe fn merge_gpu_writes_mut_avx2(
     old: &mut [u8],
 ) -> Option<(usize, usize)> {
     use core::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_storeu_si256,
+        __m256i, _mm256_blendv_epi8, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_storeu_si256,
     };
     let n = title.len().min(host.len()).min(old.len());
     let mut first = usize::MAX;
@@ -6016,12 +6016,12 @@ unsafe fn merge_gpu_writes_mut_avx2(
     let mut i = 0;
     while i + 32 <= n {
         // SAFETY: `i + 32 <= n` bounds every slice and unaligned AVX2 loads/stores are valid here.
-        let unchanged = unsafe {
+        let (h, same) = unsafe {
             let h = _mm256_loadu_si256(host.as_ptr().add(i).cast::<__m256i>());
             let o = _mm256_loadu_si256(old.as_ptr().add(i).cast::<__m256i>());
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(h, o)) == -1i32
+            (h, _mm256_cmpeq_epi8(h, o))
         };
-        if unchanged {
+        if _mm256_movemask_epi8(same) == -1i32 {
             // SAFETY: `i + 32 <= n` and `title` does not alias `host` or `old`.
             unsafe {
                 let t = _mm256_loadu_si256(title.as_ptr().add(i).cast::<__m256i>());
@@ -6029,16 +6029,22 @@ unsafe fn merge_gpu_writes_mut_avx2(
                 _mm256_storeu_si256(old.as_mut_ptr().add(i).cast::<__m256i>(), t);
             }
         } else {
-            for k in i..i + 32 {
-                let h = host[k];
-                if h != old[k] && title[k] != h {
-                    title[k] = h;
-                    first = first.min(k);
-                    last = k + 1;
+            // Do not reread changed WC/GPU-upload memory a byte at a time.
+            // Keep CPU bytes where the GPU did not write; GPU bytes win the
+            // same conflicts as the scalar merge. One mask also gives the
+            // exact title dirty span, not just the changed 32-byte block.
+            // SAFETY: all slices' loads/stores stay within `i..i + 32`.
+            unsafe {
+                let t = _mm256_loadu_si256(title.as_ptr().add(i).cast::<__m256i>());
+                let merged = _mm256_blendv_epi8(h, t, same);
+                let dirty = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, t)) as u32);
+                if dirty != 0 {
+                    first = first.min(i + dirty.trailing_zeros() as usize);
+                    last = i + 32 - dirty.leading_zeros() as usize;
+                    _mm256_storeu_si256(title.as_mut_ptr().add(i).cast::<__m256i>(), merged);
                 }
-                let t = title[k];
-                host[k] = t;
-                old[k] = t;
+                _mm256_storeu_si256(host.as_mut_ptr().add(i).cast::<__m256i>(), merged);
+                _mm256_storeu_si256(old.as_mut_ptr().add(i).cast::<__m256i>(), merged);
             }
         }
         i += 32;
