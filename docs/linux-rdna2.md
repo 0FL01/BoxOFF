@@ -55,4 +55,32 @@ record/calibrate a separate external replay only after the startup flow is known
   tests try to parse their own Linux ELF test binary as a PE (`Unknown file magic`);
   they pass on Windows. These test assumptions predate the movie adapter.
 
-Further stack/prewarm/donor decisions are recorded here as checks complete.
+## RDNA2 donor decisions
+
+Compared EpicCrash05/victory-amd-6700xt `31393ec6597564febcc5645ee523d5b6c5d1635b`,
+including `a6ed190e0b16` / `4ecfbb145942` and its RX 6700 XT research log.
+
+| Donor finding | Boxon decision |
+|---|---|
+| Ambient SRV range accepting UAV descriptors (D3D12 error 646) | **Ported** kind-checked table texture selection; never bind the unused t0 range to a placeholder UAV for Radiance/Air. Windows synthetic checks and ambient pipeline creation pass (6 tests). |
+| Hash source left in COPY_DEST (error 538) | Boxon's different `card.rs` path explicitly transitions uploaded sources to NON_PIXEL_SHADER_RESOURCE before hashing, then COMMON. A never-uploaded buffer starts COMMON and is promoted for reads; no donor `host/send.rs` path here. No speculative barrier change. |
+| Glass early depth | Already present: `early_depth`, ForceEarlyDepthStencil, export/depth/stencil/coverage guards. No duplicate patch. |
+| Card steps learning and relay late writes | Donor `host/card_steps.rs` subsystem is absent; Boxon has a different card/snapshot/landing path. Not a drop-in fix. No new relay preset or performance claim without an approved world run. |
+| Raw-twin exact descriptors | Donor reports invalid-call device removal on Windows and driver-pointer descriptors; no undocumented descriptor surgery enabled here. |
+| i64 dword comparison workaround | Donor's evidence concerns AMD's **Windows** D3D12 compiler, not RADV. Deferred rather than changing translation/cache identity without a failing Linux reproduction. |
+| Upload copy queue, allocator/upload pooling, 12 GB caps, pacing | Compare against Boxon's existing card residency/list fences/pooling and frame percentiles, not Windows switch names. Preserve current defaults for the first compatibility experiment. |
+| Write marks from 4ecfbb145942 | Explicitly unfinished in donor, darkens images even in check mode. Not imported. Boxon's own write-mark implementation is not replaced. |
+
+Legendary `778f49bef2905dc8f9175b7dcc8148f7b2044dfe` independently documents
+RX 6700 XT/RADV single-latch translation, modern compiler, empty-library null
+pointer, shader-worker stack and texture recheck issues. Boxon already has
+`single_latches`, native compiler support and null-pointer empty library creation.
+Its measured Windows/other-fork presets are not performance evidence for Boxon.
+
+CaullenOmdahl/boxon-radv-runtime `96eb4b02266ce65e892bf76c59e98e317c54a087`
+and the Wine/vkd3d fork sources describe matching-stack placed-map/view-tree
+optimizations. They are not needed to prove basic mesh support and were **not**
+mixed into the existing Proton 11 Wine/winevulkan. xmem `88c9c29e2414` bind/alias
+and Mesa/vkd3d/Wine patches remain future architectural work, as requested.
+
+Further stack/prewarm/lighting decisions are recorded here as checks complete.

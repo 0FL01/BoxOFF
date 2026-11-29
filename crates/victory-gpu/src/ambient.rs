@@ -55,6 +55,19 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+/// The host table must contain the descriptor kind its root range declares.
+/// EpicCrash05/victory-amd-6700xt's RDNA2 fix (debug-layer error 646): an SRV
+/// range may not borrow a UAV even when both name the same texture.
+pub(crate) fn table_texture(view: &crate::descriptor::View, kind: victory_shader::ResourceType) -> Option<usize> {
+    use crate::descriptor::View;
+    use victory_shader::ResourceType;
+    match (kind, view) {
+        (ResourceType::Srv, View::Shader(r, _))
+        | (ResourceType::Uav, View::Unordered(r, ..)) if *r != 0 => Some(*r),
+        _ => None,
+    }
+}
+
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
@@ -933,7 +946,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         cs_uav_barrier(list7, l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        // Only these variants read t0. The other roles use the UAV image as a
+        // size placeholder, not as an SRV: never bind it to an SRV root range.
+        if matches!(role, Role::Resolve | Role::Miss) {
+            l.SetComputeRootDescriptorTable(1, views.depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells_gpu);
         l.SetComputeRootUnorderedAccessView(4, pass.points_gpu);
@@ -984,6 +1001,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_tables_reject_the_wrong_descriptor_kind() {
+        use crate::descriptor::View;
+        use victory_shader::ResourceType::{Srv, Uav};
+        let srv = View::Shader(17, None);
+        let uav = View::Unordered(17, 0, None);
+        assert_eq!(table_texture(&srv, Srv), Some(17));
+        assert_eq!(table_texture(&uav, Uav), Some(17));
+        assert_eq!(table_texture(&uav, Srv), None);
+        assert_eq!(table_texture(&srv, Uav), None);
+        assert_eq!(table_texture(&View::Shader(0, None), Srv), None);
+        assert_eq!(table_texture(&View::Constant(17, 256), Srv), None);
+    }
 
     #[test]
     fn settings() {

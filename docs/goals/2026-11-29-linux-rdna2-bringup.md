@@ -56,7 +56,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     tests; no wholesale Windows presets, disabled passes passed off as fixes,
     or unsupported claims of visual correctness.
   - Primary evidence: source comparison, scoped patches and package checks.
-  - Status: pending
+  - Status: in_progress
+  - Evidence: RDNA2 donor matrix in docs/linux-rdna2.md; missing ambient
+    descriptor-kind guard ported, ambient Windows tests 6/6 including pipeline
+    construction. Lighting fallback comparison next; no Windows preset imported.
 - R6: Test changed packages, build release and diagnostics, prepare unchanged
   persistent local profile for approval, commit/push increments to origin.
   - Acceptance: build artifacts, test report, Quick Boot parameters, remaining
