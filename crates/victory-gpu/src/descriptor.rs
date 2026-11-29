@@ -169,6 +169,12 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -946,6 +952,20 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
     }
 
     #[cfg(windows)]
+    #[inline]
+    fn is_live(&self, i: u32, generation: u32) -> bool {
+        match generation >> KIND_SHIFT {
+            0 => self.read_state().current.get(i as usize) == Some(&generation),
+            CONSTANT => true,
+            PLACED => self
+                .shapes
+                .get((payload(i, generation) >> PLACED_ADDRESS_BITS) as u32)
+                .is_some(),
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
     fn views_at_batch(&self, entries: &[Option<(u32, u32)>], out: &mut Vec<Option<View>>) {
         out.clear();
         let needs_table = entries
@@ -1110,6 +1130,18 @@ pub(super) fn view_at(i: u32, generation: u32) -> Option<View> {
     VIEWS.view_at(i, generation)
 }
 
+#[cfg(windows)]
+#[inline]
+pub(crate) fn view_at_words(i: u32, generation: u32) -> Option<View> {
+    VIEWS.view_at(i, generation)
+}
+
+#[cfg(windows)]
+#[inline]
+pub(super) fn view_is_live(i: u32, generation: u32) -> bool {
+    VIEWS.is_live(i, generation)
+}
+
 /// Resolves a batch of optional `(view_index, generation)` pairs under a
 /// single lock acquisition when any entry is table-backed, or wait-free when
 /// all entries are inline (`CONSTANT` / `PLACED`), writing into `out`.
@@ -1129,6 +1161,18 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+/// Whether `words` returned by [`record_at`] names an inline constant buffer view.
+#[inline]
+pub(crate) fn is_constant_record(words: [u32; 3]) -> bool {
+    words[2] >> KIND_SHIFT == CONSTANT
+}
+
+/// Decodes an inline constant buffer view directly from [`record_at`] words.
+#[inline]
+pub(crate) fn constant_from_words(words: [u32; 3]) -> View {
+    constant_of(words[1], words[2])
 }
 
 /// Raw `[tag, i, generation]` words recorded at `handle`, if valid (`VIEW_TAG`).
@@ -1244,8 +1288,31 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+        if count > 0 {
+            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let Some(&(_, end, at)) = heaps
+                .iter()
+                .find(|&&(start, end, _)| (start..end).contains(&dst))
+            else {
+                return;
+            };
+            // SAFETY: `SHADER_HEAPS` read lock keeps `heap` alive until `Heap::drop`.
+            let heap = unsafe { &*(at as *const Heap) };
+            if dst + len <= end
+                && let Some(first_idx) = heap.index(dst)
+                && let Some(host) = heap.host.get()
+            {
+                if let Some(host) = host {
+                    for i in 0..count {
+                        host.mirror(first_idx + i, dst + u64::from(i) * step, false);
+                    }
+                }
+                return;
+            }
+            drop(heaps);
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step);
+            }
         }
     }
 }

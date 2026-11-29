@@ -1328,8 +1328,10 @@ impl State {
                 .unwrap_or(u32::MAX),
             _ => 0,
         };
-        let alpha_too =
-            !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alpha_too = *ALPHA_TOO.get_or_init(|| {
+            !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
+        });
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE
                 || (alpha_too && layer == crate::ambient::MISS_ALPHA))
@@ -2216,8 +2218,13 @@ impl State {
             .and_then(|s| s.shader.ambient)
             .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role, &made));
         let twin_ran = crate::twin::any_written() && crate::twin::resolve(list);
-        if twin_ran | lit {
+        if twin_ran {
             self.host_state_lost(list);
+        } else if lit {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.host_const[1].clear();
+            self.host_root_views[1].clear();
         }
     }
 
@@ -2883,43 +2890,43 @@ impl State {
                 let index = first + k;
                 let used = group.entry(k);
                 let is_half = has_half && group.half_records.binary_search(&k).is_ok();
+                let words = crate::descriptor::record_at(table + u64::from(k) * 32);
                 if use_list_views
                     && !is_half
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some((mut listed, maybe_view)) = host.make_listed_with_view(
-                        recording,
-                        words,
-                        index,
-                        used.and_then(|u| {
-                            (u.kind == ResourceType::Srv && use_ready_once)
-                                .then(|| list.epoch())
-                        }),
-                    )
+                    && let Some(words) = words
+                    && !crate::descriptor::is_constant_record(words)
                 {
-                    if let Some(u) = used {
-                        if u.kind == ResourceType::Srv
-                            && use_ready_once
-                            && listed.ready_epoch == list.epoch()
-                        {
-                            // Already ready at this list epoch.
-                        } else if let Some(view) = maybe_view {
-                            readable(list, u, &view);
-                            if u.kind == ResourceType::Srv && use_ready_once {
-                                listed.ready_epoch = list.epoch();
-                                crate::descriptor::host::note_listed(recording, words, listed);
+                    let srv_ep = used.and_then(|u| {
+                        (u.kind == ResourceType::Srv && use_ready_once).then(|| list.epoch())
+                    });
+                    if host
+                        .make_listed_in_place(recording, words, index, srv_ep, srv_ep, |view| {
+                            if let Some(u) = used {
+                                readable(list, u, view);
                             }
-                        }
+                        })
+                        .is_some()
+                    {
+                        continue;
                     }
-                    continue;
                 }
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let decoded = match words {
+                    Some(w) if crate::descriptor::is_constant_record(w) => {
+                        Some(crate::descriptor::constant_from_words(w))
+                    }
+                    Some(w) => crate::descriptor::view_at_words(w[1], w[2]),
+                    None => None,
+                };
+                match decoded {
                     Some(View::Constant(address, size)) => {
                         if crate::port_cbv::on() {
                             if size > 0
                                 && let Some(shadow) = crate::shadow::find(address, u64::from(size))
-                                && host.constant_raw_at(
+                                && host.constant_raw_at_bounds(
                                     index,
                                     &shadow.buffer,
+                                    shadow.base_gpu(),
+                                    shadow.buffer_width(),
                                     shadow.gpu(address),
                                     size,
                                 )
@@ -3776,11 +3783,16 @@ impl State {
                     .filter(|&role| role == crate::ambient::Role::Miss && crate::ambient::on());
                 if has_twin || miss_role.is_some() {
                     unsettle_indirect(list);
-                    let twin_ran = has_twin && crate::twin::resolve(list);
                     let lit = miss_role
                         .is_some_and(|role| self.ambient(list, p, role, &compute_made));
-                    if twin_ran || lit {
+                    let twin_ran = has_twin && crate::twin::resolve(list);
+                    if twin_ran {
                         self.host_state_lost(list);
+                    } else if lit {
+                        self.host_pipeline = 0;
+                        self.host_roots[1] = 0;
+                        self.host_const[1].clear();
+                        self.host_root_views[1].clear();
                     }
                 }
             }

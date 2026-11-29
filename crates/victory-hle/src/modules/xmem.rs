@@ -14,15 +14,16 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
-    VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -109,6 +110,22 @@ pub extern "system" fn XMemVirtualAlloc(
         0 => PAGE_NOACCESS,
         p => p,
     };
+    if !cfg!(test) {
+        if !base.is_null() {
+            if let Some(done) = try_slab_commit(base, size, kind, protect, raw_protect) {
+                return done;
+            }
+        } else if let Some(at) = try_slab_virtual_alloc(size, kind, flags, protect, raw_protect) {
+            tracing::debug!(
+                size,
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                at = format_args!("{at:p}"),
+                "XMemVirtualAlloc (slab)"
+            );
+            return at;
+        }
+    }
     // A reservation of 64 KiB pages takes physical pages later
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
     // shortcut: committing part of such a reservation later would fail
@@ -211,6 +228,9 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        if SLAB_COUNT.load(Ordering::Acquire) != 0 {
+            patch_slab_query(address as usize, &mut info.host);
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -234,13 +254,16 @@ const HEADER: usize = 2 * size_of::<usize>();
 const D3D_ALLOCATOR: u64 = 128;
 /// Graphics blocks from 64 KiB up get a write-watched reservation of their own.
 const WATCHED_FROM: usize = 64 << 10;
+static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SLAB_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WATCHED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// Keep 64-bit slabs at 63 MiB (`< 64 MiB`) so `shadow::run_of` under Wine routes
-/// them into the 2 GiB sparse buffer (`VICTORY_SPARSE_BUFFERS=1`, copy-back safe)
-/// while packing up to 16 MiB `graphics_block`s into shared `AllocationBase`s.
-const SLAB_64_SIZE: usize = 63 * MIB;
+/// Keep 64-bit slabs at 62 MiB (`2 MiB`-aligned and `< 64 MiB`) so `shadow::run_of`
+/// under Wine routes them into the 2 GiB sparse buffer (`VICTORY_SPARSE_BUFFERS=1`,
+/// copy-back safe) while packing both `PAGES_2M` and 64 KiB `XMemVirtualAlloc` /
+/// `graphics_block` allocations up to 16 MiB into shared `AllocationBase`s.
+const SLAB_64_SIZE: usize = 62 * MIB;
 const SLAB_64_MAX_BLOCK: usize = 16 * MIB;
 const SLAB_32_SIZE: usize = 8 * MIB;
 const SLAB_32_MAX_BLOCK: usize = 2 * MIB;
@@ -257,27 +280,33 @@ struct Slab {
 }
 
 impl Slab {
-    fn take(&mut self, aligned_size: usize) -> Option<(usize, bool)> {
-        let found = self
-            .free_by_off
-            .iter()
-            .find(|&(_, &len)| len >= aligned_size)
-            .map(|(&off, &len)| (off, len));
-        if let Some((off, len)) = found {
+    fn take(&mut self, aligned_size: usize, align: usize) -> Option<(usize, bool)> {
+        let found = self.free_by_off.iter().find_map(|(&off, &len)| {
+            let aligned_off = off.next_multiple_of(align);
+            let pad = aligned_off - off;
+            (len >= pad.saturating_add(aligned_size)).then_some((off, len, aligned_off, pad))
+        });
+        if let Some((off, len, aligned_off, pad)) = found {
             self.free_by_off.remove(&off);
-            if len > aligned_size {
-                self.free_by_off
-                    .insert(off + aligned_size, len - aligned_size);
+            if pad > 0 {
+                self.free_by_off.insert(off, pad);
             }
-            self.live.insert(off, aligned_size);
-            return Some((self.base + off, true));
+            let rem = len - pad - aligned_size;
+            if rem > 0 {
+                self.free_by_off.insert(aligned_off + aligned_size, rem);
+            }
+            self.live.insert(aligned_off, aligned_size);
+            return Some((self.base + aligned_off, true));
         }
-        let next = self.bump.checked_add(aligned_size)?;
+        let aligned_off = self.bump.next_multiple_of(align);
+        let next = aligned_off.checked_add(aligned_size)?;
         if next <= self.size {
-            let off = self.bump;
+            if aligned_off > self.bump {
+                self.insert_free(self.bump, aligned_off - self.bump);
+            }
             self.bump = next;
-            self.live.insert(off, aligned_size);
-            return Some((self.base + off, false));
+            self.live.insert(aligned_off, aligned_size);
+            return Some((self.base + aligned_off, false));
         }
         None
     }
@@ -311,9 +340,9 @@ impl SlabPool {
         }
     }
 
-    fn try_alloc(&mut self, aligned_size: usize) -> Option<(usize, bool)> {
+    fn try_alloc(&mut self, aligned_size: usize, align: usize) -> Option<(usize, bool)> {
         for slab in self.slabs.values_mut() {
-            if let Some(hit) = slab.take(aligned_size) {
+            if let Some(hit) = slab.take(aligned_size, align) {
                 return Some(hit);
             }
         }
@@ -346,31 +375,56 @@ impl SlabPool {
 static SLABS_64: Mutex<SlabPool> = Mutex::new(SlabPool::new(2));
 static SLABS_32: Mutex<SlabPool> = Mutex::new(SlabPool::new(1));
 
-fn slab_alloc(
+fn alloc_raw_slab(slab_size: usize, xmem_flags: u64, slab_align: usize) -> *mut c_void {
+    let (lowest, highest) = address_range(xmem_flags);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: slab_align,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: valid local `MEM_ADDRESS_REQUIREMENTS` outliving `VirtualAlloc2`.
+    let base = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            slab_size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    };
+    if !base.is_null() {
+        victory_gpu::title_memory_reserved(base as usize, slab_size, PAGE_READWRITE);
+        victory_gpu::title_memory_remapped(base as usize, slab_size);
+    }
+    base
+}
+
+fn slab_alloc_aligned(
     pool: &Mutex<SlabPool>,
     size: usize,
+    align: usize,
     xmem_flags: u64,
     slab_size: usize,
-) -> Option<*mut c_void> {
-    let aligned_size = size.max(WATCHED_FROM).next_multiple_of(WATCHED_FROM);
+    slab_align: usize,
+) -> Option<(usize, usize)> {
+    let align = align.max(WATCHED_FROM);
+    let aligned_size = size.max(WATCHED_FROM).checked_next_multiple_of(align)?;
     let hit = {
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
-        p.try_alloc(aligned_size)
+        p.try_alloc(aligned_size, align)
     };
     let (addr, recycled) = match hit {
         Some(hit) => hit,
         None => {
-            let base = XMemVirtualAlloc(
-                std::ptr::null_mut(),
-                slab_size,
-                MEM_RESERVE | MEM_COMMIT,
-                xmem_flags,
-                PAGE_READWRITE,
-            );
+            let base = alloc_raw_slab(slab_size, xmem_flags, slab_align);
             if base.is_null() {
                 return None;
             }
-            victory_gpu::title_memory_remapped(base as usize, slab_size);
             let mut slab = Slab {
                 base: base as usize,
                 size: slab_size,
@@ -379,8 +433,9 @@ fn slab_alloc(
                 live: BTreeMap::new(),
             };
             let (addr, recycled) = slab
-                .take(aligned_size)
+                .take(aligned_size, align)
                 .expect("fresh slab must fit aligned_size <= max_block");
+            SLAB_COUNT.fetch_add(1, Ordering::Release);
             let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
             p.slabs.insert(base as usize, slab);
             (addr, recycled)
@@ -391,7 +446,237 @@ fn slab_alloc(
         unsafe { std::ptr::write_bytes(addr as *mut u8, 0, aligned_size) };
         victory_gpu::ask_once_wrote(addr, aligned_size);
     }
+    Some((addr, aligned_size))
+}
+
+fn slab_alloc(
+    pool: &Mutex<SlabPool>,
+    size: usize,
+    xmem_flags: u64,
+    slab_size: usize,
+    slab_align: usize,
+) -> Option<*mut c_void> {
+    let (addr, aligned_size) =
+        slab_alloc_aligned(pool, size, WATCHED_FROM, xmem_flags, slab_size, slab_align)?;
+    victory_gpu::title_memory_protection(addr, aligned_size, PAGE_READWRITE);
     Some(addr as *mut c_void)
+}
+
+fn try_slab_virtual_alloc(
+    size: usize,
+    kind: u32,
+    flags: u64,
+    host_protect: u32,
+    raw_protect: u32,
+) -> Option<*mut c_void> {
+    if size < WATCHED_FROM || host_protect != PAGE_READWRITE {
+        return None;
+    }
+    let clean_kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    if clean_kind != (MEM_RESERVE | MEM_COMMIT) {
+        return None;
+    }
+    let pages_2m = (kind & (PAGES_2M | PAGES_64K_BIT)) == PAGES_2M;
+    let align = if pages_2m { 2 * MIB } else { WATCHED_FROM };
+    let aligned_size = size.checked_next_multiple_of(align)?;
+    if flags & ADDRESS_32BIT == 0 {
+        if aligned_size > SLAB_64_MAX_BLOCK {
+            return None;
+        }
+        let (addr, actual) =
+            slab_alloc_aligned(&SLABS_64, size, align, GRAPHICS, SLAB_64_SIZE, 2 * MIB)?;
+        victory_gpu::title_memory_protection(addr, actual, raw_protect);
+        Some(addr as *mut c_void)
+    } else {
+        if pages_2m || aligned_size > SLAB_32_MAX_BLOCK {
+            return None;
+        }
+        let (addr, actual) = slab_alloc_aligned(
+            &SLABS_32,
+            size,
+            WATCHED_FROM,
+            GRAPHICS | ADDRESS_32BIT,
+            SLAB_32_SIZE,
+            WATCHED_FROM,
+        )?;
+        victory_gpu::title_memory_protection(addr, actual, raw_protect);
+        Some(addr as *mut c_void)
+    }
+}
+
+fn try_slab_commit(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    host_protect: u32,
+    raw_protect: u32,
+) -> Option<*mut c_void> {
+    if SLAB_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let addr = base as usize;
+    if addr == 0 || (addr >> 40) != 0 {
+        return None;
+    }
+    let pool = if addr >= (1 << 32) {
+        &SLABS_64
+    } else {
+        &SLABS_32
+    };
+    let in_live = {
+        let p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((&sbase, slab)) = p.slabs.range(..=addr).next_back() else {
+            return None;
+        };
+        let off = addr - sbase;
+        if off >= slab.size {
+            return None;
+        }
+        slab.live
+            .range(..=off)
+            .next_back()
+            .is_some_and(|(&loff, &llen)| size > 0 && off.saturating_add(size) <= loff + llen)
+    };
+    let clean_kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    if !in_live || clean_kind != MEM_COMMIT || host_protect != PAGE_READWRITE {
+        // SAFETY: thread-local Win32 error code.
+        unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+        return Some(std::ptr::null_mut());
+    }
+    let lo = addr & !0xfff;
+    let hi = addr.saturating_add(size).next_multiple_of(4096);
+    victory_gpu::title_memory_protection(lo, hi - lo, raw_protect);
+    victory_gpu::ask_once_wrote(lo, hi - lo);
+    Some(base)
+}
+
+/// Intercepts `VirtualFree` for addresses inside `SLABS_64` / `SLABS_32`.
+/// Returns `None` if `address` is outside all slabs (caller forwards to OS `VirtualFree`).
+pub(crate) fn try_virtual_slab_free(
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> Option<i32> {
+    if SLAB_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let addr = address as usize;
+    if addr == 0 || (addr >> 40) != 0 {
+        return None;
+    }
+    let pool = if addr >= (1 << 32) {
+        &SLABS_64
+    } else {
+        &SLABS_32
+    };
+    enum Action {
+        Release { base: usize, len: usize },
+        Decommit { lo: usize, hi: usize },
+        Invalid,
+    }
+    let action = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((&base, slab)) = p.slabs.range_mut(..=addr).next_back() else {
+            return None;
+        };
+        let off = addr - base;
+        if off >= slab.size {
+            return None;
+        }
+        if free_type == MEM_RELEASE {
+            if size != 0 {
+                Action::Invalid
+            } else if let Some(len) = slab.live.remove(&off) {
+                Action::Release { base, len }
+            } else {
+                Action::Invalid
+            }
+        } else if free_type == MEM_DECOMMIT {
+            let ok = size > 0
+                && slab
+                    .live
+                    .range(..=off)
+                    .next_back()
+                    .is_some_and(|(&loff, &llen)| off.saturating_add(size) <= loff + llen);
+            if ok {
+                let lo = addr & !0xfff;
+                let hi = addr.saturating_add(size).next_multiple_of(4096);
+                Action::Decommit { lo, hi }
+            } else {
+                Action::Invalid
+            }
+        } else {
+            Action::Invalid
+        }
+    };
+    match action {
+        Action::Release { base, len } => {
+            victory_gpu::title_memory_protection(addr, len, PAGE_READWRITE);
+            victory_gpu::title_memory_recycled(addr, len);
+            let release_base = {
+                let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+                p.finish_free(base, addr - base, len)
+            };
+            if let Some(base) = release_base {
+                SLAB_COUNT.fetch_sub(1, Ordering::Release);
+                // SAFETY: entire slab has zero live sub-allocations and is owned by us.
+                unsafe { victory_gpu::release_title_allocation(base as *mut c_void) };
+            }
+            Some(1)
+        }
+        Action::Decommit { lo, hi } => {
+            // SAFETY: `[lo, hi)` is inside a live RW sub-allocation of our slab.
+            unsafe { std::ptr::write_bytes(lo as *mut u8, 0, hi - lo) };
+            victory_gpu::title_memory_protection(lo, hi - lo, PAGE_READWRITE);
+            victory_gpu::title_memory_recycled(lo, hi - lo);
+            Some(1)
+        }
+        Action::Invalid => {
+            // SAFETY: thread-local Win32 error code.
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+            Some(0)
+        }
+    }
+}
+
+fn patch_slab_query(addr: usize, mbi: &mut MEMORY_BASIC_INFORMATION) {
+    if addr == 0 || (addr >> 40) != 0 {
+        return;
+    }
+    let pool = if addr >= (1 << 32) {
+        &SLABS_64
+    } else {
+        &SLABS_32
+    };
+    let p = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&base, slab)) = p.slabs.range(..=addr).next_back() else {
+        return;
+    };
+    let off = addr - base;
+    if off >= slab.size {
+        return;
+    }
+    let page_base = addr & !0xfff;
+    mbi.BaseAddress = page_base as *mut c_void;
+    if let Some((&loff, &llen)) = slab.live.range(..=off).next_back()
+        && off < loff + llen
+    {
+        mbi.AllocationBase = (base + loff) as *mut c_void;
+        mbi.RegionSize = (base + loff + llen) - page_base;
+        mbi.State = MEM_COMMIT;
+    } else {
+        let next_live = slab
+            .live
+            .range(off + 1..)
+            .next()
+            .map_or(slab.size, |(&lo, _)| lo);
+        mbi.AllocationBase = std::ptr::null_mut();
+        mbi.AllocationProtect = 0;
+        mbi.Protect = PAGE_NOACCESS;
+        mbi.RegionSize = (base + next_live) - page_base;
+        mbi.State = MEM_FREE;
+        mbi.Type = 0;
+    }
 }
 
 fn slab_free_in(pool: &Mutex<SlabPool>, addr: usize) -> bool {
@@ -402,12 +687,14 @@ fn slab_free_in(pool: &Mutex<SlabPool>, addr: usize) -> bool {
     let Some((base, len)) = removed else {
         return false;
     };
+    victory_gpu::title_memory_protection(addr, len, PAGE_READWRITE);
     victory_gpu::title_memory_recycled(addr, len);
     let release_base = {
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
         p.finish_free(base, addr - base, len)
     };
     if let Some(base) = release_base {
+        SLAB_COUNT.fetch_sub(1, Ordering::Release);
         // SAFETY: entire slab has zero live sub-allocations and is owned by us.
         unsafe { victory_gpu::release_title_allocation(base as *mut c_void) };
     }
@@ -423,7 +710,7 @@ fn graphics_block(size: usize, attributes: u64) -> Option<*mut c_void> {
         return None;
     }
     if size <= SLAB_64_MAX_BLOCK
-        && let Some(at) = slab_alloc(&SLABS_64, size, GRAPHICS, SLAB_64_SIZE)
+        && let Some(at) = slab_alloc(&SLABS_64, size, GRAPHICS, SLAB_64_SIZE, 2 * MIB)
     {
         return Some(at);
     }
@@ -438,10 +725,13 @@ fn graphics_block(size: usize, attributes: u64) -> Option<*mut c_void> {
         return None;
     }
     victory_gpu::title_memory_remapped(at as usize, size);
-    WATCHED
+    let inserted = WATCHED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(at as usize);
+    if inserted {
+        WATCHED_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     Some(at)
 }
 
@@ -515,7 +805,13 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
         if size <= SLAB_32_MAX_BLOCK
             && align <= WATCHED_FROM
-            && let Some(at) = slab_alloc(&SLABS_32, size, GRAPHICS | ADDRESS_32BIT, SLAB_32_SIZE)
+            && let Some(at) = slab_alloc(
+                &SLABS_32,
+                size,
+                GRAPHICS | ADDRESS_32BIT,
+                SLAB_32_SIZE,
+                WATCHED_FROM,
+            )
         {
             return at;
         }
@@ -565,16 +861,30 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
-        if slab_free_in(&SLABS_64, address as usize) || slab_free_in(&SLABS_32, address as usize) {
-            return;
-        }
-        let watched = WATCHED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(address as usize));
-        if attributes & ALLOC_32BIT != 0 || watched {
-            victory_gpu::release_title_allocation(address);
-            return;
+        let addr = address as usize;
+        if addr & (WATCHED_FROM - 1) == 0 {
+            if (1 << 32..1 << 40).contains(&addr) && slab_free_in(&SLABS_64, addr) {
+                return;
+            }
+            if addr < (1 << 32) && slab_free_in(&SLABS_32, addr) {
+                return;
+            }
+            let watched = (1 << 32..1 << 40).contains(&addr)
+                && WATCHED_COUNT.load(Ordering::Acquire) != 0
+                && {
+                    let removed = WATCHED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&addr);
+                    if removed {
+                        WATCHED_COUNT.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    removed
+                };
+            if attributes & ALLOC_32BIT != 0 || watched {
+                victory_gpu::release_title_allocation(address);
+                return;
+            }
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
@@ -996,14 +1306,50 @@ struct Physical {
     free: Vec<usize>,
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
+    /// Reverse index for non-whole views: `(section_ptr, slice_index)` -> view VA bases.
+    view_pages: HashMap<(usize, usize), Vec<usize>>,
     /// Reservations that take physical pages: start, length.
     reservations: Vec<(usize, usize)>,
     /// Of them, those shown whole by one view: start, length, the section.
     whole: Vec<(usize, usize, Arc<Section>)>,
+    /// Cached `slice.index -> page_number` table per `whole` section (`section_ptr`).
+    whole_owners: HashMap<usize, Vec<usize>>,
     /// Pages with a place in such a view.
     bound: std::collections::HashSet<usize>,
     /// Exact single-placeholder ranges left by [`unmap`] that need no `split_at` before remapping.
     placeholders: std::collections::HashSet<(usize, usize)>,
+}
+
+impl Physical {
+    fn insert_view(&mut self, base: usize, len: usize, slice: Slice) {
+        let sec = Arc::as_ptr(&slice.section) as usize;
+        let pages = len / PAGE;
+        for k in 0..pages {
+            self.view_pages
+                .entry((sec, slice.index + k))
+                .or_default()
+                .push(base + k * PAGE);
+        }
+        self.views.insert(base, (len, slice));
+    }
+
+    fn remove_view(&mut self, base: usize) -> Option<(usize, Slice)> {
+        let (len, slice) = self.views.remove(&base)?;
+        let sec = Arc::as_ptr(&slice.section) as usize;
+        for k in 0..len / PAGE {
+            let key = (sec, slice.index + k);
+            if let Some(addrs) = self.view_pages.get_mut(&key) {
+                let target = base + k * PAGE;
+                if let Some(pos) = addrs.iter().position(|&a| a == target) {
+                    addrs.swap_remove(pos);
+                }
+                if addrs.is_empty() {
+                    self.view_pages.remove(&key);
+                }
+            }
+        }
+        Some((len, slice))
+    }
 }
 
 fn drop_overlapping_placeholders(
@@ -1382,11 +1728,26 @@ fn shown_runs(runs: &[(Slice, usize)]) -> Vec<(usize, usize)> {
     let mut shown = Vec::new();
     for (slice, n) in runs {
         let (from, to) = (slice.index, slice.index + n);
-        for (&base, (size, view)) in &physical.views {
-            let (first, last) = (view.index, view.index + size / PAGE);
-            if first < to && from < last && Arc::ptr_eq(&view.section, &slice.section) {
-                let (a, b) = (from.max(first), to.min(last));
-                shown.push((base + (a - first) * PAGE, (b - a) * PAGE));
+        for &(base, size, ref whole_sec) in &physical.whole {
+            if Arc::ptr_eq(whole_sec, &slice.section) && physical.views.contains_key(&base) {
+                let last = size / PAGE;
+                if 0 < to && from < last {
+                    let (a, b) = (from, to.min(last));
+                    shown.push((base + a * PAGE, (b - a) * PAGE));
+                }
+            }
+        }
+        let sec = Arc::as_ptr(&slice.section) as usize;
+        for idx in from..to {
+            if let Some(addrs) = physical.view_pages.get(&(sec, idx)) {
+                for &at in addrs {
+                    match shown.last_mut() {
+                        Some((prev_at, prev_len)) if *prev_at + *prev_len == at => {
+                            *prev_len += PAGE;
+                        }
+                        _ => shown.push((at, PAGE)),
+                    }
+                }
             }
         }
     }
@@ -1585,6 +1946,51 @@ fn apply_changed_slices(physical: &mut Physical, base: usize, slices: &[Slice]) 
     None
 }
 
+fn map_pages_locked(
+    physical: &mut Physical,
+    base: usize,
+    n: usize,
+    pages: *const usize,
+) -> *mut c_void {
+    if pages.is_null() {
+        unmap(physical, base, n * PAGE);
+        return base as *mut c_void;
+    }
+    // SAFETY: the title passes `n` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    if map_whole(physical, base, pages) {
+        return base as *mut c_void;
+    }
+    if n == 1 {
+        let Some(slice) = physical.pages.get(&pages[0]).cloned() else {
+            tracing::warn!(page = pages[0], "XMemMapPhysicalPages: unknown page");
+            return std::ptr::null_mut();
+        };
+        if apply_changed_slices(physical, base, std::slice::from_ref(&slice)).is_some() {
+            return std::ptr::null_mut();
+        }
+        return base as *mut c_void;
+    }
+    let mut slices = Vec::with_capacity(n);
+    for &page in pages {
+        let Some(slice) = physical.pages.get(&page).cloned() else {
+            tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+            if !slices.is_empty() {
+                unmap(physical, base, slices.len() * PAGE);
+            }
+            return std::ptr::null_mut();
+        };
+        slices.push(slice);
+    }
+    if let Some(failed_at) = apply_changed_slices(physical, base, &slices) {
+        if failed_at > 0 {
+            unmap(physical, base, failed_at * PAGE);
+        }
+        return std::ptr::null_mut();
+    }
+    base as *mut c_void
+}
+
 /// Maps `n` pages at `address`, replacing any existing mapping in that range;
 /// null `pages` unmaps. Returns `address`, or null if a page is unknown or the
 /// host fails, leaving the range unmapped after rolling back any runs mapped
@@ -1600,35 +2006,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     if !pages.is_null() && victory_gpu::port_placed::on() {
         victory_gpu::port_placed::warm();
     }
-    let base = address as usize;
     let mut physical = physical();
-    if pages.is_null() {
-        unmap(&mut physical, base, n * PAGE);
-        return address;
-    }
-    // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-    if map_whole(&mut physical, base, pages) {
-        return address;
-    }
-    let mut slices = Vec::with_capacity(n);
-    for &page in pages {
-        let Some(slice) = physical.pages.get(&page).cloned() else {
-            tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
-            if !slices.is_empty() {
-                unmap(&mut physical, base, slices.len() * PAGE);
-            }
-            return std::ptr::null_mut();
-        };
-        slices.push(slice);
-    }
-    if let Some(failed_at) = apply_changed_slices(&mut physical, base, &slices) {
-        if failed_at > 0 {
-            unmap(&mut physical, base, failed_at * PAGE);
-        }
-        return std::ptr::null_mut();
-    }
-    address
+    map_pages_locked(&mut physical, address as usize, n, pages)
 }
 
 /// Reservations in this size range are eligible to be mapped whole.
@@ -1709,19 +2088,27 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
             (at, len, first.section.clone())
         }
     };
-    let mut owners: HashMap<usize, usize> = physical
-        .pages
-        .iter()
-        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
-        .map(|(&p, s)| (s.index, p))
-        .collect();
+    let sec_key = Arc::as_ptr(&section) as usize;
+    if !physical.whole_owners.contains_key(&sec_key) {
+        let mut table = vec![0usize; section.size / PAGE];
+        for (&p, s) in &physical.pages {
+            if Arc::ptr_eq(&s.section, &section) && s.index < table.len() {
+                table[s.index] = p;
+            }
+        }
+        physical.whole_owners.insert(sec_key, table);
+    }
     for (k, page) in pages.iter().enumerate() {
         let wanted = (base - at) / PAGE + k;
         let Some(slice) = physical.pages.get(page).cloned() else {
             return false;
         };
         let same = Arc::ptr_eq(&slice.section, &section);
-        let owner = owners.get(&wanted).copied();
+        let owner = physical
+            .whole_owners
+            .get(&sec_key)
+            .and_then(|t| t.get(wanted).copied())
+            .filter(|&o| o != 0 && physical.pages.contains_key(&o));
         let taken = owner.is_some_and(|o| o != *page && physical.bound.contains(&o));
         if !same || slice.index != wanted && (taken || physical.bound.contains(page)) {
             // shortcut: shown as it is; the title sees other bytes than it
@@ -1731,12 +2118,20 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
         }
         if slice.index != wanted {
             if let Some(owner) = owner {
-                owners.insert(slice.index, owner);
+                if let Some(t) = physical.whole_owners.get_mut(&sec_key)
+                    && slice.index < t.len()
+                {
+                    t[slice.index] = owner;
+                }
                 if let Some(s) = physical.pages.get_mut(&owner) {
                     s.index = slice.index;
                 }
             }
-            owners.insert(wanted, *page);
+            if let Some(t) = physical.whole_owners.get_mut(&sec_key)
+                && wanted < t.len()
+            {
+                t[wanted] = *page;
+            }
             if let Some(s) = physical.pages.get_mut(page) {
                 s.index = wanted;
             }
@@ -1866,6 +2261,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    if !pages.is_null() && n > 0 && victory_gpu::port_placed::on() {
+        victory_gpu::port_placed::warm();
+    }
+    let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -1878,7 +2277,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if map_pages_locked(&mut physical, address as usize, 1, page).is_null() {
             return 0;
         }
     }
@@ -1940,7 +2339,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             return false;
         }
         victory_gpu::title_memory_remapped(base, len);
-        physical.views.insert(base, (len, slice));
+        physical.insert_view(base, len, slice);
         return true;
     }
     let end = base + len;
@@ -1984,7 +2383,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     for (at, len, part) in made {
         // New contents, read-write: the GPU side's copies no longer guard it.
         victory_gpu::title_memory_remapped(at, len);
-        physical.views.insert(at, (len, part));
+        physical.insert_view(at, len, part);
     }
     true
 }
@@ -2145,7 +2544,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let Some((size, slice)) = physical.remove_view(at) else {
             continue;
         };
         victory_gpu::title_memory_remapped(at, size);
@@ -2374,6 +2773,39 @@ mod tests {
             );
             XMemFreeDefault(q, attributes);
         }
+    }
+
+    #[test]
+    fn virtual_slab_alloc_free_and_query_roundtrip() {
+        let a = try_slab_virtual_alloc(
+            WATCHED_FROM,
+            MEM_RESERVE | MEM_COMMIT | PAGES_64K,
+            GRAPHICS,
+            PAGE_READWRITE,
+            PAGE_READWRITE,
+        )
+        .expect("64K slab block");
+        let b = try_slab_virtual_alloc(
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT | PAGES_2M,
+            GRAPHICS,
+            PAGE_READWRITE,
+            PAGE_READWRITE,
+        )
+        .expect("2M-aligned slab block");
+        assert_eq!(b as usize % (2 * MIB), 0);
+        assert!((b as usize) >= (1 << 32) && (b as usize) + 4 * MIB <= (1 << 40));
+        let qa = query(a);
+        assert_eq!(qa.host.State, MEM_COMMIT);
+        assert_eq!(qa.host.AllocationBase, a);
+        assert_eq!(qa.host.RegionSize, WATCHED_FROM);
+        let qb = query(b);
+        assert_eq!(qb.host.State, MEM_COMMIT);
+        assert_eq!(qb.host.AllocationBase, b);
+        assert_eq!(qb.host.RegionSize, 4 * MIB);
+        assert_eq!(try_virtual_slab_free(a, 0, MEM_RELEASE), Some(1));
+        assert_eq!(query(a).host.State, MEM_FREE);
+        assert_eq!(try_virtual_slab_free(b, 0, MEM_RELEASE), Some(1));
     }
 
     #[test]

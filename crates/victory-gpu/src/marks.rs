@@ -146,6 +146,21 @@ pub(crate) fn is_page_marked(page_addr: usize) -> bool {
     is_marked_in(m, page_addr)
 }
 
+/// Base pointer to the 524,288 `u32` GPU write-mark words when enabled and
+/// initialized (`None` if disabled/uninitialized — callers treat all pages as marked).
+#[inline]
+pub(crate) fn words_ptr() -> Option<*const u32> {
+    enabled().then(init).flatten().map(|m| m.data as *const u32)
+}
+
+#[inline]
+pub(crate) unsafe fn is_word_bit_set(words: *const u32, page_addr: usize) -> (bool, u32) {
+    let (word_idx, bit) = word_and_bit(page_addr);
+    // SAFETY: caller passes `words` from `words_ptr()` with `word_idx < WORDS`.
+    let word = unsafe { words.add(word_idx).read_volatile() };
+    ((word & bit) != 0, word_idx as u32)
+}
+
 /// Records `word_idx` values observed set during `copy_back` / `sparse_back`
 /// so [`clear_pending`] zeroes them once all GPU work has drained.
 pub(crate) fn note_dirty_words(words: &[u32]) {

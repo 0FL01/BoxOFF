@@ -105,6 +105,7 @@ pub(crate) fn any_active() -> bool {
 
 /// Card buffers with pending CPU→VRAM uploads (`dirty_up`).
 static DIRTY_CARDS: Mutex<Vec<Weak<CardState>>> = Mutex::new(Vec::new());
+static HAS_DIRTY_CARDS: AtomicBool = AtomicBool::new(false);
 
 /// Whether VRAM card buffers are enabled (`VICTORY_CARD_BUFFERS=0` disables).
 pub(crate) fn enabled() -> bool {
@@ -396,6 +397,7 @@ impl CardState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Arc::downgrade(self));
+            HAS_DIRTY_CARDS.store(true, Ordering::Release);
         }
     }
 
@@ -522,6 +524,7 @@ pub(crate) struct CardPlan {
     total_pieces: u32,
     out_base: u32,
     pub(crate) skipped_compare: bool,
+    reserved_differs: bool,
     before_cmd: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     after_cmd: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     send_buf: Option<SendBuffer>,
@@ -546,6 +549,13 @@ impl CardPlan {
 
     pub(crate) fn has_before(&self) -> bool {
         self.before_cmd.is_some()
+    }
+
+    pub(crate) fn needs_done(&self) -> bool {
+        self.reserved_differs
+            || self.before_cmd.is_some()
+            || self.after_cmd.is_some()
+            || self.send_buf.is_some()
     }
 
     pub(crate) fn finish_pending(&self) {
@@ -722,9 +732,11 @@ impl CardEngine {
         if let Some(buf) = plan.send_buf.take() {
             give_back_send_buffer(buf);
         }
-        self.out = self.out.saturating_sub(1);
-        if !crate::host::relay() || self.out == 0 {
-            self.taken = 0;
+        if plan.reserved_differs {
+            self.out = self.out.saturating_sub(1);
+            if !crate::host::relay() || self.out == 0 {
+                self.taken = 0;
+            }
         }
     }
 
@@ -828,9 +840,24 @@ impl CardEngine {
         writes: &[(Arc<crate::shadow::Shadow>, usize, usize)],
         relay: Option<(u64, u64)>,
     ) -> (Option<ID3D12CommandList>, CardPlan) {
+        if writes.is_empty() && !HAS_DIRTY_CARDS.load(Ordering::Acquire) {
+            return (
+                None,
+                CardPlan {
+                    entries: Vec::new(),
+                    total_pieces: 0,
+                    out_base: 0,
+                    skipped_compare: false,
+                    reserved_differs: false,
+                    before_cmd: None,
+                    after_cmd: None,
+                    send_buf: None,
+                },
+            );
+        }
         // 1. Drain all card shadows with pending CPU -> VRAM uploads.
         let mut dirty_cards: Vec<(Arc<CardState>, Vec<(usize, usize)>)> = Vec::new();
-        {
+        if HAS_DIRTY_CARDS.swap(false, Ordering::AcqRel) {
             let mut q = DIRTY_CARDS.lock().unwrap_or_else(|e| e.into_inner());
             for weak in q.drain(..) {
                 if let Some(card) = weak.upgrade() {
@@ -889,17 +916,19 @@ impl CardEngine {
             total_pieces += entry.runs.iter().map(|&(_, c)| c).sum::<u32>();
         }
         let mut skipped_compare = false;
+        let mut reserved_differs = false;
         if total_pieces > 0 {
             let needed_bytes = u64::from(out_base + total_pieces) * 4;
             if needed_bytes <= self.differs_rb.2 || (self.out == 0 && self.ensure_differs_capacity(host, needed_bytes)) {
                 if relay.is_some() {
                     self.taken = out_base + total_pieces;
                 }
+                self.out += 1;
+                reserved_differs = true;
             } else {
                 skipped_compare = true;
             }
         }
-        self.out += 1;
 
         // Also check which dirty-uploaded shadows already have hashes (so we
         // re-hash their newly uploaded pieces after CopyBufferRegion).
@@ -928,6 +957,7 @@ impl CardEngine {
             total_pieces,
             out_base,
             skipped_compare,
+            reserved_differs,
             before_cmd: None,
             after_cmd: None,
             send_buf: None,

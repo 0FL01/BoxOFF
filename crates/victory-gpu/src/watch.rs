@@ -249,12 +249,23 @@ fn journal_record_and_read_marked(
 ) -> Vec<(usize, u64)> {
     let track_sub = kernel_sub && dirty4k();
     let clear_sub = !kernel_sub && dirty4k();
+    if pages.is_empty() {
+        return if first < last {
+            journal_read_range_marked(first, last, marks)
+        } else {
+            Vec::new()
+        };
+    }
     let single = if first < last {
         let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
         let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
         (s0 == s1 && pages.iter().all(|&(p, _)| (p >> JOURNAL_PAGE_STRIPE_SHIFT) == s0)).then_some(s0)
     } else {
-        None
+        let s0 = pages[0].0 >> JOURNAL_PAGE_STRIPE_SHIFT;
+        pages
+            .iter()
+            .all(|&(p, _)| (p >> JOURNAL_PAGE_STRIPE_SHIFT) == s0)
+            .then_some(s0)
     };
     if let Some(s0) = single {
         let shard = s0 & (JOURNAL_SHARDS - 1);
@@ -271,7 +282,9 @@ fn journal_record_and_read_marked(
                     prevs.push((page, before, mask));
                 }
             }
-            j.extend_noted(first, last, marks, &mut out);
+            if first < last {
+                j.extend_noted(first, last, marks, &mut out);
+            }
         };
         if track_sub && !prevs.is_empty() {
             let mut sub = SUB_JOURNALS[shard]
@@ -328,7 +341,11 @@ fn journal_record_and_read_marked(
             }
         }
     }
-    journal_read_range_marked(first, last, marks)
+    if first < last {
+        journal_read_range_marked(first, last, marks)
+    } else {
+        Vec::new()
+    }
 }
 
 fn record_sub_entry(
@@ -788,15 +805,16 @@ fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
 
 fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usize, usize)> {
     let mut clips: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(byte_spans.len());
-    let mut last_ww: Option<(usize, usize)> = None;
+    let mut recent_ww: [(usize, usize); 4] = [(0, 0); 4];
+    let mut recent_ww_next = 0usize;
     let mut last_view: Option<(usize, usize)> = None;
     for &(start, end) in byte_spans {
         if start >= end {
             continue;
         }
-        if let Some((alo, ahi)) = last_ww
-            && start >= alo
-            && end <= ahi
+        if let Some(&(alo, ahi)) = recent_ww
+            .iter()
+            .find(|&&(alo, ahi)| ahi > alo && start >= alo && end <= ahi)
         {
             clips.push((alo, ahi, start, end));
             continue;
@@ -814,7 +832,8 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
         let before = clips.len();
         resolve_private_clips(start, end, &mut clips);
         if clips.len() == before + 1 && clips[before].2 == start && clips[before].3 == end {
-            last_ww = Some((clips[before].0, clips[before].1));
+            recent_ww[recent_ww_next] = (clips[before].0, clips[before].1);
+            recent_ww_next = (recent_ww_next + 1) & 3;
         }
     }
     if clips.is_empty() {
@@ -1824,8 +1843,15 @@ impl Bits {
     }
 
     fn clear_range(&self, first: usize, last: usize) {
-        for block in first..last {
-            self.clear(block);
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            if let Some(piece) = self.piece(word) {
+                piece[word % BITS_WORDS].fetch_and(!mask, Ordering::SeqCst);
+            }
+            block = until;
         }
     }
 

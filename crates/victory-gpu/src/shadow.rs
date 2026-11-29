@@ -36,6 +36,7 @@ pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
+    buffer_width: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -473,6 +474,137 @@ unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> boo
     changed
 }
 
+#[inline]
+fn push_dword_byte_range(
+    out: &mut Vec<(usize, usize)>,
+    at: usize,
+    len: usize,
+    b_lo: usize,
+    b_hi: usize,
+) {
+    let lo = ((at + b_lo) & !3).max(at) - at;
+    let hi = ((at + b_hi + 3) & !3).min(at + len) - at;
+    match out.last_mut() {
+        Some((a, l)) if lo <= *a + *l => *l = (*l).max(hi - *a),
+        _ => out.push((lo, hi - lo)),
+    }
+}
+
+fn merge_piece_runs(
+    at: usize,
+    now: &[u8],
+    held: &mut [u8],
+    title: &mut [u8],
+    out: &mut Vec<(usize, usize)>,
+) -> bool {
+    out.clear();
+    let len = now.len().min(held.len()).min(title.len());
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2_merge() {
+        // SAFETY: `use_avx2_merge()` verified runtime AVX2 support.
+        unsafe {
+            merge_piece_avx2_runs(
+                at,
+                &now[..len],
+                &mut held[..len],
+                &mut title[..len],
+                out,
+            );
+        }
+        return !out.is_empty();
+    }
+    let mut i = 0;
+    while i < len {
+        let n = now[i];
+        if n != held[i] {
+            held[i] = n;
+            if title[i] != n {
+                title[i] = n;
+                push_dword_byte_range(out, at, len, i, i + 1);
+            }
+        }
+        i += 1;
+    }
+    !out.is_empty()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2_runs(
+    at: usize,
+    now: &[u8],
+    held: &mut [u8],
+    title: &mut [u8],
+    out: &mut Vec<(usize, usize)>,
+) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_blendv_epi8, _mm256_castsi256_ps, _mm256_cmpeq_epi8, _mm256_cmpeq_epi32,
+        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_movemask_ps, _mm256_storeu_si256,
+    };
+    let len = now.len();
+    let aligned4 = (at & 3) == 0;
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` bounds unaligned 32-byte loads/stores on disjoint slices.
+        unsafe {
+            let n = _mm256_loadu_si256(now.as_ptr().add(i).cast::<__m256i>());
+            let h = _mm256_loadu_si256(held.as_ptr().add(i).cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi8(n, h);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                let t = _mm256_loadu_si256(title.as_ptr().add(i).cast::<__m256i>());
+                let merged = _mm256_blendv_epi8(n, t, eq);
+                let mut emitted = false;
+                if aligned4 {
+                    let mut diff_dwords =
+                        (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(merged, t))))
+                            & 0xff;
+                    if diff_dwords != 0 {
+                        emitted = true;
+                        while diff_dwords != 0 {
+                            let d = diff_dwords.trailing_zeros() as usize;
+                            let run = (diff_dwords >> d).trailing_ones() as usize;
+                            let lo = i + d * 4;
+                            let hi = lo + run * 4;
+                            match out.last_mut() {
+                                Some((a, l)) if lo <= *a + *l => *l = hi - *a,
+                                _ => out.push((lo, hi - lo)),
+                            }
+                            diff_dwords &= !((((1u16 << run) - 1) << d) as i32);
+                        }
+                    }
+                } else {
+                    let mut diff = (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, t))) as u32;
+                    if diff != 0 {
+                        emitted = true;
+                        while diff != 0 {
+                            let b = diff.trailing_zeros() as usize;
+                            let run = (diff >> b).trailing_ones() as usize;
+                            push_dword_byte_range(out, at, len, i + b, i + b + run);
+                            diff &= !(((1u64 << run) - 1) << b) as u32;
+                        }
+                    }
+                }
+                if emitted {
+                    _mm256_storeu_si256(title.as_mut_ptr().add(i).cast::<__m256i>(), merged);
+                }
+                _mm256_storeu_si256(held.as_mut_ptr().add(i).cast::<__m256i>(), n);
+            }
+        }
+        i += 32;
+    }
+    while i < len {
+        let n = now[i];
+        if n != held[i] {
+            held[i] = n;
+            if title[i] != n {
+                title[i] = n;
+                push_dword_byte_range(out, at, len, i, i + 1);
+            }
+        }
+        i += 1;
+    }
+}
+
 /// `[from, to)` without `skip`, in order.
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -565,6 +697,45 @@ fn put_changed_runs(at: usize, was: &[u8], merged: &[u8], mode: u8) -> usize {
     written
 }
 
+fn put_changed_runs_pre(
+    at: usize,
+    merged: &[u8],
+    runs: &mut Vec<(usize, usize)>,
+    mode: u8,
+) -> usize {
+    if runs.is_empty() {
+        return 0;
+    }
+    if mode != 1 && crate::watch::write_beside_runs(at, merged, runs) {
+        return runs.iter().map(|&(_, n)| n).sum();
+    }
+    if runs.len() > 64 {
+        let mut w = 0usize;
+        for r in 0..runs.len() {
+            let (lo, n) = runs[r];
+            if w > 0 && lo <= runs[w - 1].0 + runs[w - 1].1 + 32 {
+                runs[w - 1].1 = (runs[w - 1].1).max((lo + n) - runs[w - 1].0);
+            } else {
+                runs[w] = (lo, n);
+                w += 1;
+            }
+        }
+        runs.truncate(w);
+    }
+    let mut written = 0usize;
+    for &(from, n) in runs.iter() {
+        let dst = at + from;
+        if mode == 1 || !crate::watch::write_beside(dst, &merged[from..from + n]) {
+            if mode != 1 {
+                crate::watch::open_for_sync_write(dst, n);
+            }
+            crate::host::write_mapped(dst as *mut u8, merged[from..].as_ptr(), n);
+        }
+        written += n;
+    }
+    written
+}
+
 pub(crate) enum RelayPieces {
     Flat(Vec<(usize, usize)>),
     Sparse(Vec<(usize, usize, usize)>),
@@ -579,6 +750,12 @@ impl Shadow {
     /// The host GPU virtual address at offset `0` of this buffer copy.
     pub(crate) fn base_gpu(&self) -> u64 {
         self.gpu
+    }
+
+    /// Width in bytes of `self.buffer` (`GetDesc().Width`).
+    #[inline]
+    pub(crate) fn buffer_width(&self) -> u64 {
+        self.buffer_width
     }
 
     /// The host GPU address of a title address inside the buffer.
@@ -629,13 +806,13 @@ impl Shadow {
 
     /// The range [`Shadow::refresh`] would bring up to date, for callers that
     /// collect several buffers and defer them under one lock.
-    pub(crate) fn refresh_params(self: &Arc<Self>, address: u64, len: u64) -> Option<(usize, usize)> {
+    pub(crate) fn refresh_params(&self, address: u64, len: u64) -> Option<(usize, usize)> {
         if self.direct.is_some() {
             return None;
         }
         Some((
             address as usize,
-            len.min(self.start + self.len - address) as usize,
+            len.min((self.start + self.len).saturating_sub(address)) as usize,
         ))
     }
 
@@ -657,6 +834,7 @@ impl Shadow {
             buffer,
             data,
             gpu,
+            buffer_width: bytes,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
@@ -1202,9 +1380,12 @@ impl Shadow {
         }
         if let Some((root, s)) = self.sparse_root() {
             let start = root.start as usize;
-            let filter_marks = crate::marks::filter_copy_back();
+            let marks_ptr = (!cfg!(test) && crate::marks::filter_copy_back())
+                .then(crate::marks::words_ptr)
+                .flatten();
             let mut dirty_words = Vec::new();
-            let mut seen = crate::fx::Set::default();
+            let need_seen = ranges.windows(2).any(|w| w[0].1 > w[1].0);
+            let mut seen = need_seen.then(crate::fx::Set::default);
             let before = s.before.lock().unwrap_or_else(|e| e.into_inner());
             if before.is_empty() {
                 return RelayPieces::Sparse(Vec::new());
@@ -1215,16 +1396,19 @@ impl Shadow {
                 let mut at = from;
                 while at < to {
                     let n = (PAGE - at % PAGE).min(to - at);
-                    if !seen.insert((at, n)) {
+                    if let Some(s_set) = seen.as_mut()
+                        && !s_set.insert((at, n))
+                    {
                         at += n;
                         continue;
                     }
-                    if filter_marks {
-                        if !crate::marks::is_page_marked(at) {
+                    if let Some(mptr) = marks_ptr {
+                        // SAFETY: `mptr` points to the 524,288-word persistent bitmap.
+                        let (marked, w) = unsafe { crate::marks::is_word_bit_set(mptr, at) };
+                        if !marked {
                             at += n;
                             continue;
                         }
-                        let w = crate::marks::word_index(at);
                         if dirty_words.last().copied() != Some(w) {
                             dirty_words.push(w);
                         }
@@ -1265,9 +1449,12 @@ impl Shadow {
             return RelayPieces::Sparse(pieces);
         }
         let start = self.start as usize;
-        let filter_marks = crate::marks::filter_copy_back();
+        let marks_ptr = (!cfg!(test) && crate::marks::filter_copy_back())
+            .then(crate::marks::words_ptr)
+            .flatten();
         let mut dirty_words = Vec::new();
-        let mut seen = crate::fx::Set::default();
+        let need_seen = ranges.windows(2).any(|w| w[0].1 > w[1].0);
+        let mut seen = need_seen.then(crate::fx::Set::default);
         let mut pieces = Vec::new();
         let before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let segments = &before.segments;
@@ -1293,11 +1480,15 @@ impl Shadow {
                     continue;
                 }
                 let n = (PAGE - (start + at) % PAGE).min(to - at).min(seg_end - at);
-                if (!filter_marks || crate::marks::is_page_marked(start + at))
-                    && seen.insert((at, n))
+                let w_opt = marks_ptr.and_then(|mptr| {
+                    // SAFETY: `mptr` points to the 524,288-word persistent bitmap.
+                    let (marked, w) = unsafe { crate::marks::is_word_bit_set(mptr, start + at) };
+                    marked.then_some(w)
+                });
+                if (marks_ptr.is_none() || w_opt.is_some())
+                    && seen.as_mut().is_none_or(|s_set| s_set.insert((at, n)))
                 {
-                    if filter_marks {
-                        let w = crate::marks::word_index(start + at);
+                    if let Some(w) = w_opt {
                         if dirty_words.last().copied() != Some(w) {
                             dirty_words.push(w);
                         }
@@ -1353,8 +1544,7 @@ impl Shadow {
             now_buf.resize(PAGE, 0);
             let mut title_buf = pooled(PAGE);
             title_buf.resize(PAGE, 0);
-            let mut was_buf = pooled(PAGE);
-            was_buf.resize(PAGE, 0);
+            let mut runs: Vec<(usize, usize)> = Vec::new();
 
             for &(at, n) in pieces {
                 if n == 0 || n > PAGE {
@@ -1381,14 +1571,9 @@ impl Shadow {
                         let title_addr = start + cur;
                         let title_slice = &mut title_buf[..sub_n];
                         if crate::host::read_into(title_addr as *const u8, title_slice) {
-                            was_buf[..sub_n].copy_from_slice(title_slice);
-                            if merge_piece(now_sub, held, title_slice) {
-                                written += put_changed_runs(
-                                    title_addr,
-                                    &was_buf[..sub_n],
-                                    title_slice,
-                                    mode,
-                                );
+                            if merge_piece_runs(title_addr, now_sub, held, title_slice, &mut runs) {
+                                written +=
+                                    put_changed_runs_pre(title_addr, title_slice, &mut runs, mode);
                             }
                             if sub_n == PAGE && title_addr % PAGE == 0 {
                                 synced.push(title_addr / PAGE);
@@ -1405,7 +1590,6 @@ impl Shadow {
             }
             give_back(now_buf);
             give_back(title_buf);
-            give_back(was_buf);
         }
         if !synced.is_empty() && min_addr < max_addr {
             self.stamp_synced_pages(&synced, min_addr / PAGE, max_addr.div_ceil(PAGE), false);
@@ -1444,8 +1628,7 @@ impl Shadow {
                     now_buf.resize(PAGE, 0);
                     let mut title_buf = pooled(PAGE);
                     title_buf.resize(PAGE, 0);
-                    let mut was_buf = pooled(PAGE);
-                    was_buf.resize(PAGE, 0);
+                    let mut runs: Vec<(usize, usize)> = Vec::new();
                     let mut local_synced = Vec::new();
                     for &(at, data, n, old_ptr) in chunk {
                         // SAFETY: live tile view & snapshot slice exclusively indexed per tile.
@@ -1466,10 +1649,9 @@ impl Shadow {
                         if !crate::host::read_into(at as *const u8, title_slice) {
                             continue;
                         }
-                        was_buf[..n].copy_from_slice(title_slice);
-                        if merge_piece(now_sub, held, title_slice) {
+                        if merge_piece_runs(at, now_sub, held, title_slice, &mut runs) {
                             written.fetch_add(
-                                put_changed_runs(at, &was_buf[..n], title_slice, mode),
+                                put_changed_runs_pre(at, title_slice, &mut runs, mode),
                                 Ordering::Relaxed,
                             );
                         }
@@ -1485,7 +1667,6 @@ impl Shadow {
                     }
                     give_back(now_buf);
                     give_back(title_buf);
-                    give_back(was_buf);
                 });
             }
         }
@@ -2144,9 +2325,13 @@ impl Shadow {
             return 0;
         }
         if clamped.len() <= 1 {
+            let (from, to) = clamped[0];
+            return self.update_free(from, to, lazy);
+        }
+        if guarded_epochs {
             return clamped
                 .iter()
-                .map(|&(from, to)| self.update_lazily(from, to - from, lazy))
+                .map(|&(from, to)| self.update_free(from, to, lazy))
                 .sum();
         }
         if !self.page_epochs.is_empty() {
@@ -2168,8 +2353,6 @@ impl Shadow {
                                 (ep & PAGE_EPOCH_MASK) != 0
                                     && (ep & PAGE_EPOCH_MASK) == live
                                     && page_in_ahead(p)
-                            } else if guarded_epochs {
-                                ep != 0 && ep == live
                             } else {
                                 false
                             }
@@ -2200,13 +2383,9 @@ impl Shadow {
                 clamped = dirty_only;
             }
         }
-        if guarded_epochs {
-            return clamped
-                .iter()
-                .map(|&(from, to)| self.update_free(from, to, lazy))
-                .sum();
-        }
         let mut copied = 0usize;
+        let mut pre_buf: Vec<u64> = Vec::new();
+        let mut marks: Vec<(usize, u64)> = Vec::new();
         let mut i = 0;
         while i < clamped.len() {
             let c_start = clamped[i].0;
@@ -2224,16 +2403,15 @@ impl Shadow {
             }
             if j - i == 1 {
                 let (from, to) = clamped[i];
-                copied += self.update_lazily(from, to - from, lazy);
+                copied += self.update_free(from, to, lazy);
             } else {
                 let skip = cold_skip();
-                let mut marks = Vec::new();
+                marks.clear();
                 let (cp0, cp1) = (c_start / PAGE, (c_end - 1) / PAGE);
-                let pre: Vec<u64> = if !self.page_epochs.is_empty() {
-                    (cp0..=cp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect()
-                } else {
-                    Vec::new()
-                };
+                pre_buf.clear();
+                if !self.page_epochs.is_empty() {
+                    pre_buf.extend((cp0..=cp1).map(|p| crate::watch::block_epoch(p * PAGE)));
+                }
                 if let Some((now, written)) =
                     crate::watch::writes_marked(c_start, c_end, false, skip.then_some(&mut marks))
                 {
@@ -2259,7 +2437,7 @@ impl Shadow {
                             marks,
                         );
                         copied += n;
-                        if !pre.is_empty() {
+                        if !pre_buf.is_empty() {
                             let lo_p = from / PAGE;
                             let hi_p = (to - 1) / PAGE;
                             let off = lo_p - cp0;
@@ -2268,7 +2446,7 @@ impl Shadow {
                                 to,
                                 lo_p,
                                 hi_p,
-                                &pre[off..=hi_p - cp0],
+                                &pre_buf[off..=hi_p - cp0],
                                 PAGE_FLAG_WW,
                             );
                         }
@@ -2281,7 +2459,7 @@ impl Shadow {
                     }
                 } else {
                     for &(from, to) in &clamped[i..j] {
-                        copied += self.update_lazily(from, to - from, lazy);
+                        copied += self.update_free(from, to, lazy);
                     }
                 }
             }
@@ -2625,11 +2803,13 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let skip = cold_skip();
         let mut marks = Vec::new();
+        let mut pre: Vec<u64> = Vec::new();
         while let Some((rp0, rp1)) = ww_runs.pop() {
             let rs = (rp0 * PAGE).max(from);
             let re = ((rp1 + 1) * PAGE).min(to);
             marks.clear();
-            let pre: Vec<u64> = (rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect();
+            pre.clear();
+            pre.extend((rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)));
             if let Some((now, written)) =
                 crate::watch::writes_marked(rs, re, false, skip.then_some(&mut marks))
             {
@@ -2693,8 +2873,11 @@ impl Shadow {
                 checked_bytes += re - rs;
             }
             marks.clear();
-            let pre: Vec<u64> = (rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)).collect();
-            let private_ahead = crate::watch::ahead_covers(rs, re).is_some();
+            pre.clear();
+            pre.extend((rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)));
+            let may_be_private =
+                (rp0..=rp1).any(|p| self.page_epochs[p - base].load(Ordering::Relaxed) == 0);
+            let private_ahead = may_be_private && crate::watch::ahead_covers(rs, re).is_some();
             if !private_ahead
                 && let Some((now, written)) =
                     crate::watch::writes_guarded_marked(rs, re, skip.then_some(&mut marks))
@@ -3237,12 +3420,13 @@ fn placed(
     let buffer = buffer?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} in place"));
     // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let (gpu, buffer_width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
     Some(Shadow {
         id: next_id(),
         buffer,
         data: start as *mut u8,
         gpu,
+        buffer_width,
         start,
         len,
         copied: Mutex::default(),
@@ -3412,12 +3596,14 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
         {
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} placed"));
             // SAFETY: `buffer` is a live D3D12 resource.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let (gpu, buffer_width) =
+                unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
             let window = Arc::new(Shadow {
                 id: next_id(),
                 buffer,
                 data: start as *mut u8,
                 gpu,
+                buffer_width,
                 start,
                 len,
                 copied: Mutex::default(),
@@ -4410,31 +4596,48 @@ pub(crate) fn sweep(frame: u64) {
 fn unmap_tiles(buffer: &ID3D12Resource, tiles: impl Iterator<Item = u32>) {
     use windows::Win32::Graphics::Direct3D12::*;
     let Some(host) = host() else { return };
-    let _order = host.lock_queue_order();
-    for at in tiles {
-        let coordinate = D3D12_TILED_RESOURCE_COORDINATE {
-            X: at,
-            ..Default::default()
-        };
-        let region = D3D12_TILE_REGION_SIZE {
-            NumTiles: 1,
-            ..Default::default()
-        };
-        // SAFETY: a live sparse buffer, a tile inside it.
-        unsafe {
-            host.queue().UpdateTileMappings(
-                buffer,
-                1,
-                Some(&coordinate),
-                Some(&region),
-                None,
-                1,
-                Some(&D3D12_TILE_RANGE_FLAG_NULL),
-                None,
-                Some(&1),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
+    let mut list: Vec<u32> = tiles.collect();
+    if list.is_empty() {
+        return;
+    }
+    list.sort_unstable();
+    list.dedup();
+    let mut coords = Vec::with_capacity(list.len());
+    let mut regions = Vec::with_capacity(list.len());
+    let mut i = 0usize;
+    while i < list.len() {
+        let at0 = list[i];
+        let mut run = 1u32;
+        while i + (run as usize) < list.len() && list[i + (run as usize)] == at0 + run {
+            run += 1;
         }
+        coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+            X: at0,
+            ..Default::default()
+        });
+        regions.push(D3D12_TILE_REGION_SIZE {
+            NumTiles: run,
+            ..Default::default()
+        });
+        i += run as usize;
+    }
+    let flags = vec![D3D12_TILE_RANGE_FLAG_NULL; coords.len()];
+    let counts: Vec<u32> = regions.iter().map(|r| r.NumTiles).collect();
+    let _order = host.lock_queue_order();
+    // SAFETY: a live sparse buffer, coalesced null tile runs inside it.
+    unsafe {
+        host.queue().UpdateTileMappings(
+            buffer,
+            coords.len() as u32,
+            Some(coords.as_ptr()),
+            Some(regions.as_ptr()),
+            None,
+            counts.len() as u32,
+            Some(flags.as_ptr()),
+            None,
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
     }
 }
 
@@ -4526,11 +4729,14 @@ fn sparse_buffer(start: u64, len: u64, of: Option<Arc<Shadow>>) -> Option<Shadow
         gpu = format_args!("{gpu:#x}"),
         "sparse copies of title memory"
     );
+    // SAFETY: `buffer` is a live D3D12 resource.
+    let buffer_width = unsafe { buffer.GetDesc() }.Width;
     Some(Shadow {
         id: next_id(),
         buffer,
         data: std::ptr::null_mut(),
         gpu,
+        buffer_width,
         start,
         len,
         copied: Mutex::new(if of.is_some() { Vec::new() } else { vec![0; (len / PAGE as u64) as usize] }),
@@ -4800,6 +5006,89 @@ impl Shadow {
         Some((tile.data, tile.vram))
     }
 
+    fn map_missing_tiles(
+        &self,
+        s: &Sparse,
+        missing: &[(usize, usize)],
+        out: &mut Vec<(usize, usize, usize, bool)>,
+    ) {
+        if missing.len() <= 1 {
+            for &(at, n) in missing {
+                if let Some((data, vram)) = self.tile(s, at) {
+                    out.push((at, data + at % PAGE, n, vram));
+                }
+            }
+            return;
+        }
+        let start = self.start as usize;
+        let vram_on = vram_tiles_limit_mb() > 0;
+        let mut unique: Vec<u32> = missing
+            .iter()
+            .map(|&(at, _)| ((at - start) / PAGE) as u32)
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let completed = host().map_or(0, crate::host::Host::completed_fence);
+        let mut allocs: Vec<(u32, Tile)> = Vec::with_capacity(unique.len());
+        let mut need_new: Vec<(u32, bool)> = Vec::new();
+        {
+            let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+            for &tile_idx in &unique {
+                let want_vram = vram_on && !s.is_l0_pinned(tile_idx);
+                if let Ok(t) = try_pop_existing_tile(&mut pool, completed, want_vram) {
+                    allocs.push((tile_idx, t));
+                } else {
+                    need_new.push((tile_idx, want_vram));
+                }
+            }
+        }
+        for (tile_idx, want_vram) in need_new {
+            if let Some(t) = new_tile(want_vram) {
+                allocs.push((tile_idx, t));
+            }
+        }
+        let frame = crate::queue::presented();
+        let mut mapped: Vec<(u32, Tile)> = Vec::with_capacity(allocs.len());
+        let mut retired = Vec::new();
+        {
+            let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, mut tile) in allocs {
+                if tiles.contains_key(&idx) {
+                    retired.push(tile);
+                    continue;
+                }
+                tile.used = frame;
+                tiles.insert(idx, tile);
+                mapped.push((idx, tile));
+            }
+            for &(at, n) in missing {
+                let idx = ((at - start) / PAGE) as u32;
+                if let Some(t) = tiles.get_mut(&idx) {
+                    t.used = frame;
+                    out.push((at, t.data + at % PAGE, n, t.vram));
+                }
+            }
+        }
+        if !retired.is_empty() {
+            drop(RetiredTiles {
+                fence: 0,
+                tiles: retired,
+            });
+        }
+        if !mapped.is_empty() {
+            map_tiles(&self.buffer, &mapped);
+            for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                let shift = ((alias.start - self.start) / PAGE as u64) as u32;
+                let alias_tiles: Vec<(u32, Tile)> = mapped
+                    .iter()
+                    .filter(|&&(at, _)| at >= shift)
+                    .map(|&(at, t)| (at - shift, t))
+                    .collect();
+                map_tiles(&alias.buffer, &alias_tiles);
+            }
+        }
+    }
+
     /// Demotes any existing `L1` VRAM tiles in `[from, to)` to cached `L0` RAM
     /// before CPU snapshot/copy-back reads them.
     fn demote_vram_tiles(&self, s: &Sparse, from: usize, to: usize) {
@@ -4976,10 +5265,8 @@ impl Shadow {
                 }
             }
         }
-        for (at, n) in missing {
-            if let Some((data, vram)) = self.tile(s, at) {
-                views.push((at, data + at % PAGE, n, vram));
-            }
+        if !missing.is_empty() {
+            self.map_missing_tiles(s, &missing, &mut views);
         }
         views
     }
@@ -5673,8 +5960,28 @@ impl Default for ReachingSlot {
     }
 }
 
+const IN_BUFFER_SLOTS: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct InBufferSlot {
+    start: u64,
+    end: u64,
+    generation: u64,
+}
+
 thread_local! {
     static FIND_CACHE: RefCell<FindCache> = RefCell::new(FindCache::default());
+    static IN_BUFFER_CACHE: RefCell<([InBufferSlot; IN_BUFFER_SLOTS], usize)> =
+        const {
+            RefCell::new((
+                [InBufferSlot {
+                    start: 0,
+                    end: 0,
+                    generation: u64::MAX,
+                }; IN_BUFFER_SLOTS],
+                0,
+            ))
+        };
     static REACHING_CACHE: RefCell<Box<[ReachingSlot]>> = RefCell::new(
         std::iter::repeat_with(ReachingSlot::default)
             .take(REACHING_CACHE_LEN)
@@ -5730,15 +6037,33 @@ pub(crate) fn in_buffer(address: u64, len: u64) -> bool {
     };
     if lookup_cache() {
         let generation = buffer_generation();
-        let key = (address, len.max(1));
-        let hit = FIND_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            cache.generation == generation
-                && cache.map.get(&key).and_then(Weak::upgrade).is_some()
+        let hit = IN_BUFFER_CACHE.with(|cache| {
+            let (slots, _) = &*cache.borrow();
+            slots
+                .iter()
+                .any(|s| s.generation == generation && s.start <= address && end <= s.end)
         });
         if hit && buffer_generation() == generation {
             return true;
         }
+        let found = buffers_read()
+            .containing(address, end)
+            .map(|(&(s, _), e)| (s, e.end));
+        let Some((entry_start, entry_end)) = found else {
+            return false;
+        };
+        if buffer_generation() == generation {
+            IN_BUFFER_CACHE.with(|cache| {
+                let (slots, next) = &mut *cache.borrow_mut();
+                slots[*next] = InBufferSlot {
+                    start: entry_start,
+                    end: entry_end,
+                    generation,
+                };
+                *next = (*next + 1) & (IN_BUFFER_SLOTS - 1);
+            });
+        }
+        return true;
     }
     buffers_read().containing(address, end).is_some()
 }

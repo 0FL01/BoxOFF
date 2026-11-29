@@ -19,7 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -55,12 +56,20 @@ struct Heap {
     created: bool,
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
 });
+
+fn heap_read() -> RwLockReadGuard<'static, Heap> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_write() -> RwLockWriteGuard<'static, Heap> {
+    HEAP.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -103,7 +112,7 @@ impl Heap {
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -118,7 +127,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
@@ -139,7 +148,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -155,7 +164,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -166,7 +175,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -176,7 +185,7 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     (offset + len <= heap.blocks[&host].size)
@@ -321,6 +330,7 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    pcm_scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -353,6 +363,7 @@ struct Takes {
 /// for one voice never waits for others to decode (the title sends them
 /// from its time-critical mixer thread).
 struct Slot {
+    active: AtomicBool,
     /// `Some` while enabled. The decoding thread holds it for one block at
     /// a time (the frames that block needs); enabling and disabling take
     /// it too.
@@ -367,6 +378,7 @@ struct Slot {
 impl Slot {
     fn new() -> Slot {
         Slot {
+            active: AtomicBool::new(false),
             voice: Mutex::new(None),
             ring: Mutex::new(Takes::default()),
         }
@@ -437,16 +449,19 @@ impl Xma {
         let slot = &self.voices[index as usize];
         let mut voice = lock(&slot.voice);
         context.set_field(2, 26, 6, 0);
-        tracing::debug!(
-            index,
-            words = ?(0..10).map(|w| format!("{:08x}", context.get(w))).collect::<Vec<_>>(),
-            "XMA voice enabled"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                index,
+                words = ?(0..10).map(|w| format!("{:08x}", context.get(w))).collect::<Vec<_>>(),
+                "XMA voice enabled"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
         *voice = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            pcm_scratch: Vec::with_capacity(xma::FRAME_SAMPLES * 2),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -459,6 +474,7 @@ impl Xma {
             },
         });
         *lock(&slot.ring) = Takes::default();
+        slot.active.store(true, Ordering::Release);
         drop(voice);
         wake_decoder();
     }
@@ -469,6 +485,7 @@ impl Xma {
         };
         let slot = &self.voices[index as usize];
         let mut voice = lock(&slot.voice);
+        slot.active.store(false, Ordering::Release);
         let Some(voice) = voice.take() else {
             return;
         };
@@ -518,8 +535,11 @@ impl Xma {
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
-            if let Some(context) = self.context(index) {
-                active += u32::from(pump(context, &self.voices[index as usize]));
+            let slot = &self.voices[index as usize];
+            if slot.active.load(Ordering::Acquire)
+                && let Some(context) = self.context(index)
+            {
+                active += u32::from(pump(context, slot));
             }
         }
         let took = start.elapsed();
@@ -639,9 +659,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.pcm_scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.pcm_scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -661,16 +681,16 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     if loops > 0 && ends_loop {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.pcm_scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
         }
     }
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.pcm_scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.pcm_scratch[skip..]);
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
@@ -909,30 +929,40 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64
+        && (SEEN.load(Ordering::Relaxed) & (1 << command)) == 0
+        && (SEEN.fetch_or(1 << command, Ordering::Relaxed) & (1 << command)) == 0
+    {
         tracing::info!(command, "first coprocessor command of this kind");
     }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
-    match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
-        LOAD_FLOWGRAPH => {
-            let flowgraph = word(1).unwrap_or(0);
-            state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+    if !xma_command(command, word) {
+        let mut state = state(this);
+        match command {
+            REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
+            UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+            LOAD_FLOWGRAPH => {
+                let flowgraph = word(1).unwrap_or(0);
+                state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            }
+            // shortcut: context updates and the other SHAPE units' commands are
+            // acknowledged but not carried out; add them when a title sends
+            // them (each kind is logged once above).
+            _ => {}
         }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
-    }
-    if id != 0 {
+        if id != 0 {
+            let mut done = [0u8; 16];
+            done[..4].copy_from_slice(&command.to_le_bytes());
+            done[4..12].copy_from_slice(&id.to_le_bytes());
+            done[12..].copy_from_slice(&state.frame().to_le_bytes());
+            state.post(COMMAND_COMPLETED, &done);
+        }
+    } else if id != 0 {
+        let mut state = state(this);
         let mut done = [0u8; 16];
         done[..4].copy_from_slice(&command.to_le_bytes());
         done[4..12].copy_from_slice(&id.to_le_bytes());
@@ -1045,7 +1075,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            heap_read()
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)

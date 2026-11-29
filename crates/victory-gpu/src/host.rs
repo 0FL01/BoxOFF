@@ -129,8 +129,8 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
-static PREP_STAGE_US: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static PREP_STAGE_US: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 struct Flight {
     number: u64,
@@ -1332,6 +1332,7 @@ pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
+    pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -2032,6 +2033,7 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list6: list.cast().ok(),
+                list7: list.cast().ok(),
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
                 list,
                 deferred: Mutex::default(),
@@ -2713,9 +2715,11 @@ impl Host {
                     }
                 }
                 relay_wait(WHY_MOST, |l| l.lists < late_most());
-                if self.card_engine().is_some_and(|e| {
-                    e.lock().unwrap_or_else(|e| e.into_inner()).results_low()
-                }) {
+                if crate::card::any_active()
+                    && self.card_engine().is_some_and(|e| {
+                        e.lock().unwrap_or_else(|e| e.into_inner()).results_low()
+                    })
+                {
                     relay_wait(WHY_MOST, |l| l.line.is_empty() && !l.settling);
                 }
             }
@@ -3204,6 +3208,7 @@ impl Host {
         drop(order_guard.take());
         let _ = &firsts;
         if async_signalled {
+            PREP_STAGE_US[5].fetch_add(prepared.elapsed().as_micros() as u64, Ordering::Relaxed);
             let deferred_card = if let Some(plan) = card_plan {
                 if card_after_ran || plan.has_before() {
                     Some(plan)
@@ -3213,7 +3218,9 @@ impl Host {
                     } else {
                         plan.finish_pending();
                     }
-                    if let Some(engine_lock) = self.card_engine() {
+                    if plan.needs_done()
+                        && let Some(engine_lock) = self.card_engine()
+                    {
                         engine_lock
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -8233,7 +8240,7 @@ impl Meter {
                 );
             }
             {
-                let [p_ask, p_uw, p_dp, p_bl, p_card] = [0, 1, 2, 3, 4].map(|i| {
+                let [p_ask, p_uw, p_dp, p_bl, p_card, p_exec] = [0, 1, 2, 3, 4, 5].map(|i| {
                     PREP_STAGE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / beside_frames
                 });
                 let uav_emit = crate::list::UAV_BARRIERS[0].swap(0, Ordering::Relaxed);
@@ -8241,7 +8248,7 @@ impl Meter {
                 let run_open = crate::indirect::GATHER_RUN_STATS[0].swap(0, Ordering::Relaxed);
                 let run_join = crate::indirect::GATHER_RUN_STATS[1].swap(0, Ordering::Relaxed);
                 tracing::info!(
-                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms; uav barriers: {uav_emit} emitted, {uav_skip} elided ({:.1}/f); gather runs: {run_open} ({:.1}/f) +{run_join} joined",
+                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms, exec {p_exec:.1} ms; uav barriers: {uav_emit} emitted, {uav_skip} elided ({:.1}/f); gather runs: {run_open} ({:.1}/f) +{run_join} joined",
                     uav_skip as f64 / beside_frames,
                     run_open as f64 / beside_frames,
                 );

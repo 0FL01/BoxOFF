@@ -202,6 +202,57 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+struct RectBuf {
+    resource: ID3D12Resource,
+    gpu: u64,
+    cap: u64,
+}
+// SAFETY: free-threaded D3D12 DEFAULT resource owned exclusively while pooled or on one list.
+unsafe impl Send for RectBuf {}
+
+static RECT_POOL: std::sync::Mutex<Vec<RectBuf>> = std::sync::Mutex::new(Vec::new());
+
+struct ReturnRectBuf(Option<RectBuf>);
+impl Drop for ReturnRectBuf {
+    fn drop(&mut self) {
+        let Some(buf) = self.0.take() else { return };
+        let mut pool = RECT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let total: u64 = pool.iter().map(|b| b.cap).sum();
+        if pool.len() < 64 && total + buf.cap <= (64 << 20) {
+            pool.push(buf);
+        }
+    }
+}
+
+fn take_rect_buf(
+    list: &HostList,
+    host: &Host,
+    size: u64,
+    label: &str,
+) -> Option<(ID3D12Resource, u64)> {
+    let max_cap = (size.saturating_mul(2)).max(64 << 10);
+    let found = {
+        let mut pool = RECT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .position(|b| b.cap >= size && b.cap <= max_cap)
+            .map(|i| pool.swap_remove(i))
+    };
+    let buf = match found {
+        Some(b) => b,
+        None => {
+            let cap = size.next_multiple_of(64 << 10);
+            let resource = host.uav_buffer(cap)?;
+            crate::host::name(&resource, || format!("{label} {cap:#x}"));
+            // SAFETY: live D3D12 buffer.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            RectBuf { resource, gpu, cap }
+        }
+    };
+    let out = (buf.resource.clone(), buf.gpu);
+    list.keep_until_run(Box::new(ReturnRectBuf(Some(buf))));
+    Some(out)
+}
+
 /// Runs the shader in `mode` over `count` items, reading host address
 /// `from` and writing `to`.
 fn run(list: &HostList, e: &Expand, constants: &[u32; 16], from: u64, to: u64, count: u32) {
@@ -243,11 +294,7 @@ pub(crate) fn vertices(
     }
     let size = u64::from(rects) * 6 * u64::from(stride);
     let size32 = u32::try_from(size).ok()?;
-    let (buffer, _) = host.shared_buffer(size)?;
-    crate::host::name(&buffer, || format!("rectangles {size:#x}"));
-    list.keep(&buffer);
-    // SAFETY: a live buffer.
-    let to = unsafe { buffer.GetGPUVirtualAddress() };
+    let (buffer, to) = take_rect_buf(list, host, size, "rectangles")?;
     let mut constants = [0u32; 16];
     constants[..4].copy_from_slice(&[0, stride, rects, elements.len() as u32]);
     for (i, &(offset, format)) in elements.iter().enumerate() {
@@ -282,11 +329,7 @@ pub(crate) fn records(
         return None;
     }
     let size = u64::from(stride) * u64::from(records);
-    let (buffer, _) = host.shared_buffer(size)?;
-    crate::host::name(&buffer, || format!("rectangle records {size:#x}"));
-    list.keep(&buffer);
-    // SAFETY: a live buffer.
-    let to = unsafe { buffer.GetGPUVirtualAddress() };
+    let (buffer, to) = take_rect_buf(list, host, size, "rectangle records")?;
     // SAFETY: an open list and live buffers.
     unsafe {
         list.list.ResourceBarrier(&[transition(

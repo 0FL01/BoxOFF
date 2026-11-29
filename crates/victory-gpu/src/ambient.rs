@@ -46,7 +46,7 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -592,8 +592,12 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    #[allow(dead_code)]
     cells: ID3D12Resource,
+    cells_gpu: u64,
+    #[allow(dead_code)]
     points: ID3D12Resource,
+    points_gpu: u64,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -668,6 +672,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let cells = made(CELL_BYTES)?;
+    let points = made(POINT_BYTES)?;
+    // SAFETY: live device-local buffers.
+    let (cells_gpu, points_gpu) =
+        unsafe { (cells.GetGPUVirtualAddress(), points.GetGPUVirtualAddress()) };
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
@@ -677,8 +686,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
-        cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        cells,
+        cells_gpu,
+        points,
+        points_gpu,
     })
 }
 
@@ -872,16 +883,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 5 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
-        }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.load(Ordering::Relaxed) < 5 && SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+        tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
     }
-    list.keep(&pass.cells);
-    list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 12];
@@ -902,27 +907,26 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         .map(|(ptr, wr)| (rad_gen, ptr, wr, views.depth_size));
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
-    // these views need; buffers the list keeps.
+    // these views need; `'static` buffers in `PASS` outlive the process.
     unsafe {
-        use windows::core::Interface;
-        let list7 = l.cast::<ID3D12GraphicsCommandList7>().ok();
-        cs_uav_barrier(list7.as_ref(), l);
+        let list7 = list.list7.as_ref();
+        cs_uav_barrier(list7, l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, pass.cells_gpu);
+        l.SetComputeRootUnorderedAccessView(4, pass.points_gpu);
         let run_cs = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            cs_uav_barrier(list7.as_ref(), l);
+            cs_uav_barrier(list7, l);
         };
         let run_last = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             global_uav_barrier(
-                list7.as_ref(),
+                list7,
                 l,
                 D3D12_BARRIER_SYNC_ALL_SHADING,
                 D3D12_BARRIER_SYNC_ALL_SHADING,

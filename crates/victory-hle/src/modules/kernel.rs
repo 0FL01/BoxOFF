@@ -523,6 +523,9 @@ mod host {
         use windows_sys::Win32::System::Memory::{
             MEM_DECOMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
         };
+        if let Some(done) = crate::modules::xmem::try_virtual_slab_free(address, size, free_type) {
+            return done;
+        }
         let addr = address as usize;
         if addr != 0 && (addr >> 40) == 0 && (free_type & (MEM_DECOMMIT | MEM_RELEASE)) != 0 {
             let mut span = size;

@@ -79,7 +79,7 @@ pub(crate) fn skip_no_back(address: usize, len: usize, carded: bool, watched: bo
     let Some(end_byte) = address.checked_add(len - 1) else {
         return false;
     };
-    if kind(address) != Kind::WriteCombined || kind(end_byte) != Kind::WriteCombined {
+    if !both_write_combined(address, end_byte) {
         return false;
     }
     if len < no_back_min() {
@@ -219,12 +219,21 @@ fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind
     map.insert(from, (to, kind));
 }
 
-pub(crate) fn kind(address: usize) -> Kind {
-    let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+fn kind_in(map: &BTreeMap<usize, (usize, Kind)>, address: usize) -> Kind {
     match map.range(..=address).next_back() {
         Some((_, &(end, k))) if address < end => k,
         _ => Kind::Unknown,
     }
+}
+
+fn both_write_combined(a: usize, b: usize) -> bool {
+    let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+    kind_in(&map, a) == Kind::WriteCombined && kind_in(&map, b) == Kind::WriteCombined
+}
+
+pub(crate) fn kind(address: usize) -> Kind {
+    let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+    kind_in(&map, address)
 }
 
 pub(crate) fn take(frames: f64) -> Option<[f64; 9]> {

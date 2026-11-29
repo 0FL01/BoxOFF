@@ -14,7 +14,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -37,17 +38,22 @@ pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn drives() -> RwLockReadGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_mut() -> RwLockWriteGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
+    let mut drives = drives_mut();
     if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
         return char::from_u32(letter.into());
     }
@@ -58,6 +64,7 @@ pub fn mount(root: &Path) -> Option<char> {
     })?;
     tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
     drives.push((letter.into(), wide));
+    MOUNTED_MASK.fetch_or(1 << (letter - b'A'), Ordering::Release);
     Some(letter.into())
 }
 
@@ -75,9 +82,10 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
-    let mut drives = drives();
+    let mut drives = drives_mut();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
+    MOUNTED_MASK.fetch_or(1 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -154,7 +162,11 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         return None;
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
+    let upper = letter.to_ascii_uppercase();
+    if (MOUNTED_MASK.load(Ordering::Acquire) >> (upper - b'A')) & 1 == 0 {
+        return None;
+    }
+    let letter = u16::from(upper);
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
@@ -163,7 +175,8 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
-    let mut out = prefix.to_vec();
+    let mut out = Vec::with_capacity(prefix.len() + root.len() + tail.len() + 2);
+    out.extend_from_slice(prefix);
     out.extend_from_slice(root);
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
@@ -207,11 +220,13 @@ fn wide(path: *const u16) -> Wide {
 
 /// Every title path at debug level, with the host path if rewritten.
 fn trace(path: &[u16], host: Option<&[u16]>) {
-    tracing::debug!(
-        path = %String::from_utf16_lossy(path),
-        host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
-        "title path"
-    );
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::debug!(
+            path = %String::from_utf16_lossy(path),
+            host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
+            "title path"
+        );
+    }
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
@@ -226,7 +241,9 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
         _ => {
-            tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+            }
             return None;
         }
     }

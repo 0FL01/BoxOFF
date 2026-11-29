@@ -345,6 +345,10 @@ struct Lanes {
     staging_reservation: Option<(u64, u64)>,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Workers currently parked on `scheduler.work`.
+    idle_workers: usize,
+    /// Submitters/closers currently parked on `scheduler.finished`.
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -474,6 +478,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     staging_reservation: None,
                     starved: false,
+                    idle_workers: 0,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -515,7 +521,9 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            lanes.idle_workers += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.idle_workers -= 1;
             continue;
         };
         drop(lanes);
@@ -525,10 +533,25 @@ fn work(scheduler: &'static Scheduler) {
         lanes = scheduler.lock();
         lanes.count(&job, started);
         lanes.finish(job, result);
-        if std::mem::take(&mut lanes.starved) {
+        if std::mem::take(&mut lanes.starved) && lanes.idle_workers > 0 {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
+    }
+}
+
+fn wake_workers(scheduler: &Scheduler, idle: usize, reads: usize) {
+    if idle == 0 || reads == 0 {
+        return;
+    }
+    if reads >= idle {
+        scheduler.work.notify_all();
+    } else {
+        for _ in 0..reads {
+            scheduler.work.notify_one();
+        }
     }
 }
 
@@ -536,13 +559,14 @@ impl Lanes {
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let request = &job.read.request;
+        let job_elapsed = started.elapsed();
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(request.destination_size);
-        *busy += started.elapsed();
+        *busy += job_elapsed;
         if request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(request.destination_size);
-            self.bcpack.1 += started.elapsed();
+            self.bcpack.1 += job_elapsed;
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -663,16 +687,16 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (the title's Submit).
-    fn submit(&mut self, id: u64) {
-        self.submit_as(id, true);
+    fn submit(&mut self, id: u64) -> usize {
+        self.submit_as(id, true)
     }
 
     /// As [`Lanes::submit`]; `explicit` false when a half-full queue submits
     /// itself, leaving `PAGE_DESTINATION` reads (and subsequent status entries)
     /// until the title's explicit `Submit` once page lists are populated.
-    fn submit_as(&mut self, id: u64, explicit: bool) {
+    fn submit_as(&mut self, id: u64, explicit: bool) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -684,13 +708,14 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let mut commands = if explicit { std::mem::take(&mut lane.held) } else { Vec::new() };
         commands.append(&mut lane.unsubmitted);
+        let mut submitted_reads = 0usize;
         for command in commands {
             let hold = !explicit
                 && match &command {
@@ -704,11 +729,15 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request) => lane.reads.push_back((seq, request)),
+                Command::Read(request) => {
+                    lane.reads.push_back((seq, request));
+                    submitted_reads += 1;
+                }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
         lane.flush();
+        submitted_reads
     }
 }
 
@@ -796,13 +825,17 @@ fn close_lane(id: u64) {
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -941,13 +974,15 @@ fn queue(this: QueueRef, command: Command) {
                     "dstorage: a full queue's reads into physical pages start before the title's Submit"
                 );
             }
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let added = lanes.submit(id);
+            wake_workers(scheduler, lanes.idle_workers, added);
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -955,8 +990,8 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
     if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
-        lanes.submit_as(id, false);
-        scheduler.work.notify_all();
+        let added = lanes.submit_as(id, false);
+        wake_workers(scheduler, lanes.idle_workers, added);
         let held = lanes.lanes.get(&id).map_or(0, |l| l.held.len());
         let n = AUTO_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
@@ -984,8 +1019,8 @@ extern "system" fn submit(this: QueueRef) {
         .get(&id)
         .map_or(0, |l| l.unsubmitted.len() + l.held.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let added = lanes.submit(id);
+    wake_workers(scheduler, lanes.idle_workers, added);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1008,6 +1043,7 @@ struct WorkerScratch {
     decompressor: Box<miniz_oxide::inflate::core::DecompressorOxide>,
     source: Vec<u8>,
     intermediate: Vec<u8>,
+    destination: Vec<u8>,
 }
 
 impl WorkerScratch {
@@ -1016,6 +1052,7 @@ impl WorkerScratch {
             decompressor: Box::new(miniz_oxide::inflate::core::DecompressorOxide::new()),
             source: Vec::new(),
             intermediate: Vec::new(),
+            destination: Vec::new(),
         }
     }
 
@@ -1025,6 +1062,9 @@ impl WorkerScratch {
         }
         if self.intermediate.capacity() > SCRATCH_RETAIN_CAP {
             self.intermediate = Vec::new();
+        }
+        if self.destination.capacity() > SCRATCH_RETAIN_CAP {
+            self.destination = Vec::new();
         }
     }
 }
@@ -1059,14 +1099,17 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, &mut scratch.destination, |out| {
+            read_into(request, out).map(|()| size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let WorkerScratch {
         decompressor,
         source: source_buf,
         intermediate,
+        destination,
     } = scratch;
     let source = read_source(request, source_buf).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1081,7 +1124,7 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(request, size, destination, |out| match tables {
         Some(tables) => bcpack::decode(bc, source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1225,6 +1268,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
+    scratch_dest: &mut Vec<u8>,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
@@ -1255,8 +1299,11 @@ fn into_destination(
         super::xmem::physical_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    if scratch_dest.len() < len {
+        scratch_dest.resize(len, 0);
+    }
+    let data = &mut scratch_dest[..len];
+    let n = fill(data)?;
     if super::xmem::write_physical(pages, offset, &data[..n]) {
         super::xmem::physical_written(pages, offset, n);
         return Ok(());
@@ -1665,6 +1712,8 @@ mod tests {
             staging,
             staging_reservation: None,
             starved: false,
+            idle_workers: 0,
+            finished_waiters: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1693,7 +1742,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id));
+        (0..3).for_each(|id| {
+            l.submit(id);
+        });
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();

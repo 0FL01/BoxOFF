@@ -11,7 +11,7 @@
 //!    returning a `(ID3D12Fence, value)` for the `DIRECT` queue to GPU-wait on.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -195,6 +195,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    active: AtomicBool,
     wake: Condvar,
     idle: Condvar,
 }
@@ -207,11 +208,13 @@ unsafe impl Sync for Shared {}
 
 pub(crate) struct HeapWorker {
     shared: Arc<Shared>,
+    alive: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for HeapWorker {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             s.stop = true;
@@ -227,6 +230,7 @@ impl HeapWorker {
     pub(crate) fn new(device: Option<ID3D12Device>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
+            active: AtomicBool::new(false),
             wake: Condvar::new(),
             idle: Condvar::new(),
         });
@@ -238,14 +242,16 @@ impl HeapWorker {
         if handle.is_none() {
             tracing::warn!("failed to spawn victory-heap-worker; falling back to inline uploads");
         }
+        let alive = handle.is_some();
         Self {
             shared,
+            alive: AtomicBool::new(alive),
             thread: Mutex::new(handle),
         }
     }
 
     pub(crate) fn enqueue(&self, staging: Arc<Staging>, copy: Arc<HostTexture>) -> bool {
-        if self.thread.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        if !self.alive.load(Ordering::Acquire) {
             return false;
         }
         let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,11 +259,25 @@ impl HeapWorker {
             return false;
         }
         s.pending.push_back((staging, copy));
+        self.shared.active.store(true, Ordering::Release);
         self.shared.wake.notify_one();
         true
     }
 
+    #[inline]
+    pub(crate) fn has_active(&self) -> bool {
+        self.shared.active.load(Ordering::Acquire)
+    }
+
     pub(crate) fn flush_for_submit(&self) -> Drain {
+        if !self.has_active() {
+            return Drain {
+                wait: None,
+                copied: Vec::new(),
+                ready_direct: Vec::new(),
+                unprocessed: Vec::new(),
+            };
+        }
         let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let unprocessed: Vec<_> = s.pending.drain(..).collect();
         while s.working {
@@ -272,6 +292,7 @@ impl HeapWorker {
         if let Some((_, val)) = &wait {
             s.last_waited_fence = *val;
         }
+        self.shared.active.store(false, Ordering::Release);
         UNPROCESSED.fetch_add(unprocessed.len() as u64, Ordering::Relaxed);
         Drain {
             wait,
@@ -361,21 +382,23 @@ impl HeapWorker {
             }
             WORKER_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-            let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(f) = fence_now {
-                s.last_copy_fence = Some(f);
-            }
-            if !copied_now.is_empty() {
-                s.copied.extend(copied_now);
-            }
-            if !to_direct.is_empty() {
-                s.ready_direct.extend(to_direct);
+            {
+                let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(f) = fence_now {
+                    s.last_copy_fence = Some(f);
+                }
+                if !copied_now.is_empty() {
+                    s.copied.extend(copied_now);
+                }
+                if !to_direct.is_empty() {
+                    s.ready_direct.extend(to_direct);
+                }
+                s.working = false;
+                shared.idle.notify_all();
             }
             if let Some(gpu) = copy_gpu.as_mut() {
                 gpu.reap();
             }
-            s.working = false;
-            shared.idle.notify_all();
         }
     }
 }
@@ -399,7 +422,10 @@ pub(crate) fn flush_before_submit() -> Option<Drain> {
     if !on() {
         return None;
     }
-    WORKER.get().map(HeapWorker::flush_for_submit)
+    WORKER
+        .get()
+        .filter(|w| w.has_active())
+        .map(HeapWorker::flush_for_submit)
 }
 
 #[cfg(feature = "diagnostics")]

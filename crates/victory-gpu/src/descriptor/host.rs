@@ -8,14 +8,15 @@
 //! deferred buffer, constant-buffer, and placed-texture slots.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
-    VIEW_TAG, View, freed_views_since, freed_views_total, stale_views, view_at, views_at_batch,
+    VIEW_TAG, View, freed_views_since, freed_views_total, stale_views, view_at, view_is_live,
+    views_at_batch,
 };
 use crate::host::{Host, host};
 
@@ -28,7 +29,7 @@ struct KeptPiece {
     /// Owning `HostTexture` (and its `texpool::Slot` / `ID3D12Heap`) for any
     /// slot in this shard viewing a pooled texture, so the backing heap cannot
     /// be freed while a shader-visible descriptor slot still points into it.
-    textures: HashMap<u32, Arc<crate::resource::HostTexture>>,
+    textures: HashMap<u32, Arc<crate::resource::HostTexture>, SlotMix>,
 }
 
 /// Whether a slot made from the same record already is found without the
@@ -69,6 +70,8 @@ pub(crate) struct HostHeap {
     staging: std::sync::OnceLock<Option<(ID3D12DescriptorHeap, usize)>>,
     staged: Vec<AtomicU64>,
     staged_any: std::sync::atomic::AtomicBool,
+    staged_min: AtomicU32,
+    staged_max: AtomicU32,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     /// Where the next search starts, the slots taken, and the smallest run
@@ -193,6 +196,8 @@ struct BounceSlot {
     gpu: u64,
     cpu: usize,
     cap: u32,
+    chunk_gpu: u64,
+    chunk_width: u64,
     resource: ID3D12Resource,
     active: bool,
 }
@@ -455,8 +460,8 @@ struct Bindless {
     record_pending: BTreeSet<u32>,
     /// Persistent 256-byte-aligned bounce slices by `slot_index`.
     cbv_bounce: HashMap<u32, BounceSlot, SlotMix>,
-    /// Backing 256 KiB shared buffers `(resource, cpu_ptr, gpu_va, used_bytes)`.
-    bounce_chunks: Vec<(ID3D12Resource, usize, u64, u64)>,
+    /// Backing 256 KiB shared buffers `(resource, cpu_ptr, gpu_va, width, used_bytes)`.
+    bounce_chunks: Vec<(ID3D12Resource, usize, u64, u64, u64)>,
     /// Slots written since the plan was made: only they are made again.
     dirty: BTreeSet<u32>,
     /// Slots of `dirty` in the order the title wrote them (some may be made
@@ -1353,7 +1358,7 @@ impl HostHeap {
                 .map(|_| {
                     Mutex::new(KeptPiece {
                         resources: vec![None; KEPT_PIECE as usize],
-                        textures: HashMap::new(),
+                        textures: HashMap::with_hasher(SlotMix::default()),
                     })
                 })
                 .collect(),
@@ -1362,6 +1367,8 @@ impl HostHeap {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             staged_any: std::sync::atomic::AtomicBool::new(false),
+            staged_min: AtomicU32::new(u32::MAX),
+            staged_max: AtomicU32::new(0),
             next: Mutex::new((0, Taken::new(extra as usize), usize::MAX)),
             strides,
             bindless: Mutex::new(Bindless {
@@ -1644,6 +1651,7 @@ impl HostHeap {
             .map(|(listed, _)| listed)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn make_listed_with_view(
         &self,
         recording: u64,
@@ -1726,13 +1734,125 @@ impl HostHeap {
             }
             let made = views.made.get(&words)?;
             self.copy_from(index, views.slot(made.at));
-            self.keep_owner_ref(index, made.kept.as_ref(), made.texture.clone());
+            self.keep_owner_ref(index, made.kept.as_ref(), made.texture.as_ref());
             self.set_slot_meta(index, made.stride, made.count, made.address);
             let need_view = match srv_ready_at {
                 Some(ep) => made.listed.ready_epoch != ep,
                 None => true,
             };
             Some((made.listed, need_view.then(|| made.view.clone())))
+        })
+    }
+
+    pub(crate) fn make_listed_in_place(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        srv_ready_at: Option<u64>,
+        mark_srv_epoch: Option<u64>,
+        on_ready: impl FnOnce(&View),
+    ) -> Option<Listed> {
+        if self.sampler || super::is_constant_record(words) {
+            return None;
+        }
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(ListViews::new()?);
+            }
+            let views = views.as_mut()?;
+            if views.recording != recording {
+                views.recording = recording;
+                views.made.clear();
+            }
+            let start = views.start;
+            let step = views.step;
+            let current_len = views.made.len() as u32;
+            let at_or_gone = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    if current_len >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start + current_len as usize * step,
+                    };
+                    let kept = make(&view, handle)?;
+                    let texture = if kept.is_some() {
+                        match &view {
+                            View::Shader(r, _) | View::Unordered(r, _, _) => {
+                                crate::resource::host_copy(*r as crate::object::This)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let stride = view_stride(&view);
+                    let count = view_count(&view);
+                    let address = buffer_range(&view).map_or(0, |(a, _)| a);
+                    let is_buffer = view.is_buffer();
+                    let listed = Listed {
+                        kind: list_view_kind(&view),
+                        ready_epoch: 0,
+                    };
+                    slot.insert(ListView {
+                        view,
+                        at: current_len,
+                        stride,
+                        count,
+                        address,
+                        is_buffer,
+                        kept,
+                        texture,
+                        listed,
+                    })
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if crate::shadow::has_gone()
+                        && entry.get().is_buffer
+                        && entry.get().kept.as_ref().is_some_and(crate::shadow::gone)
+                    {
+                        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: start + entry.get().at as usize * step,
+                        };
+                        let Some(kept) = make(&entry.get().view, handle) else {
+                            entry.remove();
+                            return None;
+                        };
+                        let made = entry.get_mut();
+                        made.kept = kept;
+                        made.stride = view_stride(&made.view);
+                        made.count = view_count(&made.view);
+                        made.address = buffer_range(&made.view).map_or(0, |(a, _)| a);
+                        made.listed.ready_epoch = 0;
+                    }
+                    entry.into_mut()
+                }
+            };
+            let slot_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start + at_or_gone.at as usize * step,
+            };
+            self.copy_from(index, slot_handle);
+            self.keep_owner_ref(index, at_or_gone.kept.as_ref(), at_or_gone.texture.as_ref());
+            self.set_slot_meta(
+                index,
+                at_or_gone.stride,
+                at_or_gone.count,
+                at_or_gone.address,
+            );
+            let need_view = match srv_ready_at {
+                Some(ep) => at_or_gone.listed.ready_epoch != ep,
+                None => true,
+            };
+            if need_view {
+                on_ready(&at_or_gone.view);
+                if let Some(ep) = mark_srv_epoch {
+                    at_or_gone.listed.ready_epoch = ep;
+                }
+            }
+            Some(at_or_gone.listed)
         })
     }
 
@@ -1865,10 +1985,9 @@ impl HostHeap {
         &self,
         index: u32,
         resource: Option<&ID3D12Resource>,
-        texture: Option<Arc<crate::resource::HostTexture>>,
+        texture: Option<&Arc<crate::resource::HostTexture>>,
     ) {
         let new_raw = resource.map(windows::core::Interface::as_raw);
-        let new_tex_ptr = texture.as_ref().map(Arc::as_ptr);
         // A running submission may still read the old resource through
         // this slot; skip cloning when the slot already holds the same object
         // and retire displaced objects strictly outside the shard lock.
@@ -1885,7 +2004,19 @@ impl HostHeap {
                 };
                 let old_tex = if texture.is_some() || !kept.textures.is_empty() {
                     match texture {
-                        Some(t) => kept.textures.insert(index, t),
+                        Some(t) => match kept.textures.entry(index) {
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                if Arc::ptr_eq(e.get(), t) {
+                                    None
+                                } else {
+                                    Some(std::mem::replace(e.get_mut(), t.clone()))
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(t.clone());
+                                None
+                            }
+                        },
                         None => kept.textures.remove(&index),
                     }
                 } else {
@@ -1897,9 +2028,7 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire(old);
         }
-        if let Some(old_tex) = old_tex
-            && new_tex_ptr != Some(Arc::as_ptr(&old_tex))
-        {
+        if let Some(old_tex) = old_tex {
             crate::host::retire(old_tex);
         }
     }
@@ -1959,7 +2088,21 @@ impl HostHeap {
         gpu: u64,
         size: u32,
     ) -> bool {
-        let Some(raw) = raw_cbv_srv_desc(buffer, gpu, size) else {
+        // SAFETY: a live buffer resource.
+        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        self.constant_raw_at_bounds(index, buffer, base, width, gpu, size)
+    }
+
+    pub(crate) fn constant_raw_at_bounds(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base: u64,
+        width: u64,
+        gpu: u64,
+        size: u32,
+    ) -> bool {
+        let Some(raw) = raw_cbv_srv_desc_bounds(base, width, gpu, size) else {
             return false;
         };
         let Some(host) = host() else { return false };
@@ -1979,6 +2122,8 @@ impl HostHeap {
             if STAGING.get() {
                 if let Some(at) = self.staging_cpu() {
                     self.staged[word].fetch_or(bit, Ordering::AcqRel);
+                    self.staged_min.fetch_min(word as u32, Ordering::Relaxed);
+                    self.staged_max.fetch_max(word as u32, Ordering::Relaxed);
                     self.staged_any.store(true, Ordering::Release);
                     return D3D12_CPU_DESCRIPTOR_HANDLE {
                         ptr: at + index as usize * self.step as usize,
@@ -2050,6 +2195,12 @@ impl HostHeap {
         let (Some(host), Some(staging)) = (host(), self.staging_cpu()) else {
             return 0;
         };
+        let lo = self.staged_min.swap(u32::MAX, Ordering::AcqRel) as usize;
+        let hi = self.staged_max.swap(0, Ordering::AcqRel) as usize;
+        if lo > hi || lo >= self.staged.len() {
+            return 0;
+        }
+        let hi = hi.min(self.staged.len() - 1);
         let _made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let step = self.step as usize;
         let mut copied = 0;
@@ -2069,7 +2220,11 @@ impl HostHeap {
                 );
             }
         };
-        for (word, bits) in self.staged.iter().enumerate() {
+        for (offset, bits) in self.staged[lo..=hi].iter().enumerate() {
+            if bits.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let word = lo + offset;
             let mut bits = bits.swap(0, Ordering::AcqRel);
             while bits != 0 {
                 let index = (word * 64) as u32 + bits.trailing_zeros();
@@ -2114,6 +2269,14 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if !for_draw
+            && tag == VIEW_TAG
+            && heap_locks()
+            && self.made_now[index as usize].load(Ordering::Acquire) == key
+            && (self.sampler || view_is_live(i, generation))
+        {
+            return None;
+        }
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         if let Some(v) = view.as_ref()
             && heap_locks()
@@ -2384,42 +2547,52 @@ impl HostHeap {
         &self,
         index: u32,
         aligned: u32,
-    ) -> Option<(u64, usize, ID3D12Resource, bool)> {
+    ) -> Option<(u64, usize, ID3D12Resource, u64, u64, bool)> {
         let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = b.cbv_bounce.get_mut(&index)
             && slot.cap >= aligned
         {
             let was_active = std::mem::replace(&mut slot.active, true);
-            return Some((slot.gpu, slot.cpu, slot.resource.clone(), was_active));
+            return Some((
+                slot.gpu,
+                slot.cpu,
+                slot.resource.clone(),
+                slot.chunk_gpu,
+                slot.chunk_width,
+                was_active,
+            ));
         }
         let needed = u64::from(aligned);
         let need_chunk = b
             .bounce_chunks
             .last()
-            .is_none_or(|&(_, _, _, used)| used + needed > BOUNCE_CHUNK);
+            .is_none_or(|&(_, _, _, width, used)| used + needed > width);
         if need_chunk {
             let chunk_size = BOUNCE_CHUNK.max(needed);
             let (res, data) = host()?.shared_buffer(chunk_size)?;
             crate::host::name(&res, || "bindless cbv bounce".into());
             // SAFETY: a live buffer.
             let gpu = unsafe { res.GetGPUVirtualAddress() };
-            b.bounce_chunks.push((res, data as usize, gpu, 0));
+            b.bounce_chunks.push((res, data as usize, gpu, chunk_size, 0));
         }
         let last = b.bounce_chunks.last_mut()?;
-        let at = last.3;
-        last.3 += needed;
-        let (gpu, cpu, res) = (last.2 + at, last.1 + at as usize, last.0.clone());
+        let at = last.4;
+        last.4 += needed;
+        let (gpu, cpu, res, chunk_gpu, chunk_width) =
+            (last.2 + at, last.1 + at as usize, last.0.clone(), last.2, last.3);
         b.cbv_bounce.insert(
             index,
             BounceSlot {
                 gpu,
                 cpu,
                 cap: aligned,
+                chunk_gpu,
+                chunk_width,
                 resource: res.clone(),
                 active: true,
             },
         );
-        Some((gpu, cpu, res, false))
+        Some((gpu, cpu, res, chunk_gpu, chunk_width, false))
     }
 
     fn materialize_bindless_cbv(
@@ -2428,11 +2601,11 @@ impl HostHeap {
         key: u64,
         address: u64,
         capped: u32,
-        pre_bounce: Option<(u64, usize, ID3D12Resource, u32, bool)>,
+        pre_bounce: Option<(u64, usize, ID3D12Resource, u64, u64, u32, bool)>,
     ) -> Option<CbvMaterialized> {
         let host = host()?;
         let aligned = constant_view_size(capped);
-        let bounce_active = pre_bounce.as_ref().is_some_and(|b| b.4);
+        let bounce_active = pre_bounce.as_ref().is_some_and(|b| b.6);
         let raw_cbv = crate::port_cbv::on();
         let req_align = if raw_cbv { 16 } else { 256 };
         if address.is_multiple_of(req_align)
@@ -2448,8 +2621,12 @@ impl HostHeap {
                     self.made_now[index as usize].store(0, Ordering::Release);
                     let at = self.cpu(index);
                     if raw_cbv {
-                        if let Some(raw) = raw_cbv_srv_desc(&shadow.buffer, shadow.gpu(address), capped)
-                        {
+                        if let Some(raw) = raw_cbv_srv_desc_bounds(
+                            shadow.base_gpu(),
+                            shadow.buffer_width(),
+                            shadow.gpu(address),
+                            capped,
+                        ) {
                             // SAFETY: `raw` is bounded inside `shadow.buffer`; `at` is a live slot.
                             unsafe {
                                 host.device
@@ -2483,8 +2660,10 @@ impl HostHeap {
             });
         }
 
-        let (gpu, cpu, resource, was_active) = match pre_bounce {
-            Some((gpu, cpu, res, cap, active)) if cap >= aligned => (gpu, cpu, res, active),
+        let (gpu, cpu, resource, chunk_gpu, chunk_width, was_active) = match pre_bounce {
+            Some((gpu, cpu, res, cgpu, cwidth, cap, active)) if cap >= aligned => {
+                (gpu, cpu, res, cgpu, cwidth, active)
+            }
             _ => self.ensure_cbv_bounce(index, aligned)?,
         };
         let already = key != 0
@@ -2496,7 +2675,9 @@ impl HostHeap {
                 self.made_now[index as usize].store(0, Ordering::Release);
                 let at = self.cpu(index);
                 if raw_cbv {
-                    if let Some(raw) = raw_cbv_srv_desc(&resource, gpu, capped) {
+                    if let Some(raw) =
+                        raw_cbv_srv_desc_bounds(chunk_gpu, chunk_width, gpu, capped)
+                    {
                         // SAFETY: `raw` is bounded inside `resource`; `at` is a live slot.
                         unsafe { host.device.CreateShaderResourceView(Some(&resource), Some(&raw), at) };
                         crate::port_cbv::twinned();
@@ -2954,14 +3135,22 @@ impl HostHeap {
             let todo: Vec<(
                 u32,
                 Option<(u32, u32)>,
-                Option<(u64, usize, ID3D12Resource, u32, bool)>,
+                Option<(u64, usize, ID3D12Resource, u64, u64, u32, bool)>,
             )> = urgent
                 .into_iter()
                 .chain(dirty)
                 .map(|i| {
                     let entry = b.slots.get(&i).copied();
                     let pre_bounce = b.cbv_bounce.get(&i).map(|s| {
-                        (s.gpu, s.cpu, s.resource.clone(), s.cap, s.active)
+                        (
+                            s.gpu,
+                            s.cpu,
+                            s.resource.clone(),
+                            s.chunk_gpu,
+                            s.chunk_width,
+                            s.cap,
+                            s.active,
+                        )
                     });
                     (i, entry, pre_bounce)
                 })
@@ -3147,6 +3336,13 @@ impl HostHeap {
         // All of it is copied by the first submission of a frame only: the
         // later ones take what is new.
         if !remake && let Some(plan) = &b.plan {
+            if fresh.is_empty()
+                && fresh_reads.is_empty()
+                && b.extra.len() == plan._extra.len()
+                && (!changed || cfg!(test))
+            {
+                return Some(plan.clone());
+            }
             let plan = Arc::new(BindlessPlan {
                 reads: plan.reads.clone(),
                 writes: plan.writes.clone(),
@@ -3213,7 +3409,7 @@ impl HostHeap {
         index: u32,
         (vi, generation): (u32, u32),
         view: Option<View>,
-        pre_bounce: Option<(u64, usize, ID3D12Resource, u32, bool)>,
+        pre_bounce: Option<(u64, usize, ID3D12Resource, u64, u64, u32, bool)>,
     ) -> Option<SlotEval> {
         use windows::core::Interface;
         let Some(view) = view else {
@@ -4077,13 +4273,13 @@ fn constant_view_size(size: u32) -> u32 {
 }
 
 /// Raw `R32_TYPELESS` buffer SRV descriptor for a constant buffer (`VICTORY_PORT_CBV=1`).
-fn raw_cbv_srv_desc(
-    buffer: &ID3D12Resource,
+#[inline]
+fn raw_cbv_srv_desc_bounds(
+    base: u64,
+    width: u64,
     gpu: u64,
     size: u32,
 ) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
-    // SAFETY: a live buffer resource.
-    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
     let offset = gpu
         .checked_sub(base)
         .filter(|&o| o < width && crate::port_cbv::raw_ok(o))?;
@@ -4120,7 +4316,12 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             let shadow = crate::shadow::find(address, u64::from(capped))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
-                let raw = raw_cbv_srv_desc(&shadow.buffer, gpu, capped)?;
+                let raw = raw_cbv_srv_desc_bounds(
+                    shadow.base_gpu(),
+                    shadow.buffer_width(),
+                    gpu,
+                    capped,
+                )?;
                 // SAFETY: a slot of our heap; `raw` is bounded inside `shadow.buffer`.
                 unsafe { device.CreateShaderResourceView(Some(&shadow.buffer), Some(&raw), at) };
                 crate::port_cbv::twinned();
@@ -6102,6 +6303,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)

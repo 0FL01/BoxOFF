@@ -297,25 +297,37 @@ pub(crate) fn resolve(list: &HostList) -> bool {
     if WRITTEN_THREADS.load(Ordering::Relaxed) == 0 {
         return false;
     }
-    let written = WRITTEN.with(|w| {
-        let taken = std::mem::take(&mut *w.borrow_mut());
-        if !taken.is_empty() {
+    let mut stack = [(0usize, Plane::Depth); 16];
+    let mut overflow = Vec::new();
+    let mut count = 0usize;
+    WRITTEN.with(|w| {
+        let mut w = w.borrow_mut();
+        if !w.is_empty() {
             WRITTEN_THREADS.fetch_sub(1, Ordering::Relaxed);
+            if w.len() <= stack.len() {
+                count = w.len();
+                stack[..count].copy_from_slice(&w);
+            } else {
+                overflow.extend_from_slice(&w);
+            }
+            w.clear();
         }
-        taken
     });
+    let written: &[(usize, Plane)] = if !overflow.is_empty() {
+        &overflow
+    } else {
+        &stack[..count]
+    };
     if written.is_empty() {
         return false;
     }
     let mut recorded = false;
-    let mut done: Vec<usize> = Vec::new();
-    for &(resource, _) in &written {
-        if done.contains(&resource) {
+    for (idx, &(resource, _)) in written.iter().enumerate() {
+        if written[..idx].iter().any(|&(r, _)| r == resource) {
             continue;
         }
-        done.push(resource);
-        let depth = written.contains(&(resource, Plane::Depth));
-        let stencil = written.contains(&(resource, Plane::Stencil));
+        let depth = written.iter().any(|&e| e == (resource, Plane::Depth));
+        let stencil = written.iter().any(|&e| e == (resource, Plane::Stencil));
         recorded |= copy(list, resource as This, depth, stencil);
     }
     recorded
@@ -369,7 +381,9 @@ struct Copier {
     stencil_ref: bool,
     /// By depth format, depth written, stencil written.
     pipelines: std::sync::Mutex<Vec<(PipelineKey, ID3D12PipelineState)>>,
+    fast_pipelines: [[std::sync::OnceLock<Option<ID3D12PipelineState>>; 3]; 2],
     views: ID3D12DescriptorHeap,
+    gpu_start: D3D12_GPU_DESCRIPTOR_HANDLE,
     step: u32,
     slots: std::sync::Mutex<SlotPool>,
 }
@@ -440,7 +454,7 @@ fn make_copier(host: &Host) -> windows::core::Result<Copier> {
     // SAFETY: a root signature the compiler embedded.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes(&vs))? };
     // SAFETY: a plain description.
-    let views = unsafe {
+    let views: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: 2 * SLOTS,
@@ -456,6 +470,9 @@ fn make_copier(host: &Host) -> windows::core::Result<Copier> {
         stencil_only,
         stencil_ref,
         pipelines: std::sync::Mutex::new(Vec::new()),
+        fast_pipelines: Default::default(),
+        // SAFETY: live descriptor heap.
+        gpu_start: unsafe { views.GetGPUDescriptorHandleForHeapStart() },
         views,
         // SAFETY: a plain query.
         step: unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) },
@@ -467,7 +484,43 @@ fn make_copier(host: &Host) -> windows::core::Result<Copier> {
 }
 
 impl Copier {
-    fn pipeline(&self, host: &Host, format: DXGI_FORMAT, depth: bool, stencil: bool) -> Option<ID3D12PipelineState> {
+    fn fast_slot(format: DXGI_FORMAT, depth: bool, stencil: bool) -> Option<(usize, usize)> {
+        let f = match format.0 {
+            45 => 0,
+            20 => 1,
+            _ => return None,
+        };
+        let m = match (depth, stencil) {
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+            _ => return None,
+        };
+        Some((f, m))
+    }
+
+    fn pipeline<'a>(
+        &'a self,
+        host: &Host,
+        format: DXGI_FORMAT,
+        depth: bool,
+        stencil: bool,
+    ) -> Option<&'a ID3D12PipelineState> {
+        if let Some((f, m)) = Self::fast_slot(format, depth, stencil) {
+            return self.fast_pipelines[f][m]
+                .get_or_init(|| self.pipeline_uncached(host, format, depth, stencil))
+                .as_ref();
+        }
+        None
+    }
+
+    fn pipeline_uncached(
+        &self,
+        host: &Host,
+        format: DXGI_FORMAT,
+        depth: bool,
+        stencil: bool,
+    ) -> Option<ID3D12PipelineState> {
         let key = (format.0, depth, stencil);
         let mut made = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, p)) = made.iter().find(|(k, _)| *k == key) {
@@ -587,9 +640,16 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
         return false;
     };
     let stencil = stencil && c.stencil_ref && twin.stencil.is_some();
-    let Some(pso) = c.pipeline(host, twin.dsv_format, depth, stencil) else {
-        return false;
-    };
+    let owned_pso;
+    let pso: &ID3D12PipelineState =
+        if let Some(fast) = c.pipeline(host, twin.dsv_format, depth, stencil) {
+            fast
+        } else if let Some(p) = c.pipeline_uncached(host, twin.dsv_format, depth, stencil) {
+            owned_pso = p;
+            &owned_pso
+        } else {
+            return false;
+        };
     let l = &list.list;
     const DEPTH_WRITE: u32 = 0x10;
     list.flush_barriers();
@@ -630,7 +690,7 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
     // SAFETY: an open list; live textures; `pre[..pre_len]` and `post[..post_len]`
     // are initialized above; `twin`'s SRVs were created at `first` in `c.views`.
     unsafe {
-        let gpu = c.views.GetGPUDescriptorHandleForHeapStart();
+        let gpu = c.gpu_start;
         if pre_len > 0 {
             l.ResourceBarrier(std::slice::from_raw_parts(pre.as_ptr().cast(), pre_len));
         }
@@ -646,7 +706,7 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
         l.OMSetRenderTargets(0, None, false, Some(&dsv));
         l.SetDescriptorHeaps(&[Some(c.views.clone())]);
         l.SetGraphicsRootSignature(&c.root);
-        l.SetPipelineState(&pso);
+        l.SetPipelineState(pso);
         l.SetGraphicsRootDescriptorTable(
             0,
             D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -671,8 +731,6 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
             l.ResourceBarrier(std::slice::from_raw_parts(post.as_ptr().cast(), post_len));
         }
     }
-    list.keep(&c.views);
-    list.keep(&pso);
     if depth {
         list.keep(&twin.depth);
     }
