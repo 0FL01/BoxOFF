@@ -2308,6 +2308,31 @@ impl Host {
         self.reap_completed(submitted);
     }
 
+    /// Serializes direct `self.queue` operations (such as `UpdateTileMappings`)
+    /// with command-list submissions when `relay()` is active.
+    pub(crate) fn lock_queue_order(&self) -> Option<std::sync::MutexGuard<'static, u64>> {
+        relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Drains in-flight GPU work without locking `self.submitted` (safe to call
+    /// from inside `execute_inner` while `self.submitted` is already held).
+    pub(crate) fn drain_for_sparse_demote(&self) {
+        if relay() {
+            relay_wait(WHY_SYNC, |l| l.line.is_empty() && !l.settling);
+            return;
+        }
+        let target = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .back()
+            .map(|f| f.fence)
+            .unwrap_or(0);
+        if target != 0 {
+            self.wait_fence(target);
+        }
+    }
+
     /// No submission runs while the result lives: its title memory is not
     /// being read or written (a page remap waits here).
     pub(crate) fn hold_submissions(&self) -> std::sync::MutexGuard<'_, u64> {
@@ -4304,6 +4329,7 @@ impl HostList {
             }
             return;
         }
+        shadow.pin_sparse_l0(address, len);
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) {
@@ -4321,6 +4347,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        shadow.pin_sparse_l0(address, len);
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) {

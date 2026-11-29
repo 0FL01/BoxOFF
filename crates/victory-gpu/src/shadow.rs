@@ -3624,8 +3624,31 @@ struct Sparse {
     kept: Mutex<std::collections::HashSet<u32, Mix>>,
     /// The same from other 64 KiB starts ([`Direct::aliases`]).
     aliases: Mutex<Vec<Arc<Shadow>>>,
+    /// Tiles that must live in cached `L0` system RAM (GPU->CPU copy-back ranges).
+    l0_pinned: Box<[AtomicU64]>,
     /// This is an alias of that one.
     of: Option<Arc<Shadow>>,
+}
+
+#[cfg(windows)]
+impl Sparse {
+    #[inline]
+    fn is_l0_pinned(&self, tile: u32) -> bool {
+        let w = (tile as usize) >> 6;
+        let bit = 1u64 << (tile & 63);
+        self.l0_pinned
+            .get(w)
+            .is_some_and(|a| (a.load(Ordering::Relaxed) & bit) != 0)
+    }
+
+    #[inline]
+    fn pin_l0_tile(&self, tile: u32) {
+        let w = (tile as usize) >> 6;
+        let bit = 1u64 << (tile & 63);
+        if let Some(a) = self.l0_pinned.get(w) {
+            a.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3633,6 +3656,7 @@ struct Tile {
     data: usize,
     heap: usize,
     offset: u32,
+    vram: bool,
     /// The frame it was last brought up to date or written in.
     used: u64,
 }
@@ -3699,68 +3723,119 @@ impl Drop for RetiredTiles {
             return;
         }
         let completed = host().map_or(0, crate::host::Host::completed_fence);
-        let reclaimed = {
+        let (reclaimed_l0, reclaimed_l1) = {
+            let mut l0 = Vec::new();
+            let mut l1 = Vec::new();
+            for t in std::mem::take(&mut self.tiles) {
+                if t.vram {
+                    l1.push(t);
+                } else {
+                    l0.push(t);
+                }
+            }
             let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
-            pool.free.defer(self.fence, std::mem::take(&mut self.tiles));
-            pool.free.reclaim(completed)
+            pool.free_l0.defer(self.fence, l0);
+            pool.free_l1.defer(self.fence, l1);
+            (pool.free_l0.reclaim(completed), pool.free_l1.reclaim(completed))
         };
+        if reclaimed_l1 > 0 {
+            crate::memstat::sub(&VRAM_TILES_BYTES, (reclaimed_l1 * PAGE) as u64);
+        }
+        let reclaimed = reclaimed_l0 + reclaimed_l1;
         if reclaimed > 0 {
             crate::memstat::sub(&crate::memstat::SHADOWS, (reclaimed * PAGE) as u64);
         }
     }
 }
 
-/// Memory for tiles, in heaps the CPU maps.
+/// Memory for tiles, in heaps the CPU maps (`L1` ReBAR GDDR6 VRAM or `L0` cached RAM).
 struct TilePool {
     heaps: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, ID3D12Resource, usize)>,
-    /// Tiles used of the last one.
-    used: u32,
-    /// Tiles given back.
-    free: TileFreeList<Tile>,
+    l0_head: Option<(usize, u32)>,
+    l1_head: Option<(usize, u32)>,
+    l1_heaps: u32,
+    free_l0: TileFreeList<Tile>,
+    free_l1: TileFreeList<Tile>,
 }
 // SAFETY: free-threaded objects and a persistent mapping.
 unsafe impl Send for TilePool {}
 
 static TILES: Mutex<TilePool> = Mutex::new(TilePool {
     heaps: Vec::new(),
-    used: 0,
-    free: TileFreeList::new(),
+    l0_head: None,
+    l1_head: None,
+    l1_heaps: 0,
+    free_l0: TileFreeList::new(),
+    free_l1: TileFreeList::new(),
 });
 
-const POOL_TILES: u32 = 512;
+static VRAM_TILES_BYTES: AtomicU64 = AtomicU64::new(0);
+static VRAM_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
 
-fn new_tile() -> Option<Tile> {
+/// `(vram_tiles_bytes, demoted_tiles_count)` for memory diagnostics.
+pub(crate) fn vram_tile_stats() -> (u64, u64) {
+    (
+        VRAM_TILES_BYTES.load(Ordering::Relaxed),
+        VRAM_DEMOTIONS.load(Ordering::Relaxed),
+    )
+}
+
+fn vram_tiles_limit_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        if cfg!(test) {
+            return 0;
+        }
+        std::env::var("VICTORY_VRAM_TILES_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3328)
+    })
+}
+
+const POOL_TILES: u32 = 512;
+static HEAP_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+fn alloc_tile_heap(vram: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, ID3D12Resource, usize)> {
     use windows::Win32::Graphics::Direct3D12::*;
-    let completed = host().map_or(0, crate::host::Host::completed_fence);
-    let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
-    let reclaimed = pool.free.reclaim(completed);
-    if reclaimed > 0 {
-        crate::memstat::sub(&crate::memstat::SHADOWS, (reclaimed * PAGE) as u64);
+    let host = host()?;
+    if vram && !host.gpu_upload {
+        return None;
     }
-    if let Some(tile) = pool.free.pop(completed) {
-        crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
-        return Some(tile);
+    let size = u64::from(POOL_TILES) * PAGE as u64;
+    if vram {
+        if let Some([local, _]) = crate::host::video_memory()
+            && local.0.saturating_add(768 << 20) > local.1
+        {
+            return None;
+        }
     }
-    if pool.heaps.is_empty() || pool.used == POOL_TILES {
-        let size = u64::from(POOL_TILES) * PAGE as u64;
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size,
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        let mut whole: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation; the mapping lives as long as the heap.
-        let made = unsafe {
-            let device = &host()?.device;
-            device.CreateHeap(&desc, &mut heap).and_then(|()| {
+    let (page_prop, mem_pool) = if vram {
+        (D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L1)
+    } else {
+        (D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0)
+    };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: size,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: page_prop,
+            MemoryPoolPreference: mem_pool,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    let mut whole: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: plain creation; the mapping lives as long as the heap.
+    let made = unsafe {
+        let device = &host.device;
+        device
+            .CreateHeap(&desc, &mut heap)
+            .and_then(|()| {
                 device.CreatePlacedResource(
                     heap.as_ref(),
                     0,
@@ -3774,24 +3849,128 @@ fn new_tile() -> Option<Tile> {
                 Some(w) => w.Map(0, None, Some(&mut data)),
                 None => Err(windows::core::Error::empty()),
             })
-        };
-        if let Err(error) = made {
+    };
+    if let Err(error) = made {
+        if !vram {
             tracing::warn!(%error, "no memory for copies of title memory");
-            return None;
         }
-        let heap = heap?;
-        crate::memstat::track(&heap, 5, size);
-        pool.heaps.push((heap, whole?, data as usize));
-        pool.used = 0;
+        return None;
     }
-    let heap = pool.heaps.len() - 1;
-    let offset = pool.used;
-    pool.used += 1;
+    let heap = heap?;
+    crate::memstat::track(&heap, 5, size);
+    Some((heap, whole?, data as usize))
+}
+
+fn try_pop_existing_tile(pool: &mut TilePool, completed: u64, want_vram: bool) -> Result<Tile, bool> {
+    let rec_l0 = pool.free_l0.reclaim(completed);
+    let rec_l1 = pool.free_l1.reclaim(completed);
+    if rec_l1 > 0 {
+        crate::memstat::sub(&VRAM_TILES_BYTES, (rec_l1 * PAGE) as u64);
+    }
+    if rec_l0 + rec_l1 > 0 {
+        crate::memstat::sub(&crate::memstat::SHADOWS, ((rec_l0 + rec_l1) * PAGE) as u64);
+    }
+    if want_vram {
+        if let Some(tile) = pool.free_l1.pop(completed) {
+            crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
+            crate::memstat::add(&VRAM_TILES_BYTES, PAGE as u64);
+            return Ok(tile);
+        }
+        if let Some((heap, used)) = &mut pool.l1_head
+            && *used < POOL_TILES
+        {
+            let h = *heap;
+            let offset = *used;
+            *used += 1;
+            let data = pool.heaps[h].2 + offset as usize * PAGE;
+            crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
+            crate::memstat::add(&VRAM_TILES_BYTES, PAGE as u64);
+            return Ok(Tile {
+                data,
+                heap: h,
+                offset,
+                vram: true,
+                used: 0,
+            });
+        }
+        if u64::from(pool.l1_heaps) * 32 < vram_tiles_limit_mb() {
+            return Err(true);
+        }
+    }
+    if let Some(tile) = pool.free_l0.pop(completed) {
+        crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
+        return Ok(tile);
+    }
+    if let Some((heap, used)) = &mut pool.l0_head
+        && *used < POOL_TILES
+    {
+        let h = *heap;
+        let offset = *used;
+        *used += 1;
+        let data = pool.heaps[h].2 + offset as usize * PAGE;
+        crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
+        return Ok(Tile {
+            data,
+            heap: h,
+            offset,
+            vram: false,
+            used: 0,
+        });
+    }
+    Err(false)
+}
+
+fn new_tile(want_vram: bool) -> Option<Tile> {
+    let completed = host().map_or(0, crate::host::Host::completed_fence);
+    {
+        let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(tile) = try_pop_existing_tile(&mut pool, completed, want_vram) {
+            return Some(tile);
+        }
+    }
+    let _serial = HEAP_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let need_l1 = {
+        let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        match try_pop_existing_tile(&mut pool, completed, want_vram) {
+            Ok(tile) => return Some(tile),
+            Err(need_l1) => need_l1,
+        }
+    };
+    if need_l1 && let Some(made) = alloc_tile_heap(true) {
+        let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        let data = made.2;
+        let h = pool.heaps.len();
+        pool.heaps.push(made);
+        pool.l1_heaps += 1;
+        pool.l1_head = Some((h, 1));
+        crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
+        crate::memstat::add(&VRAM_TILES_BYTES, PAGE as u64);
+        return Some(Tile {
+            data,
+            heap: h,
+            offset: 0,
+            vram: true,
+            used: 0,
+        });
+    }
+    {
+        let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(tile) = try_pop_existing_tile(&mut pool, completed, false) {
+            return Some(tile);
+        }
+    }
+    let made = alloc_tile_heap(false)?;
+    let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+    let data = made.2;
+    let h = pool.heaps.len();
+    pool.heaps.push(made);
+    pool.l0_head = Some((h, 1));
     crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
     Some(Tile {
-        data: pool.heaps[heap].2 + offset as usize * PAGE,
-        heap,
-        offset,
+        data,
+        heap: h,
+        offset: 0,
+        vram: false,
         used: 0,
     })
 }
@@ -3993,6 +4172,7 @@ pub(crate) fn sweep(frame: u64) {
 fn unmap_tiles(buffer: &ID3D12Resource, tiles: impl Iterator<Item = u32>) {
     use windows::Win32::Graphics::Direct3D12::*;
     let Some(host) = host() else { return };
+    let _order = host.lock_queue_order();
     for at in tiles {
         let coordinate = D3D12_TILED_RESOURCE_COORDINATE {
             X: at,
@@ -4141,6 +4321,12 @@ fn sparse_buffer(start: u64, len: u64, of: Option<Arc<Shadow>>) -> Option<Shadow
             looks: Mutex::default(),
             kept: Mutex::default(),
             aliases: Mutex::default(),
+            l0_pinned: if of.is_some() {
+                Box::default()
+            } else {
+                let pages = ((start + len).div_ceil(PAGE as u64) - start / PAGE as u64) as usize;
+                (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
+            },
             of,
         }),
         card: None,
@@ -4210,8 +4396,15 @@ fn map_tiles(buffer: &ID3D12Resource, tiles: &[(u32, Tile)]) {
     for &(at, tile) in tiles {
         by_heap.entry(tile.heap).or_default().push((at, tile.offset));
     }
-    let pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
-    for (heap_idx, mut list) in by_heap {
+    let heaps_and_lists: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, Vec<(u32, u32)>)> = {
+        let pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        by_heap
+            .into_iter()
+            .map(|(heap_idx, list)| (pool.heaps[heap_idx].0.clone(), list))
+            .collect()
+    };
+    let _order = host.lock_queue_order();
+    for (heap, mut list) in heaps_and_lists {
         list.sort_unstable();
         let mut coords = Vec::with_capacity(list.len());
         let mut regions = Vec::with_capacity(list.len());
@@ -4247,7 +4440,7 @@ fn map_tiles(buffer: &ID3D12Resource, tiles: &[(u32, Tile)]) {
                 coords.len() as u32,
                 Some(coords.as_ptr()),
                 Some(regions.as_ptr()),
-                &pool.heaps[heap_idx].0,
+                &heap,
                 counts.len() as u32,
                 Some(flags.as_ptr()),
                 Some(offsets.as_ptr()),
@@ -4258,7 +4451,69 @@ fn map_tiles(buffer: &ID3D12Resource, tiles: &[(u32, Tile)]) {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn copy_wc_page_sse41(src: *const u8, dst: *mut u8) {
+    use core::arch::x86_64::{__m128i, _mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+    // SAFETY: `src` (64 KiB aligned WC tile) and `dst` (64 KiB aligned WB tile) are valid for `PAGE` bytes.
+    unsafe {
+        _mm_mfence();
+        let mut off = 0usize;
+        while off < PAGE {
+            let v0 = _mm_stream_load_si128(src.add(off).cast::<__m128i>());
+            let v1 = _mm_stream_load_si128(src.add(off + 16).cast::<__m128i>());
+            let v2 = _mm_stream_load_si128(src.add(off + 32).cast::<__m128i>());
+            let v3 = _mm_stream_load_si128(src.add(off + 48).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), v0);
+            _mm_storeu_si128(dst.add(off + 16).cast::<__m128i>(), v1);
+            _mm_storeu_si128(dst.add(off + 32).cast::<__m128i>(), v2);
+            _mm_storeu_si128(dst.add(off + 48).cast::<__m128i>(), v3);
+            off += 64;
+        }
+        _mm_mfence();
+    }
+}
+
+#[cfg(windows)]
+unsafe fn copy_wc_page(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: SSE4.1 verified at runtime; `src` and `dst` span `PAGE` valid bytes.
+        unsafe { copy_wc_page_sse41(src, dst) };
+        return;
+    }
+    // SAFETY: `src` and `dst` span `PAGE` non-overlapping valid bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, PAGE) };
+}
+
 impl Shadow {
+    /// Marks tiles covering `[address, address + len)` as pinned to cached `L0`
+    /// system memory so GPU->CPU copy-back never reads write-combined VRAM.
+    pub(crate) fn pin_sparse_l0(&self, address: usize, len: usize) {
+        #[cfg(not(windows))]
+        let _ = (address, len);
+        #[cfg(windows)]
+        {
+            if len == 0 {
+                return;
+            }
+            let Some((root, s)) = self.sparse_root() else {
+                return;
+            };
+            let start = root.start as usize;
+            let end = address.saturating_add(len).min(start + root.len as usize);
+            let from = address.max(start);
+            if from >= end {
+                return;
+            }
+            let first = ((from - start) / PAGE) as u32;
+            let last = ((end - 1 - start) / PAGE) as u32;
+            for t in first..=last {
+                s.pin_l0_tile(t);
+            }
+        }
+    }
+
     /// The copy whose tiles these are.
     fn sparse_root(&self) -> Option<(&Shadow, &Sparse)> {
         let s = self.sparse.as_ref()?;
@@ -4271,15 +4526,31 @@ impl Shadow {
     /// The CPU's view of the tile `address` is in, with memory behind it.
     fn tile(&self, s: &Sparse, address: usize) -> Option<usize> {
         let at = ((address - self.start as usize) / PAGE) as u32;
-        let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::queue::presented();
-        if let Some(t) = tiles.get_mut(&at) {
-            t.used = frame;
-            return Some(t.data);
+        {
+            let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            let frame = crate::queue::presented();
+            if let Some(t) = tiles.get_mut(&at) {
+                t.used = frame;
+                return Some(t.data);
+            }
         }
-        let mut tile = new_tile()?;
+        let want_vram = !s.is_l0_pinned(at) && vram_tiles_limit_mb() > 0;
+        let mut tile = new_tile(want_vram)?;
+        let frame = crate::queue::presented();
         tile.used = frame;
+        let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = tiles.get_mut(&at) {
+            existing.used = frame;
+            let data = existing.data;
+            drop(tiles);
+            drop(RetiredTiles {
+                fence: 0,
+                tiles: vec![tile],
+            });
+            return Some(data);
+        }
         tiles.insert(at, tile);
+        drop(tiles);
         map_tiles(&self.buffer, &[(at, tile)]);
         for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let shift = ((alias.start - self.start) / PAGE as u64) as u32;
@@ -4288,6 +4559,94 @@ impl Shadow {
             }
         }
         Some(tile.data)
+    }
+
+    /// Demotes any existing `L1` VRAM tiles in `[from, to)` to cached `L0` RAM
+    /// before CPU snapshot/copy-back reads them.
+    fn demote_vram_tiles(&self, s: &Sparse, from: usize, to: usize) {
+        let start = self.start as usize;
+        let end = to.min(start + self.len as usize);
+        let lo = from.max(start);
+        if lo >= end {
+            return;
+        }
+        let first = ((lo - start) / PAGE) as u32;
+        let last = ((end - 1 - start) / PAGE) as u32;
+        let mut candidates = Vec::new();
+        {
+            let tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            for at in first..=last {
+                s.pin_l0_tile(at);
+                if let Some(t) = tiles.get(&at)
+                    && t.vram
+                {
+                    candidates.push(at);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        if let Some(h) = host() {
+            h.drain_for_sparse_demote();
+        }
+        let mut new_l0 = Vec::with_capacity(candidates.len());
+        for _ in &candidates {
+            let Some(t) = new_tile(false) else {
+                break;
+            };
+            new_l0.push(t);
+        }
+        let mut remapped = Vec::with_capacity(new_l0.len());
+        let mut retired = Vec::with_capacity(new_l0.len());
+        let mut unused_l0 = Vec::new();
+        {
+            let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            for (at, mut l0_tile) in candidates.into_iter().zip(new_l0) {
+                match tiles.get_mut(&at) {
+                    Some(cur) if cur.vram => {
+                        let old = *cur;
+                        // SAFETY: in-flight GPU work was drained above; `old.data` and `l0_tile.data`
+                        // are distinct `PAGE`-byte mappings.
+                        unsafe {
+                            copy_wc_page(old.data as *const u8, l0_tile.data as *mut u8);
+                        }
+                        l0_tile.used = old.used;
+                        *cur = l0_tile;
+                        remapped.push((at, l0_tile));
+                        retired.push(old);
+                    }
+                    _ => unused_l0.push(l0_tile),
+                }
+            }
+        }
+        if !unused_l0.is_empty() {
+            drop(RetiredTiles {
+                fence: 0,
+                tiles: unused_l0,
+            });
+        }
+        if remapped.is_empty() {
+            return;
+        }
+        VRAM_DEMOTIONS.fetch_add(remapped.len() as u64, Ordering::Relaxed);
+        map_tiles(&self.buffer, &remapped);
+        for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let shift = ((alias.start - self.start) / PAGE as u64) as u32;
+            let shifted: Vec<(u32, Tile)> = remapped
+                .iter()
+                .filter(|&&(at, _)| at >= shift)
+                .map(|&(at, t)| (at - shift, t))
+                .collect();
+            if !shifted.is_empty() {
+                map_tiles(&alias.buffer, &shifted);
+            }
+        }
+        let fence = crate::host::in_flight_fence().saturating_add(2);
+        drop(RetiredTiles {
+            fence,
+            tiles: retired,
+        });
     }
 
     /// Runs `f` on the CPU's view of each tile's part of `[from, to)`: its
@@ -4394,6 +4753,7 @@ impl Shadow {
         };
         #[cfg(feature = "diagnostics")]
         SPARSE_WRITES[0].fetch_add(len as u64, Ordering::Relaxed);
+        self.demote_vram_tiles(s, address, end);
         if covered {
             return;
         }
