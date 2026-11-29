@@ -381,9 +381,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Xwayland window unmapped; no desktop unlock or injection attempted. Master
   nightly driver now uses existing VICTORY_KEYS=20:Enter and input recording,
   plus internal game-resource captures requested with want files. Revised old
-  binary run night-merge-before-internal-022110 is now active (300 s bound) and
-  R20 input/loading evidence verified. After completion, run the new merge diag
-  with the exact same internal input/capture settings; do not overlap a build.
+  binary run night-merge-before-internal-022110 completed at 300 s (124), both
+  observer/profiler exit0. R20 input/loading verified. New merge diagnostics
+  comparison is now active under the same 300 s bound/internal capture/input;
+  read its result after automatic completion, do not overlap a build.
 - Copy-back prototype: merge_gpu_writes_mut_avx2 was 8.12% of all baseline late
   CPU samples (1096/13499, zero lost; partial ~28 s capture at run end).
   Changed blocks previously repeated scalar reads/writes of WC memory. SIMD
@@ -396,6 +397,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - Memory experiment after a clean comparison: existing SWEEP_TILES=2 only for
   old tiles backed by unmapped title memory, isolated from marks/card settings.
   If no eligible tiles, do not enable unsafe age-only mode 1 or lower lifetimes.
+- Before attributing a budget effect, expose the existing CARD_BYTES pair in
+  memstat and a memory-only one-shot of the existing texture census (avoid
+  wantall's render-target dumps). No-policy-change prototype patch is prepared
+  externally as boxon-memory-evidence-next.patch, not applied/built during A/B.
+  Current complete baseline has no card-engine-ready/placement log; source
+  routes default sparse buffers around CardState. A card-budget run without
+  actual live card bytes would be a misleading no-op.
 - Profile attribution uses GUID-matched external PDB local/global procedures;
   save Wine perf maps BEFORE process exit. Windows stack unwinding is incomplete.
   Keep atomic tested commits/pushes and update this checkpoint after each result.
@@ -408,10 +416,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   PSS peak 9929.9 MiB →9382.2 MiB last sampled; VmSwap peak0.621 MiB.
   VRAM pressure/GTT spill is real but low FPS also has CPU copying, streaming,
   shader worker and occasional 1.2 s/frame compute waits. No leak-only attribution.
+- Clean unattended old-runtime baseline (022110): late 30 s/99 Hz profile
+  6725 samples, zero lost, merge self742/6725=11.03%. PSS peak9819.6 MiB,
+  final9499.3 MiB; texture9065→7424 MiB, upload1850→1675 MiB, tileheaps3936 MiB
+  with60750/62976 assigned and1572 reusable slots. Retired2225637→1019974.
+  Last10 interval median224.05 ms/f, copy-back28.55 ms/f; not frame-weighted,
+  not an FPS ratio. Capture4968 still shows damaged car/geometry, not a pass.
 - Earlier runs were not unattended: input records include manual Enter. User
   explicitly requests autonomous startup now. No source-level intro skip returns.
 - Same-session overnight continuation: aut_2299b3e500017uakLhp5Jdn7gr, every
-  20 min, expires 09:00 +03; morning stop/report aut_22993b38a0013RMnrnQrT6hFqd.
+  20 min, expires 09:00 +03; morning stop/report aut_229a39ef6001PD1Qwy5UZNWOBc.
   External nightly driver/helper are syntax-checked and use run-local immutable
   launch snapshots and a single-run flock. X11 helper now refuses input on a
   locked/unknown desktop or unmapped window; use existing runtime-only key and
