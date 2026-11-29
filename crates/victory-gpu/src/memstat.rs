@@ -137,6 +137,11 @@ pub fn report() -> String {
         let freed: [u64; 6] = std::array::from_fn(|i| BUFFER_FREED[i].load(Relaxed));
         let (large_made, large_reused, large_free) = crate::host::large_buffer_stats();
         let (held, shown) = crate::descriptor::host::publication_stats();
+        if let Some(tiles) = crate::shadow::tile_occupancy() {
+            let _ = write!(line, ", tile occupancy 64KiB slots {}/{}, reusable {}, deferred {}, unused {}, idle heaps {}, <=25% assigned heaps {}",
+                tiles.assigned, tiles.committed, tiles.reusable, tiles.deferred,
+                tiles.unused, tiles.idle_heaps, tiles.low_heaps);
+        }
         let _ = write!(line, ", texture publication held {held} shown {shown}");
         let _ = write!(line, ", buffer churn made {made:?} freed {freed:?}, oversized made {large_made:?} reused {large_reused:?} free {} MiB", mib(large_free));
         if let Some((started, finished, flights, retired)) = crate::host::resource_backlog() {

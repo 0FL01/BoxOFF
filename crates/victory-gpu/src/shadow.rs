@@ -4271,6 +4271,59 @@ pub(crate) fn vram_tile_stats() -> (u64, u64, u64) {
     )
 }
 
+/// Tile counts, not total VRAM: assigned includes tiles still held by the
+/// retirement queue outside this pool. No resource lifetime is changed here.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TileOccupancy {
+    pub committed: usize,
+    pub assigned: usize,
+    pub reusable: usize,
+    pub deferred: usize,
+    pub unused: usize,
+    pub idle_heaps: usize,
+    pub low_heaps: usize,
+}
+
+fn count_tile_occupancy(
+    heaps: usize,
+    heads: [Option<(usize, u32)>; 2],
+    ready: impl Iterator<Item = usize>,
+    pending: impl Iterator<Item = usize>,
+) -> TileOccupancy {
+    let mut spare = vec![0usize; heaps];
+    let mut held_back = vec![0usize; heaps];
+    let mut unused = 0;
+    for (heap, used) in heads.into_iter().flatten() {
+        let slack = POOL_TILES.saturating_sub(used) as usize;
+        spare[heap] += slack;
+        unused += slack;
+    }
+    let mut reusable = 0;
+    for heap in ready { spare[heap] += 1; reusable += 1; }
+    let mut deferred = 0;
+    for heap in pending { held_back[heap] += 1; deferred += 1; }
+    let mut result = TileOccupancy {
+        committed: heaps * POOL_TILES as usize, assigned: 0, reusable, deferred,
+        unused, idle_heaps: 0, low_heaps: 0,
+    };
+    for (spare, pending) in spare.into_iter().zip(held_back) {
+        let assigned = (POOL_TILES as usize).saturating_sub(spare + pending);
+        result.assigned += assigned;
+        result.idle_heaps += usize::from(assigned == 0 && pending == 0);
+        result.low_heaps += usize::from(assigned > 0 && assigned <= POOL_TILES as usize / 4);
+    }
+    result
+}
+
+/// Logging must not wait behind allocation/unmap work or reclaim any tiles.
+pub(crate) fn tile_occupancy() -> Option<TileOccupancy> {
+    let pool = TILES.try_lock().ok()?;
+    let ready = pool.free_l0.free.iter().chain(&pool.free_l1.free).map(|t| t.heap);
+    let pending = pool.free_l0.pending.iter().chain(&pool.free_l1.pending)
+        .flat_map(|(_, tiles)| tiles.iter().map(|t| t.heap));
+    Some(count_tile_occupancy(pool.heaps.len(), [pool.l0_head, pool.l1_head], ready, pending))
+}
+
 fn vram_tiles_limit_mb() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
@@ -7258,6 +7311,24 @@ mod tests {
 
         assert_eq!(free.pop(15), Some(3));
         assert_eq!(free.pop(15), None);
+    }
+
+    #[test]
+    fn tile_occupancy_separates_free_deferred_and_unallocated_capacity() {
+        let stats = count_tile_occupancy(2, [Some((1, 2)), None],
+            std::iter::repeat_n(0, 511), std::iter::once(1));
+        assert_eq!(stats, TileOccupancy {
+            committed: 1024, assigned: 2, reusable: 511, deferred: 1,
+            unused: 510, idle_heaps: 0, low_heaps: 2,
+        });
+        let idle = count_tile_occupancy(1, [None, None],
+            std::iter::repeat_n(0, 512), std::iter::empty());
+        assert_eq!(idle.assigned, 0);
+        assert_eq!(idle.idle_heaps, 1);
+        let delayed = count_tile_occupancy(1, [None, None],
+            std::iter::repeat_n(0, 511), std::iter::once(0));
+        assert_eq!(delayed.assigned, 0);
+        assert_eq!(delayed.idle_heaps, 0, "a fence-delayed heap is not idle/releasable");
     }
 
     #[test]
