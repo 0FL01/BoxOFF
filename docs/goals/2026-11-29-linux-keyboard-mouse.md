@@ -113,12 +113,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Windows, like the files module and folder() implementation it exercises.
 
 ## Current Checkpoint
-- Closes R7: first two runs reached menus/loading with working live Raw Input,
-  but exited code 3 before in-world control verification. A synthetic compiler
-  probe proved the SDK 8.1 d3dcompiler dependency cannot compile vs_5_1. Replaced
-  it only in external runtime/prefix with the already-installed modern Microsoft
-  DLL (10.0.26100.3916); the same probe now passes. Current third run uses diag,
-  Wine process/debug-output logs and a termination backtrace, same prefix/data.
+- Closes R7: third run localized exit code 3 to Wine's vkCreateGraphicsPipelines
+  Unix-call exception 0xc0000005 at the first mesh pipeline. Modern compiler
+  removed the separate vs_5_1 error but not the fault. Final bounded experiment:
+  use only the newer installed Proton Experimental vkd3d DLL pair in the same
+  prefix/data (backups retained), without changing Wine, GPU source or game.
+  If unsuccessful, restore original vkd3d and report this proven runtime blocker.
 - Stop or replan on a proven external graphics-runtime blocker; do not rewrite
   GPU/memory algorithms as part of input validation.
 

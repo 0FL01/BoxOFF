@@ -225,12 +225,14 @@ cargo xwin build --profile diag --target x86_64-pc-windows-msvc -p victory --fea
 The ignored `.env.boxon-input` in the local workspace holds this machine's
 Proton/prefix/runtime/title paths, alongside ignored `victory.toml`. The local
 Proton 11.0 prefix has already been initialized. Its native-only compiler
-override required Microsoft's x64 `d3dcompiler_47.dll`, extracted from the
-[Windows SDK CAB](https://download.microsoft.com/download/B/0/C/B0C80BA3-8AD6-4958-810B-6882485230B5/standalonesdk/Installers/61d57a7a82309cd161a854a6f4619e52.cab)
-using the Winetricks `d3dcompiler_47` recipe. The DLL is stored only under the
-external local runtime/prefix; the Wine builtin was backed up. No DLL is added
-to the source tree. A fresh prefix with `d3dcompiler_47=n` needs this prerequisite
-again. After sourcing the environment, this is safe and starts **no game**:
+override needs a **modern Windows 10+** x64 `d3dcompiler_47.dll` with Shader Model
+5.1 support. Initial CLI checks used an SDK 8.1 DLL from the Winetricks recipe;
+the approved game run exposed that it cannot compile `vs_5_1`. The local runtime
+and prefix now contain the already-installed Microsoft version 10.0.26100.3916,
+which passes a synthetic `D3DCompile(vs_5_1)` probe (S_OK versus 0x8876086c with the
+old DLL). Both old builtin/SDK DLLs are backed up outside the repository. No DLL
+is added to source control. A fresh prefix with `d3dcompiler_47=n` would need the
+modern DLL again; normal launches do not recreate this prepared prefix.
 
 The local launch environment pins one persistent `STEAM_COMPAT_DATA_PATH` and
 matching `WINEPREFIX`, plus the same external `VICTORY_DATA_DIR` for every build
@@ -239,6 +241,8 @@ MangoHud is enabled by default through its Vulkan implicit layer (`MANGOHUD=1`)
 and reads the existing user `MangoHud.conf` via `MANGOHUD_CONFIGFILE`; the user's
 configuration is not copied or edited. In this installation its F3 HUD toggle
 and 165 FPS limit therefore also apply to Boxon.
+
+After sourcing the environment, this is safe and starts **no game**:
 
 ```sh
 source .env.boxon-input
@@ -304,5 +308,39 @@ placed-layer file types absent from its allowlist. Their contents match HEAD;
 the new/changed input/config/docs files add no policy violations. These unrelated
 policy issues were not “fixed” by weakening the allowlist.
 
-Full logs live outside the repo in the session's `boxon-input-*.log` files under
-`$HOME/.cache/opencode-tmp/opencode`. **No game execution has been performed.**
+Full no-game logs live outside the repo in the session's `boxon-input-*.log`
+files under `$HOME/.cache/opencode-tmp/opencode`. Those checks preceded approval;
+the subsequent approved game observations are recorded below.
+
+## Approved live smoke-test (2026-11-29)
+
+The user explicitly approved a first game run, then requested default MangoHud
+using the existing configuration and one persistent prefix/profile.
+
+- The first launch rendered first-run menus and reached loading. Runtime logs
+  show one virtual gamepad (device 4), keyboard (device 5), Raw Input registration
+  and live slot-4 recording, with no physical gamepad required.
+- The second launch visibly displayed MangoHud using the existing user config.
+  No MangoHud config was rewritten; the installed Vulkan implicit layer provides
+  activation without a separate GL preload wrapper.
+- The same prefix/data were reused. The next launch skipped the agreement screen
+  and reached the loading illustration; Player and SettingsProfileSettings saves
+  exist under the stable external title/user data tree. The agent did not accept
+  legal terms, create a replacement prefix, clear saves or rotate user profiles.
+- An actual Wine/XWayland transport check injected F5 and relative mouse motion:
+  Vehicle → Foot transitions appeared in the runtime log; motion appeared in the
+  recorded virtual right stick, reverse motion while F2-released did not, and
+  motion after F2-recapture appeared again. This is an OS-level synthetic input
+  check, **not** proof of camera behavior inside the game world.
+- The game stopped before in-world control testing. A diagnostic run localized
+  process exit code 3 to `vkCreateGraphicsPipelines: Exception 0xc0000005 in Unix
+  call` when creating the first mesh pipeline. That run used the modern compiler;
+  upgrading it fixed the separate vs_5_1 dependency problem, not this Vulkan fault.
+  The fault also occurred before MangoHud was enabled. No GPU/memory algorithm
+  or title executable was patched for these tests.
+
+Logs, input recordings and game-only screenshots are outside the source tree,
+under the local `BOXON_INPUT_DIR` in `smoke-*` directories. Menu/loading FPS is
+not reported as gameplay performance. In-world walking/aim/fire/vehicles,
+subjective sensitivity, map/phone semantics and gameplay replay remain unverified
+until the graphics-runtime blocker is removed.
