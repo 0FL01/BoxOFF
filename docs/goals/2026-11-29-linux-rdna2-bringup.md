@@ -27,7 +27,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - R2 (P1): Adapt BC7 dictionary index fix and the two named regression tests.
   - Acceptance: no skipped dictionary index; other BC formats keep passing.
   - Primary evidence: `cargo test -p victory-formats`.
-  - Status: pending
+  - Status: verified
+  - Evidence: adapted BrayanOfficiel/VIctory-linux 8a79f3b546ea semantics (no
+    comparison-only environment toggle); both named tests; victory-formats
+    40 passed / 5 ignored, including synthetic BC1–BC7 layout round trips.
 - R3 (P2): Optional `VICTORY_SKIP_INTRO=end` (or equivalent), donor Bink seam,
   restricted to confirmed startup movies; unknown/story movies pass unchanged.
   - Acceptance: no session-wide movie bypass or asset changes; regression
@@ -103,6 +106,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 ## Checkpoint History
 - 2026-11-29: contract frozen after named local docs/config and latest experiment
   inspection. Latest user instruction revokes automatic further game launches.
+- 2026-11-29: R2 verified; BC7 reads all 32 words after widths for every entry.
+  Existing BC layout/decoder checks pass; no game textures required.
 
 ## Completion
 - Not complete; gameplay approval boundary remains in force.

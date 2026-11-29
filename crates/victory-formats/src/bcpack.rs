@@ -210,7 +210,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|entry| {
+            .map(|_| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,18 +222,12 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                if entry == 0 {
-                    // The first entry has all 32 indices right after the
-                    // width bytes; every later entry repeats the widths first.
-                    for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
-                    }
-                } else {
-                    r.u16();
-                    // Only 15 slots for set 1, which no entry uses (0 bits).
-                    for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
-                    }
+                // All entries have 32 indices immediately after the widths.
+                // For entries after 0 the repeated widths word IS pixel 0's
+                // index, not padding. Skipping it shifts both index sets.
+                // BrayanOfficiel/VIctory-linux 8a79f3b546ea (BCPack.dll oracle).
+                for v in ix.ix.as_flattened_mut() {
+                    *v = r.u16() as i16;
                 }
                 (ep, ix)
             })
@@ -1236,9 +1230,25 @@ mod tests {
     #[test]
     fn bc7_dictionary_entries_keep_their_indices() {
         let t = super::Tables::builtin().unwrap();
-        // Entry 0 has no repeated width word; later entries repeat the widths.
+        // Entry 0 has no repeated width word; later entries use it as index 0.
         assert_eq!(t.bc7[0].1.ix[0][..3], [2, 1, 0]);
-        assert_eq!(t.bc7[1].1.ix[0][..3], [1, 0, 0]);
+        let widths = i16::from(t.bc7[1].1.bits[0]) | i16::from(t.bc7[1].1.bits[1]) << 8;
+        assert_eq!(t.bc7[1].1.ix[0][..3], [widths, 1, 0]);
+    }
+
+    /// Dictionary layout confirmed by the donor against Microsoft's decoder:
+    /// set 1 has no index bits; entries after 0 start with the widths word.
+    #[test]
+    fn bc7_dictionary_indices_line_up() {
+        let t = super::Tables::builtin().unwrap();
+        for (k, (_, ix)) in t.bc7.iter().enumerate() {
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert!(
+                ix.bits[1] == 0 && (k == 0 || ix.ix[0][0] == widths),
+                "entry {k}: {:?}",
+                ix.ix
+            );
+        }
     }
 
     use super::*;
