@@ -593,6 +593,9 @@ extern "system" fn copy_page_mappings(
             at = next;
         }
     }
+    if ops.is_empty() {
+        return S_OK;
+    }
     queue(this).timeline.submit(Op::Work(Box::new(move || {
         apply_page_mappings(map, pool, &ops)
     })));
@@ -600,9 +603,24 @@ extern "system" fn copy_page_mappings(
 }
 
 fn apply_page_mappings(map: crate::resource::PageMapper, pool: u64, ops: &[PageOp]) {
-    // Not under a submission's reads and writes of title memory.
+    // Not under a submission's reads and writes of title memory that overlap `ops`.
     #[cfg(windows)]
-    let _quiet = crate::host::host().map(|h| h.hold_submissions());
+    let _quiet = {
+        let mut ranges: Vec<(usize, usize)> = ops
+            .iter()
+            .filter_map(|&op| match op {
+                PageOp::Copy { at, len, .. } | PageOp::Unmap { at, len } if len > 0 => {
+                    Some((at as usize, at.saturating_add(len) as usize))
+                }
+                PageOp::Fill { at, count, .. } if count > 0 => {
+                    Some((at as usize, at.saturating_add(count * PAGE) as usize))
+                }
+                _ => None,
+            })
+            .collect();
+        crate::host::join_ranges(&mut ranges, std::iter::empty());
+        crate::host::host().map(|h| h.hold_submissions_for(&ranges))
+    };
     let mut ok = true;
     for &op in ops {
         ok &= match op {

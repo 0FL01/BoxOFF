@@ -2264,14 +2264,12 @@ impl Shadow {
         } else if mode != NOT_WATCHED {
             let skip = cold_skip();
             let mut marks = Vec::new();
-            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let start = self.start as usize;
             let base = start / PAGE;
             let (p0, p1) = (from / PAGE, (to - 1) / PAGE);
             if mode == 1
                 && !self.page_epochs.is_empty()
                 && p1 < base + self.page_epochs.len()
-                && (p0 * PAGE).max(start) >= from
-                && ((p1 + 1) * PAGE).min(end) <= to
                 && crate::watch::ahead_covers(from, to).is_some()
                 && (p0..=p1).all(|p| {
                     let ep = self.page_epochs[p - base].load(Ordering::Acquire);
@@ -2435,7 +2433,7 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let max_p = base + self.page_epochs.len();
         let (p0, p1) = (from / PAGE, ((to - 1) / PAGE).min(max_p.saturating_sub(1)));
-        let use_sparse_epochs = sparse_epochs_enabled() && self.sparse.is_some();
+        let use_sparse_epochs = sparse_epochs_enabled() && !self.page_epochs.is_empty();
         let ahead_covered = use_sparse_epochs && crate::watch::ahead_covers(from, to).is_some();
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let mut ww_runs: Vec<(usize, usize)> = Vec::new();
@@ -2566,8 +2564,7 @@ impl Shadow {
                     add(C::Checked, (re - rs) as u64);
                     add(C::Unchanged, (re - rs).saturating_sub(n) as u64);
                 }
-            } else if self.sparse.is_some()
-                && let Some((now, written)) = {
+            } else if let Some((now, written)) = {
                     marks.clear();
                     crate::watch::writes_marked(rs, re, false, skip.then_some(&mut marks))
                 }
@@ -5292,6 +5289,13 @@ fn find_copy_inner(address: u64, len: u64) -> Option<(Arc<Shadow>, bool)> {
 /// the host does not bound): in memory outside buffers, one with at least
 /// `reach` bytes after `address`. A window ending sooner than the data read
 /// through the view is a GPU page fault.
+pub(crate) fn has_direct_in(start: u64, end: u64) -> bool {
+    start < end
+        && windows_of_memory()
+            .range(..end)
+            .any(|(_, s)| s.start + s.len > start)
+}
+
 pub(crate) fn find_reaching_with_end(address: u64, reach: u64) -> Option<(Arc<Shadow>, Option<u64>)> {
     if address == 0 {
         return None;

@@ -145,6 +145,7 @@ struct Flight {
     late: Vec<(usize, usize, usize, bool)>,
     late_refresh: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     written_ranges: Vec<(usize, usize)>,
+    land_ranges: Vec<(usize, usize)>,
     card_plan: Option<crate::card::CardPlan>,
 }
 // SAFETY: `HostList` and COM resources inside `Flight` are free-threaded and moved to one worker at landing.
@@ -161,6 +162,7 @@ struct Line {
     line: std::collections::VecDeque<Late>,
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     written: Vec<(usize, usize)>,
+    settling_ranges: Vec<(usize, usize)>,
     lists: usize,
     settling: bool,
     poke: bool,
@@ -173,6 +175,7 @@ impl Line {
             line: std::collections::VecDeque::new(),
             in_hand: Vec::new(),
             written: Vec::new(),
+            settling_ranges: Vec::new(),
             lists: 0,
             settling: false,
             poke: false,
@@ -207,7 +210,10 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
-fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+pub(crate) fn join_ranges(
+    ranges: &mut Vec<(usize, usize)>,
+    more: impl IntoIterator<Item = (usize, usize)>,
+) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     if ranges.len() <= 1 {
         return;
@@ -421,11 +427,19 @@ fn relay_worker() {
             line.settling = true;
             let drained: Vec<Late> = line.line.drain(..n).collect();
             line.in_hand.clear();
+            line.settling_ranges.clear();
+            let mut more_settling = Vec::new();
             for item in &drained {
-                if let Late::Write(at, what, bytes) = item {
-                    line.in_hand.push((*at, *what, *bytes));
+                match item {
+                    Late::Run(f) => more_settling.extend_from_slice(&f.land_ranges),
+                    Late::Write(at, what, bytes) => {
+                        line.in_hand.push((*at, *what, *bytes));
+                        more_settling.push((*at, at.saturating_add(*bytes)));
+                    }
+                    Late::Signal(..) => {}
                 }
             }
+            join_ranges(&mut line.settling_ranges, more_settling);
             drained
         };
         if let Some(Some(host)) = HOST.get() {
@@ -1314,6 +1328,9 @@ pub(crate) struct HostList {
     /// Dispatches and buffer copies recorded since the reset: what may have
     /// written indirect arguments (`crate::indirect` clamps hoisted before).
     writes: std::sync::atomic::AtomicU64,
+    /// Whether any shader writing memory (`writes_memory`), resolve, or clear
+    /// recorded since the previous UAV barrier on this list.
+    uav_dirty: std::sync::atomic::AtomicBool,
     /// Buffers for clamped indirect arguments when this list holds the
     /// clamps of the list after it (`clamp_room`).
     clamp_chunks: Mutex<ClampChunks>,
@@ -1941,6 +1958,7 @@ impl Host {
                 kept: Mutex::default(),
                 work: Mutex::default(),
                 writes: Default::default(),
+                uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 clamp_chunks: Mutex::default(),
                 gather: Mutex::default(),
                 pipelines: Mutex::default(),
@@ -2300,6 +2318,55 @@ impl Host {
         guard
     }
 
+    /// Range-targeted variant of [`Host::hold_submissions`]: waits only for
+    /// in-flight `relay_land` items that overlap `remap_ranges`, or falls back
+    /// to a full drain if any direct GPU window covers a remap range.
+    pub(crate) fn hold_submissions_for(
+        &self,
+        remap_ranges: &[(usize, usize)],
+    ) -> std::sync::MutexGuard<'_, u64> {
+        let guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if !relay() || remap_ranges.is_empty() {
+            return guard;
+        }
+        if remap_ranges
+            .iter()
+            .any(|&(a, b)| crate::shadow::has_direct_in(a as u64, b as u64))
+        {
+            relay_wait(WHY_SYNC, |l| l.line.is_empty() && !l.settling);
+            return guard;
+        }
+        relay_wait(WHY_READ, |l| {
+            if l.settling
+                && remap_ranges
+                    .iter()
+                    .any(|&(a, b)| touches(&l.settling_ranges, a, b))
+            {
+                return false;
+            }
+            for item in &l.line {
+                match item {
+                    Late::Run(f) => {
+                        if remap_ranges
+                            .iter()
+                            .any(|&(a, b)| touches(&f.land_ranges, a, b))
+                        {
+                            return false;
+                        }
+                    }
+                    Late::Write(at, _, n) => {
+                        if touches(remap_ranges, *at, at.saturating_add(*n)) {
+                            return false;
+                        }
+                    }
+                    Late::Signal(..) => {}
+                }
+            }
+            true
+        });
+        guard
+    }
+
     /// Runs closed lists; waits synchronously when CPU copy-back, readbacks, or
     /// bottom-of-pipe writes require GPU completion, or returns asynchronously
     /// so CPU recording overlaps GPU execution.
@@ -2364,6 +2431,7 @@ impl Host {
                 late: Vec::new(),
                 late_refresh: Vec::new(),
                 written_ranges: Vec::new(),
+                land_ranges: Vec::new(),
                 card_plan: None,
             };
             {
@@ -3009,6 +3077,22 @@ impl Host {
                 );
                 let mut _early_copies = early.copies;
                 _early_copies.extend(early.copied);
+                let mut land_ranges = Vec::new();
+                join_ranges(
+                    &mut land_ranges,
+                    written_ranges
+                        .iter()
+                        .copied()
+                        .chain(back.iter().flat_map(|(_, r)| r.iter().copied()))
+                        .chain(card_writes.iter().map(|&(_, a, l)| (a, a.saturating_add(l))))
+                        .chain(batch.late.iter().flat_map(|&(dst, src, len, title_dst)| {
+                            title_dst
+                                .then_some((dst, dst.saturating_add(len)))
+                                .into_iter()
+                                .chain(std::iter::once((src, src.saturating_add(len))))
+                        }))
+                        .chain(batch.late_refresh.iter().map(|&(_, a, l)| (a, a.saturating_add(l)))),
+                );
                 let flight = Flight {
                     number: this_submission,
                     fence: *submitted,
@@ -3020,6 +3104,7 @@ impl Host {
                     late: batch.late,
                     late_refresh: batch.late_refresh,
                     written_ranges: written_ranges.clone(),
+                    land_ranges,
                     card_plan: deferred_card,
                 };
                 {
@@ -3719,6 +3804,7 @@ impl HostList {
         self.deferred().clear();
         *self.work.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         self.writes.store(0, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run() = None;
         self.title_calls.store(0, Ordering::Relaxed);
@@ -4305,6 +4391,14 @@ impl HostList {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.gather_close();
         self.dispatch_runs_close();
+    }
+
+    pub(crate) fn mark_uav_dirty(&self) {
+        self.uav_dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_uav_dirty(&self) -> bool {
+        self.uav_dirty.swap(false, Ordering::Relaxed)
     }
 
     /// Counts a title dispatch: as [`HostList::count_write`], except that
@@ -7194,8 +7288,11 @@ impl Meter {
                 let [p_ask, p_uw, p_dp, p_bl, p_card] = [0, 1, 2, 3, 4].map(|i| {
                     PREP_STAGE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / beside_frames
                 });
+                let uav_emit = crate::list::UAV_BARRIERS[0].swap(0, Ordering::Relaxed);
+                let uav_skip = crate::list::UAV_BARRIERS[1].swap(0, Ordering::Relaxed);
                 tracing::info!(
-                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms"
+                    "prep stages: ask {p_ask:.1} ms, under_writes {p_uw:.1} ms, deferred+preludes {p_dp:.1} ms, bindless {p_bl:.1} ms, card {p_card:.1} ms; uav barriers: {uav_emit} emitted, {uav_skip} elided ({:.1}/f)",
+                    uav_skip as f64 / beside_frames,
                 );
             }
             #[cfg(feature = "diagnostics")]
@@ -8775,6 +8872,7 @@ impl Host {
             }
             line.lists = lists;
             join_ranges(&mut line.written, more_written);
+            line.settling_ranges.clear();
             line.settling = false;
             line.poke = true;
             line.line.is_empty()

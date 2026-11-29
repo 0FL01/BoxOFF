@@ -662,6 +662,14 @@ fn coalesce_barriers(barriers: Vec<Barrier>) -> Vec<Barrier> {
     out
 }
 
+pub(crate) static UAV_BARRIERS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn uav_elide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_ELIDE").is_none_or(|v| v != "0"))
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -675,9 +683,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(&list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for shader writes when UAV state may be dirty.
+        let elide = uav_elide();
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            b.kind != 1
+                && !b.first.is_null()
+                && (!elide
+                    || b.kind == 2
+                    || (b.kind == 0 && ((b.second >> 32) as u32 & 0x8) != 0))
+                && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
         }
@@ -685,7 +699,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             list.dispatch_runs_close();
             with_state(this, |_, state| state.synced());
         }
-        let host = coalesce_barriers(host);
+        let mut host = coalesce_barriers(host);
+        if host.iter().any(|b| b.kind == 2) {
+            if elide && !list.take_uav_dirty() {
+                host.retain(|b| b.kind != 2);
+                UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let mut seen_global = false;
+                host.retain(|b| {
+                    if b.kind == 2 && b.first.is_null() {
+                        if seen_global {
+                            return false;
+                        }
+                        seen_global = true;
+                    }
+                    true
+                });
+                UAV_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -2234,11 +2266,17 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         list.dispatch_runs_close();
         with_state(this, |_, state| state.synced());
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if !uav_elide() || list.take_uav_dirty() {
+            UAV_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            // SAFETY: the same layout; no resource named.
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        } else {
+            UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);

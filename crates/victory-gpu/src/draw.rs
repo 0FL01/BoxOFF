@@ -1741,7 +1741,11 @@ impl State {
         }
         list.count_direct_dispatch();
         list.count_work();
-        self.buffers_written();
+        if p.writes_memory {
+            list.mark_uav_dirty();
+            list.gather_close();
+            self.buffers_written();
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         // Depth textures it wrote as images get what it wrote; then the
         // title's state goes back on the list.
@@ -1750,7 +1754,11 @@ impl State {
             .first()
             .and_then(|s| s.shader.ambient)
             .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role, &made));
-        if crate::twin::resolve(list) | lit {
+        let twin_ran = crate::twin::resolve(list);
+        if twin_ran {
+            list.mark_uav_dirty();
+        }
+        if twin_ran | lit {
             self.host_state_lost(list);
         }
     }
@@ -1885,6 +1893,7 @@ impl State {
                     list.count_work();
                     list.dispatch_runs_close();
                     if self.may_store() {
+                        list.mark_uav_dirty();
                         list.gather_close();
                         self.batch = None;
                     }
@@ -2510,6 +2519,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.writes_memory) {
+            list.mark_uav_dirty();
             list.gather_close();
             self.batch = None;
         }
@@ -2934,7 +2944,11 @@ impl State {
         if kind == DISPATCH {
             list.count_dispatch();
             list.count_work();
-            self.buffers_written();
+            if p.writes_memory {
+                list.mark_uav_dirty();
+                list.gather_close();
+                self.buffers_written();
+            }
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             if !joined {
                 let has_twin = crate::twin::any_written();
@@ -2946,6 +2960,9 @@ impl State {
                 if has_twin || miss_role.is_some() {
                     unsettle_indirect(list);
                     let twin_ran = has_twin && crate::twin::resolve(list);
+                    if twin_ran {
+                        list.mark_uav_dirty();
+                    }
                     let lit = miss_role
                         .is_some_and(|role| self.ambient(list, p, role, &compute_made));
                     if twin_ran || lit {
