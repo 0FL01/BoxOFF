@@ -9,7 +9,7 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 ---
 
 <!-- BOXON:BENCH:START -->
-<!-- boxon_best_fps=24.2 best_label=L279 -->
+<!-- boxon_best_fps=38.1 best_label=L284 -->
 ## Status at a Glance (`2026-11-29`)
 
 **Reference rig:** CachyOS Linux (`7.3.4`) · Custom Wine + `vkd3d-proton` + Mesa RADV · AMD Radeon RX 6800 16 GB (RDNA2) · Ryzen 9 5900X · 62 GiB RAM · Series X profile
@@ -17,8 +17,8 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 | Metric | Current Verified Result (RX 6800 on Linux) |
 |--------|--------------------------------------------|
 | **Boot & menus** | **60 fps** settled |
-| **In-world peak** | **24.2 fps** (`41.3 ms/f`) outdoors on **L279** (`0` GPUVM faults) — **3.61×** over `6.7 fps` release baseline |
-| **Next milestone** | **25.0 fps** (`40.0 ms/f`) · Playable target **30.0 fps** (`33.3 ms/f`) |
+| **In-world peak** | **38.1 fps** (`26.2 ms/f`) outdoors on **L284** (`0` GPUVM faults) — **5.69×** over `6.7 fps` release baseline |
+| **Next milestone** | **40.0 fps** (`25.0 ms/f`) · Playable target **30.0 fps** (`33.3 ms/f`) |
 | **Indoors peak** | Up to **22.9 fps** (`43.6 ms/frame`) |
 | **Cutscenes** | Up to **14.6 fps** |
 | **Stability** | **0** `0x887A0005` GPUVM / page faults across verified runs |
@@ -28,12 +28,12 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 
 | Loop | Peak FPS | Frame Time | CPU Prep | Proton / Sync | GPU (RADV) | Faults |
 |------|----------|------------|----------|---------------|------------|--------|
-| **L279 ★** | **24.2 fps** | `41.3 ms` | `17.5 ms` | `22.5 ms` | `0.0 ms` | `0` |
-| **L272** | **20.7 fps** | `48.4 ms` | `20.3 ms` | `26.8 ms` | `0.0 ms` | `0` |
-| **L271** | **23.4 fps** | `42.8 ms` | `18.3 ms` | `22.9 ms` | `0.0 ms` | `0` |
-| **L266** | **20.0 fps** | `50.1 ms` | `23.0 ms` | `25.8 ms` | `0.0 ms` | `0` |
-| **L265** | **17.3 fps** | `57.9 ms` | `26.4 ms` | `29.8 ms` | `0.0 ms` | `0` |
-| **L264** | **6.1 fps** | `165.1 ms` | `64.1 ms` | `23.2 ms` | `76.2 ms` | `0` |
+| **L291** | **29.6 fps** | `33.8 ms` | `25.1 ms` | `6.0 ms` | `0.0 ms` | `0` |
+| **L290** | **36.4 fps** | `27.5 ms` | `20.7 ms` | `5.1 ms` | `0.0 ms` | `0` |
+| **L289** | **37.9 fps** | `26.4 ms` | `21.0 ms` | `3.6 ms` | `0.0 ms` | `0` |
+| **L287** | **37.5 fps** | `26.6 ms` | `18.8 ms` | `5.9 ms` | `0.0 ms` | `0` |
+| **L286** | **28.4 fps** | `35.2 ms` | `23.3 ms` | `9.9 ms` | `0.0 ms` | `0` |
+| **L285** | **31.3 fps** | `32.0 ms` | `21.5 ms` | `8.7 ms` | `0.0 ms` | `0` |
 <!-- BOXON:BENCH:END -->
 
 ---
