@@ -306,6 +306,17 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     illustration. Desktop remained locked; no XTest, focus change, unlock,
     new input mechanism or runtime source edit. This verifies loading only,
     not controllable gameplay.
+    Follow-up 022642 disproves fixed-delay reliability: recorded Enter/A at
+    20.524 s, but capture remains at actual ACCOUNT PICKER / PLAYER A prompt.
+    Never call its 165 fps/low memory a speedup. Driver now waits for a fresh
+    internal capture matching that confirmed footer, then appends one Enter to
+    existing KEYS_FILE. External template/glyph/colour matcher passes two
+    positive prompt frames and three negative black/loading/3D frames. Actual
+    night-merge-after-prompt-023342 rejects the black frame at15 s, matches the
+    actual account footer at25 s (IoU1/colour error0), requests exactly one
+    Enter. Input record has Enter/A at23.900 s and release24.105 s; Resolve
+    begins at02:34:47.426+03, with desktop still locked. Verified title loading,
+    not control or world correctness.
 - R21: Run evidence-driven overnight prototypes, validated commits and pushes.
   - Source: latest user "профилируй/прототипируй и улучшай всю ночь, ставь себе
     там цель ... и коммиты пуши делать".
@@ -382,9 +393,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   nightly driver now uses existing VICTORY_KEYS=20:Enter and input recording,
   plus internal game-resource captures requested with want files. Revised old
   binary run night-merge-before-internal-022110 completed at 300 s (124), both
-  observer/profiler exit0. R20 input/loading verified. New merge diagnostics
-  comparison is now active under the same 300 s bound/internal capture/input;
-  read its result after automatic completion, do not overlap a build.
+  observer/profiler exit0. Fixed-delay Enter worked once but the following
+  022642 new-runtime arm stayed at account selection (profiler correctly refused
+  a scene sample); no runtime performance comparison is possible from it.
+  Prompt-aware merge-after-prompt retry is active under 300 s bound; actual
+  prompt matching (not repeated blind input) now gates one KEYS_FILE Enter.
+  Read its result after automatic completion; do not overlap a build.
 - Copy-back prototype: merge_gpu_writes_mut_avx2 was 8.12% of all baseline late
   CPU samples (1096/13499, zero lost; partial ~28 s capture at run end).
   Changed blocks previously repeated scalar reads/writes of WC memory. SIMD
@@ -399,8 +413,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   If no eligible tiles, do not enable unsafe age-only mode 1 or lower lifetimes.
 - Before attributing a budget effect, expose the existing CARD_BYTES pair in
   memstat and a memory-only one-shot of the existing texture census (avoid
-  wantall's render-target dumps). No-policy-change prototype patch is prepared
-  externally as boxon-memory-evidence-next.patch, not applied/built during A/B.
+  wantall's render-target dumps). That minimal no-policy-change source prototype
+  is now applied to card.rs/memstat.rs/capture.rs, but NOT built or used in the
+  active merge A/B. After its completion, build/validate this diagnostic increment
+  before the isolated memory runs. External patch copy: boxon-memory-evidence-next.patch.
   Current complete baseline has no card-engine-ready/placement log; source
   routes default sparse buffers around CardState. A card-budget run without
   actual live card bytes would be a misleading no-op.

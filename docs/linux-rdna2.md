@@ -761,9 +761,22 @@ injection or a new input mechanism. Existing diagnostics `VICTORY_CAPTURE` and
 one-shot `want` files capture only the game's presented resource even with an
 unmapped desktop window. Revised `night-merge-before-internal-022110` records
 Enter at **20.422 s**: internal frame 679 before the pulse is black, frame 2048
-after it is the loading illustration. This confirms unattended loading with
-the desktop still locked; it does **not** establish gameplay/control. No input
-source change, XTest/focus injection, desktop unlock or intro/movie bypass.
+after it is the loading illustration. This confirmed unattended loading once,
+but follow-up `022642` records the same Enter/A pulse at 20.524 s and still
+remains on the actual **ACCOUNT PICKER / PLAYER A** prompt. Its 165 fps, low RAM
+and missing Resolve event are **not** a performance win or a merge regression
+diagnosis. The profiler correctly refuses to call it a scene sample.
+
+The revised input observer uses a fresh internal frame and the confirmed
+account-selection footer (external-only image template; glyph overlap plus
+colour difference) before appending **one** Enter to existing `VICTORY_KEYS_FILE`.
+Offline checks accept two actual prompt frames and reject black, loading art
+and damaged 3D. Actual `night-merge-after-prompt-023342` rejects the15 s black
+frame and matches the25 s account footer (glyph IoU1, colour error0), then asks
+for one Enter. Input recording has Enter/A at23.900 s and release24.105 s;
+the run reaches **Resolve at02:34:47.426+03**. This verifies prompt-aware
+unattended title loading, not control/correct rendering. No input-source change,
+XTest/focus injection, desktop unlock, continuous spam or intro/movie bypass.
 
 ### Profile-led copy-back prototype
 

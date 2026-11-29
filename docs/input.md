@@ -176,6 +176,11 @@ it does not send a desktop key or require an unlocked/focused window. Use a
 single scoped pulse for a confirmed startup prompt, not repeated story/menu
 skipping. This does not alter live keyboard/mouse focus gating.
 
+A fixed delay is not a readiness check: the observed account-selection prompt
+can appear after that pulse. For unattended comparisons, confirm the actual
+game prompt from a fresh internal capture, then use the on-demand key file
+below. A high-FPS account menu is not successful world loading or an FPS win.
+
 `VICTORY_KEYS_FILE` is the existing on-demand equivalent: append a supported
 key name such as `Enter` on a new line; each line is consumed once. Linux
 absolute paths use the same Wine Z: resolution as input recordings. Do not
