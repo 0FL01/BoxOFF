@@ -24,6 +24,8 @@ pub struct Config {
     pub test_titles: Vec<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
+    /// Keyboard/mouse settings, interpreted and validated by GameInput.
+    pub controls: toml::Table,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +33,8 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    #[serde(default)]
+    controls: toml::Table,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -46,7 +50,9 @@ struct FilePaths {
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        let explicit = std::env::var_os("VICTORY_CONFIG").map(PathBuf::from);
+        let explicit = std::env::var_os("VICTORY_CONFIG")
+            .map(PathBuf::from)
+            .map(host_path);
         let path = explicit
             .clone()
             .unwrap_or_else(|| PathBuf::from("victory.toml"));
@@ -70,7 +76,9 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        let mut config = Self::resolve(parsed.paths, source, |k| std::env::var_os(k))?;
+        config.controls = parsed.controls;
+        Ok(config)
     }
 
     fn resolve(
@@ -78,25 +86,34 @@ impl Config {
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
-        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let test_titles = match env("VICTORY_TEST_TITLES") {
+        let env_path = |k: &str| {
+            env(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .map(host_path)
+        };
+        let test_titles: Vec<_> = match env("VICTORY_TEST_TITLES") {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
             _ => file.test_titles,
-        };
+        }
+        .into_iter()
+        .map(host_path)
+        .collect();
         let cache_dir = env_path("VICTORY_CACHE_DIR")
-            .or(file.cache_dir)
+            .or(file.cache_dir.map(host_path))
             .map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("VICTORY_DATA_DIR")
-            .or(file.data_dir)
+            .or(file.data_dir.map(host_path))
             .map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config {
-            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
+            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir.map(host_path)),
             cache_dir,
             data_dir,
             test_titles,
             source,
+            controls: toml::Table::new(),
         })
     }
 
@@ -117,6 +134,20 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+/// Like GameInput's replay paths, accept Linux absolute paths under Wine's
+/// standard Z: mapping. One local config can be checked natively and used by
+/// the Windows runtime; drive/UNC/relative paths are left intact.
+fn host_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && s.starts_with('/')
+        && !s.starts_with("//")
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    path
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -193,6 +224,28 @@ mod tests {
         let text = include_str!("../../../victory.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
+        assert_eq!(
+            parsed
+                .controls
+                .get("enabled")
+                .and_then(toml::Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn unix_host_paths_work_in_native_checks_and_wine() {
+        let path = host_path(PathBuf::from("/home/player/boxon-cache"));
+        let expected = if cfg!(windows) {
+            r"Z:\home\player\boxon-cache"
+        } else {
+            "/home/player/boxon-cache"
+        };
+        assert_eq!(path, PathBuf::from(expected));
+        assert_eq!(
+            host_path(PathBuf::from(r"D:\cache")),
+            PathBuf::from(r"D:\cache")
+        );
     }
 
     #[test]

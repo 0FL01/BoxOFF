@@ -1,0 +1,308 @@
+# Keyboard and mouse (Linux/Proton)
+
+Boxon translates PC-style controls to the existing GameInput gamepad ABI. It
+does **not** inject native RAGE actions or require a physical controller.
+Windows/Wine/Proton is the runtime target; native Linux builds run pure tests
+and the configuration/inspection tools, not an evdev input backend.
+
+## Controls
+
+Defaults follow GTA V PC actions mapped to Xbox buttons. Actual GTA VI
+1.0.2.1 action semantics, camera tuning and capture on KDE Wayland require a
+gameplay test; a successful build is not that test. Xbox button prompts remain.
+
+| Input | On foot | Vehicle / aircraft |
+|---|---|---|
+| WASD | left stick, round diagonal | W/S RT/LT throttle/brake; A/D steer |
+| Mouse | right-stick camera / aim | right-stick camera / aim |
+| LMB / RMB | RT fire / LT aim | RT / LT (console context-dependent) |
+| Shift (either) | A sprint | unbound (rebind as needed) |
+| Space | X jump / climb | RB handbrake |
+| F | Y enter/exit vehicle | Y exit vehicle |
+| E | D-pad right interaction | LS horn |
+| R | B reload / melee | B |
+| Q / Tab | RB cover / LB weapon wheel | RB / LB radio/weapon wheel |
+| Ctrl (either), C | LS crouch / stealth | LS / RS look behind |
+| Alt (left) | walk at `walk_speed` | unbound |
+| V / H / MMB | View camera / RS / RS | same |
+| Arrows | D-pad; Up opens phone | same |
+| Enter / Backspace | A confirm / B cancel | same |
+| Esc / P | Menu pause, release cursor | same |
+| Wheel up/down | D-pad up/down | same |
+| IJKL | right-stick keyboard alternative | same |
+| Numpad 8/2/4/6 | unbound | left-stick pitch/roll |
+| Numpad 7/9 | unbound | LB/RB yaw (console flight layout) |
+
+**Manual contexts, intentionally not inferred from F:**
+
+- **F5:** foot ↔ vehicle. Select vehicle before driving/flying; use F5 again
+  when leaving it. F/E interactions do not silently change the layout.
+- **F6:** foot → vehicle → menu/phone → map → foot. The selected context is
+  logged as `keyboard/mouse context (manual)` and persists across focus changes.
+- Menu/phone: WASD/arrows D-pad, LMB/Enter/Space A, RMB/Backspace B, Q/E LB/RB.
+  Mouse motion produces D-pad steps with observed release gaps, wheel steps
+  also have a release between presses. Use arrows/Enter/Backspace without
+  changing contexts if sufficient for a menu.
+- Map: WASD/mouse left stick (pan/cursor), LMB/Enter A, RMB/Backspace B,
+  wheel up/down RT/LT zoom. Camera inversion does not invert the map pointer.
+- While LB is held in foot/vehicle mode, the mouse becomes a radial selector:
+  move toward a weapon/radio entry, then release Tab. Direction remains held
+  while the mouse stops; it clears on close. No smoothing tail enters the camera.
+
+Bindings target console **outputs**, not native action IDs. Console controls
+that share a button remain shared (e.g. reload/melee). Flight, wheel selection
+and map zoom may need per-layout rebinding after checking the title's settings.
+
+## Capture and focus
+
+With `mouse_capture = true`, first focus captures automatically. **F2** toggles;
+**Esc/P** releases and pauses, **Alt-Tab** releases immediately through the window
+hook and is also checked by polling. A client-area click recaptures. The click
+and buttons held across capture are swallowed until released, preventing a
+recapture shot. The configured `capture_key` replaces F2. With automatic capture
+off, F2 or a client-area click still captures.
+
+The backend uses one message-only window with `RIDEV_INPUTSINK` for relative
+mouse and keyboard Raw Input. Events are focus-gated; mouse events additionally
+require capture. Absolute tablet/RDP motion is ignored. No `SetCursorPos`, pointer
+acceleration, `ShowCursor` counter loop, Linux input-device permission or native
+Wayland protocol is involved. `ClipCursor` confines to a checked client rectangle;
+`WM_SETCURSOR` hides the cursor on the window thread. A failed confinement releases
+it. Wine/XWayland versus Wine's Wayland driver behavior must be checked on the
+installed Proton and compositor, including Alt-Tab and click recapture.
+
+## Configuration
+
+Copy `victory.example.toml` to ignored `victory.toml`; edit `[controls]` and its
+`on_foot`, `vehicle`, `menu`, `map` tables. `VICTORY_CONFIG` selects another file.
+Restart to apply changes; hot reload is **not** implemented. There is no second
+INI/keybind file or conflicting environment sensitivity override.
+
+```toml
+[controls]
+mouse_sensitivity = 1.0
+mouse_y_scale = 1.0
+mouse_invert_y = false
+stick_deadzone = 0.13
+stick_curve = 1.6129032
+mouse_carry = false
+capture_key = 'F2'
+
+[controls.on_foot]
+Mouse4 = 'B'
+C = 'RS'
+# Optional donor-style guess on vehicle entry/exit; failed entries can desync:
+# F = ['Y', 'ToggleVehicle']
+
+[controls.vehicle]
+Num8 = 'LeftDown'
+```
+
+Overrides replace only the named key in that context. `''` or `[]` unbinds.
+Names are case-insensitive. Unknown keys/outputs/settings, nonfinite/out-of-range
+numbers and binding F9 fail validation before the game is read or mapped.
+
+- Keys: A–Z, 0–9, F1–F24, Num0–Num9, MouseLeft/Right/Middle/4/5,
+  WheelUp/Down, Enter, Esc, Tab, Backspace/Back, Space, Pause, CapsLock,
+  arrows, Insert/Delete/Home/End/PageUp/PageDown, LShift/RShift, LCtrl/RCtrl,
+  LAlt/RAlt (Shift/Ctrl/Alt mean left), NumMultiply/Add/Subtract/Decimal/Divide,
+  Semicolon/Equals/Comma/Minus/Period/Slash/Grave/LBracket/Backslash/RBracket/Quote.
+  These are Win32 virtual keys, not layout-independent scan-code bindings.
+- Outputs: A/B/X/Y, LB/RB/LT/RT/LS/RS, Menu/View, DpadUp/Down/Left/Right,
+  LeftUp/Down/Left/Right, RightUp/Down/Left/Right, Walk, ToggleVehicle, CycleMode.
+- **F9 stays reserved** for record bookmarks, as before. OS combinations such as
+  Alt-Tab and Alt-F4 are not intercepted.
+- `enabled = false` restores the unmodified legacy keyboard fallback and
+  physical-controller enumeration, including old scripted-key mappings.
+
+`cargo run -p victory -- config` validates controls without starting input or the
+game. The Windows `victory.exe config` validates the same file. Linux absolute
+paths in the file and `VICTORY_CONFIG` map to Wine's standard Z: drive; Windows
+drive/UNC/relative paths retain their existing meaning. Keep game/cache/save
+directories outside the source tree.
+
+## Timing, controller coexistence and replay
+
+The 8 ms host poll feeds held state and latches buttons/triggers. Raw keyboard
+and mouse down edges additionally preserve complete taps between host polls.
+Mouse counts accumulate until the title's GameInput current-pad read, then are
+divided by the actual time since the preceding read (up to 1 s). Reads within
+2 ms reuse the same full sample and do not consume movement or latches twice.
+Deadzone and inverse curve are applied radially; zero input is exactly zero.
+Default tuning borrows Vertex's 0.13/0.62 reference, **not a measurement of this
+installation's game settings**. Set deadzone 0 and curve 1 to disable compensation.
+
+A virtual stick has a maximum turn rate, unlike native mouse look. Saturated
+camera flicks are clipped by default for no sliding tail. `mouse_carry = true`
+retains at most 100 ms of excess full-stick travel. Map handling uses separate
+distance/rate tuning (`map_counts`, reference full speed 0.6 widths/s and deadzone
+0.24) and bounded carry. Unclipped linear motion is FPS-normalized; nonlinear
+game response, stalls over 1 s and saturation are not claimed FPS-independent.
+
+PC mode exposes a single persistent device at the existing fallback index 4.
+It merges the first connected XInput/DualSense pad: buttons OR, triggers max,
+per-stick keyboard/mouse versus active physical-stick ownership (drift below
+0.2 does not steal it). Connection changes do not replace the virtual identity.
+Extra controllers stay hidden in PC mode; disable it for legacy multi-pad use.
+Virtual rumble forwards to the selected physical XInput slot, if any. Slow host
+polling never blocks a title read: it retains the previous reading until the
+source is available, leaving motion queued.
+
+Existing variables continue to work:
+
+```sh
+export VICTORY_INPUT_RECORD="$HOME/.local/share/boxon/input/manual.jsonl"
+# or:
+# export VICTORY_INPUT_REPLAY="$HOME/.local/share/boxon/input/manual.jsonl"
+# VICTORY_INPUT_BOOKMARK=b01, VICTORY_INPUT_START_MS/END_MS,
+# VICTORY_INPUT_REPLAY_GATE, VICTORY_INPUT_MENU_SKIP, VICTORY_INPUT_LOOP, ...
+```
+
+New recordings add JSONL `slot:4` pad records **after** keyboard/mouse processing,
+including mouse, triggers, contexts and physical merges. Replay bypasses live
+capture/mapping; later binding changes cannot reinterpret a new recording. Old
+slot 0–3/keyboard recordings retain the old fallback behavior. F9 bookmarks,
+slice/gate/menu-skip/loop/neutral-at-end semantics remain available. Older Boxon
+versions ignore slot 4 and cannot reproduce new mouse recordings. The format is
+wall-clock state replay, not deterministic simulation or a guarantee that every
+short event is observed at a different playback frame rate.
+
+## Donor decisions / provenance (GPL-3.0-or-later)
+
+- **D1 FiveNine/victory-proton**, `030b1415980d6ebb986152626c4b1cb161ca35e3`
+  and `981ccb10f4bb`: Linux baseline PC mappings, manual vehicle/aircraft keys,
+  focus/capture/recapture and held-button suppression. Adapted these policies;
+  did not import the cursor-warp/45 ms smoothing implementation because relative
+  Raw Input and read-time conversion avoid its FPS/pointer-acceleration issues.
+- **D2 Marvisak/VIctory PR [#1529](https://github.com/Marvisak/VIctory/pull/1529)**,
+  patch `de7241e61fecdaec34cbed7cda7d8462b7b1b1cd` and its slow-frame follow-up:
+  adapted output/layout parser, mouse counts/rate, inverse radial curve, short
+  press latches, wheel press/release queue, Raw Input sink, stick ownership.
+  Moved the seam into Source instead of replacing Hub/ABI and routed resolved
+  virtual readings through Boxon's existing recorder.
+- **D3 proneonn/Vertex**, `021a6ea720eef0ae5f0127ea61cf0b9269e3f3bf`,
+  `gameinput/mouse.rs`: FrameLook's frame-sample/no-tail policy and tuning,
+  WheelStick radius 95/deadzone 0.14, MenuStepper thresholds 56/42 and idle
+  reset, MapCursor's distance/rate separation and reference tuning. Adapted the
+  small algorithms; no global PAD_FRAME clock or separate overlay/menu added.
+  `binds.rs`, `menu.rs` and integration comparison were examined; keep one TOML
+  configuration authority instead of Vertex's native/legacy key files and UI.
+- **D4 ItsMK1/VIctory-MnK-patches**,
+  `727b819526d0ece0380228012ce552570584ced3`, both portable patches examined:
+  confirmed small GameInput/lifecycle seam; did not import a second cursor-pixel
+  sampler/INI configuration or disable XInput.
+- **D5 BrayanOfficiel/VIctory-linux**,
+  `8b48e1eff3cb1f119cb425afe6ea39230f26292a`, `12-keybinds-conf.patch` examined:
+  per-key rebinding/Linux integration reference. No separate keybinds.conf
+  parser or polling-file mechanism imported.
+
+### Why automatic RAGE contexts are deferred
+
+Vertex's `keyboard_events.rs` installs a listener/relay on a title keyboard
+registry (RVA 0x9ab14c8), reads an action table at 0xab77bd4/0xab77bd8, and hooks
+action activation and the title allocator. Menu/map/wheel/vehicle states depend
+on live action flags and that relay. Boxon's loader has no such module or shared
+input context API. Matching a nominal version number is not verification of
+those pointers, object layouts, hooks or thread safety on this executable.
+Porting it is a separate version-validated loader/game increment, not a hidden
+dependency of basic mouse look. This implementation adds **no game addresses,
+native-action writes, loader changes, prompt rewriting or GPU/memory tuning**.
+
+## Local build and approval boundary
+
+Use the pinned toolchain. On this Fedora installation cargo-xwin and Rust's
+llvm-tools component provide the cross-build archiver:
+
+```sh
+export PATH="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH"
+cargo test -p victory-core
+cargo test -p victory-hle gameinput
+cargo xwin build --release --target x86_64-pc-windows-msvc -p victory
+# Optional diagnostic runtime:
+cargo xwin build --profile diag --target x86_64-pc-windows-msvc -p victory --features diagnostics
+```
+
+The ignored `.env.boxon-input` in the local workspace holds this machine's
+Proton/prefix/runtime/title paths, alongside ignored `victory.toml`. The local
+Proton 11.0 prefix has already been initialized. Its native-only compiler
+override required Microsoft's x64 `d3dcompiler_47.dll`, extracted from the
+[Windows SDK CAB](https://download.microsoft.com/download/B/0/C/B0C80BA3-8AD6-4958-810B-6882485230B5/standalonesdk/Installers/61d57a7a82309cd161a854a6f4619e52.cab)
+using the Winetricks `d3dcompiler_47` recipe. The DLL is stored only under the
+external local runtime/prefix; the Wine builtin was backed up. No DLL is added
+to the source tree. A fresh prefix with `d3dcompiler_47=n` needs this prerequisite
+again. After sourcing the environment, this is safe and starts **no game**:
+
+The local launch environment pins one persistent `STEAM_COMPAT_DATA_PATH` and
+matching `WINEPREFIX`, plus the same external `VICTORY_DATA_DIR` for every build
+profile/run. Per-run log/recording directories never replace that profile.
+MangoHud is enabled by default through its Vulkan implicit layer (`MANGOHUD=1`)
+and reads the existing user `MangoHud.conf` via `MANGOHUD_CONFIGFILE`; the user's
+configuration is not copied or edited. In this installation its F3 HUD toggle
+and 165 FPS limit therefore also apply to Boxon.
+
+```sh
+source .env.boxon-input
+"$BOXON_PROTON" runinprefix "$BOXON_RUNTIME" config
+```
+
+**Only after explicit approval**, the prepared game command is:
+
+```sh
+source .env.boxon-input
+VICTORY_INPUT_RECORD="$BOXON_INPUT_DIR/manual.jsonl" \
+  "$BOXON_PROTON" runinprefix "$BOXON_RUNTIME" run "$BOXON_TITLE" --execute --console series-x
+```
+
+Do not enable placed-memory/custom-Wine optimization flags on an unrelated
+Proton by copying a benchmark environment. The input backend does not change
+graphics defaults. This machine's first gameplay check should cover capture,
+Alt-Tab, re-entry without firing, slow/fast aim, foot/car/flight contexts,
+wheel/map/phone, and record/replay before performance conclusions.
+
+`runinprefix` uses the prepared prefix directly and preserves the console
+output/exit status for validation; Proton 11.0's `run` routes through its Steam
+shim instead. Do not substitute a game-executing `run ... --execute` for the
+safe `config` check before approval.
+
+## No-game validation (2026-11-29)
+
+| Check | Result |
+|---|---|
+| Pinned Rust 1.98.1; cargo-xwin 0.24.2 | used for both Windows profiles |
+| `cargo test -p victory-core` | 13 passed |
+| `cargo test -p victory-hle gameinput` | 24 passed (legacy ABI/callbacks/replay plus new controls) |
+| Windows HLE test executable, Proton 11.0, `--test-threads=1` | 149 passed, 0 failed, 1 ignored (physical DualSense) |
+| `cargo xwin build --release --target x86_64-pc-windows-msvc -p victory` | passed; `target/x86_64-pc-windows-msvc/release/victory.exe` |
+| `cargo xwin build --profile diag --target x86_64-pc-windows-msvc -p victory --features diagnostics` | passed; `target/x86_64-pc-windows-msvc/diag/victory.exe` |
+| Native `victory config` | local config valid, paths outside repository |
+| Windows release **and diag** `victory.exe config` under Proton | both passed; Linux paths resolved through Z: |
+
+The input coverage includes rate normalization at 8–800 ms frame gaps, no double
+consumption within a frame, inverse deadzone/curve, inversion/saturation/carry,
+short key/trigger presses, capture policy and recapture-click suppression,
+reset across focus/capture, wheel release gaps, manual contexts, radial/map/menu
+conversion, physical-pad drift/coexistence, persistent virtual identity/history,
+slot-4 record/replay, F9 and gating. A hidden-window Windows test also checks
+idempotent installation of the shared lifecycle hook. These are synthetic tests;
+they do not establish live Raw Input/capture behavior in the running game.
+
+Two unrelated native Linux failures remain in the full `cargo test -p
+victory-hle` run: `kernel::tests::title_images_report_their_original_path` and
+`title_dlls_and_pseudo_modules_are_found_by_name` (64 pass / 2 fail). Both were
+reproduced on an isolated copy of HEAD 885ca1a, without the input changes, after
+applying only the two compile prerequisite cfg fixes below. They pass on the
+Windows runtime target. No kernel/path implementation was changed for them.
+
+The starting HEAD did not compile the native HLE suite: `is_live_words` called
+a Windows-gated `is_live`, and the storage test referenced the Windows-only
+files module. The diff removes that method's cfg (no Windows behavior change)
+and Windows-gates that drive-mount test (no production behavior change).
+
+`cargo xtask policy` still reports three pre-existing violations in unchanged
+files: oversized `crates/victory-shader/src/emit/lower.rs`, plus `.c` and `.json.in`
+placed-layer file types absent from its allowlist. Their contents match HEAD;
+the new/changed input/config/docs files add no policy violations. These unrelated
+policy issues were not “fixed” by weakening the allowlist.
+
+Full logs live outside the repo in the session's `boxon-input-*.log` files under
+`$HOME/.cache/opencode-tmp/opencode`. **No game execution has been performed.**

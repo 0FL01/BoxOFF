@@ -1088,7 +1088,6 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
         }
     }
 
-    #[cfg(windows)]
     #[inline]
     fn is_live(&self, i: u32, generation: u32) -> bool {
         match generation >> KIND_SHIFT {

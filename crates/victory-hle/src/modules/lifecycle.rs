@@ -148,14 +148,23 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+/// Puts our procedure in front of an owned window's. The input poll also
+/// attaches it to a runtime-created fallback window when that gets focus.
+pub(crate) fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // Creation and the input poll can meet on the same window. Serialize
+    // installation and never save our own procedure as its predecessor.
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let _install = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: both callers supply a window owned by this process (Win32
+    // allows same-process cross-thread subclassing). Store the old procedure
+    // before ours can run; the window procedure does not take INSTALL.
     unsafe {
+        if !wm::GetPropW(hwnd, TITLE_PROC).is_null() {
+            return;
+        }
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
@@ -168,6 +177,20 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_ACTIVATEAPP && wparam == 0 {
+        super::gameinput::release_cursor();
+    }
+    if message == wm::WM_SETCURSOR
+        && lparam as u16 == wm::HTCLIENT as u16
+        && super::gameinput::cursor_locked()
+    {
+        // SAFETY: cursor update on the owning window thread; balanced
+        // ShowCursor counters and cursor warping are deliberately avoided.
+        unsafe {
+            wm::SetCursor(std::ptr::null_mut());
+        }
+        return 1;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -314,6 +337,50 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn repeated_input_hook_keeps_the_original_procedure() {
+        // A hidden message-only window: no game, renderer, or focus required.
+        let class = w!("victory.input-hook-test");
+        // SAFETY: the class and window are local to this test/thread. The
+        // real default procedure handles destruction through our hook.
+        unsafe {
+            let instance =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let wc = wm::WNDCLASSW {
+                lpfnWndProc: Some(wm::DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: class,
+                ..std::mem::zeroed()
+            };
+            assert_ne!(wm::RegisterClassW(&wc), 0);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                wm::HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let original = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+            hook(hwnd);
+            hook(hwnd);
+            assert_eq!(wm::GetPropW(hwnd, TITLE_PROC) as isize, original);
+            assert_eq!(
+                wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC),
+                window_proc as *const () as isize
+            );
+            assert_ne!(wm::DestroyWindow(hwnd), 0);
+            wm::UnregisterClassW(class, instance);
+        }
+    }
 
     #[test]
     fn registrations_come_and_go() {

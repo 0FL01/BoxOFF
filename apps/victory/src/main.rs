@@ -240,6 +240,8 @@ fn parse_lanes(s: &str) -> Result<(u32, u32), String> {
 
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
+    victory_hle::modules::gameinput::configure(&cfg.controls).map_err(anyhow::Error::msg)?;
+    println!("controls    : valid ([controls] + built-in defaults)");
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),

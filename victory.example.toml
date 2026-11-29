@@ -17,3 +17,37 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+# Linux paths such as '/home/me/.cache/boxon' also work under Wine's Z: drive.
+# Controls are read at startup; edit this file and restart (no recompile).
+[controls]
+enabled = true          # false: the original WASD/IJKL/Z/C keyboard fallback
+mouse_sensitivity = 1.0
+mouse_y_scale = 1.0
+mouse_invert_y = false
+mouse_capture = true    # automatic capture on focus; F2/click can capture manually
+capture_key = 'F2'      # Esc/P and Alt-Tab release; recapture click never fires
+mouse_carry = false     # true: bounded 100 ms carry for saturated camera flicks
+stick_deadzone = 0.13   # Vertex reference tuning; match the title's setting
+stick_curve = 1.6129032 # inverse of Vertex's 0.62 shaping exponent; 1.0 = linear
+walk_speed = 0.5
+map_counts = 1600.0     # relative mouse counts per map width at sensitivity 1
+
+# Per-context overrides replace only the named keys. Names are case-insensitive.
+# Output can be one name, a list, or '' / [] to unbind. F9 is reserved for bookmarks.
+# F5 toggles foot/vehicle (not F, which only sends enter/exit); F6 cycles
+# foot -> vehicle -> menu/phone -> map -> foot. Numpad 8/2/4/6: vehicle pitch/roll.
+# Full defaults, supported names and limitations: docs/input.md.
+[controls.on_foot]
+# Mouse4 = 'B'                  # reload on thumb button
+# F = ['Y', 'ToggleVehicle']    # optional donor-style automatic GUESS on enter/exit
+# C = 'RS'                     # default C/Ctrl both send LS (crouch)
+
+[controls.vehicle]
+# Num8 = 'LeftDown'             # reverse aircraft pitch
+
+[controls.menu]
+# J = 'DpadLeft'
+
+[controls.map]
+# MouseMiddle = 'A'

@@ -95,7 +95,7 @@ Copy `victory.example.toml` to `victory.toml` (git-ignored) and configure extern
 victory.exe run <path/to/title.exe> --execute --console series-x
 ```
 
-**Input:** Supports XInput controllers, DualSense / DualSense Edge (USB or Bluetooth HID), and keyboard fallback (`WASD`/`IJKL` sticks, arrow D-pad, `Enter`/`O` A/B, `Backspace`/`X`/`Y` face buttons, `Q`/`E`/`Z`/`C` shoulders/triggers, `Esc`/`Tab` Menu/View).
+**Input:** PC-style keyboard/mouse controls (relative Win32 Raw Input under Wine/Proton), XInput and DualSense / DualSense Edge. One persistent virtual pad works without hardware and merges a connected controller. Configure sensitivity, inversion and per-context bindings in `[controls]` of `victory.toml`. `F2` captures/releases the cursor, `F5` selects foot/vehicle, `F6` cycles foot/vehicle/menu/map. The original keyboard fallback is retained with `enabled = false`; input recording/replay includes mouse-driven pad states. See [docs/input.md](docs/input.md) for bindings, donor provenance and validation limits.
 
 See [docs/architecture.md](docs/architecture.md) for crate layout and CLI subcommands (`inspect`, `census`, `translate`, `warm`, `config`).
 
