@@ -1,10 +1,10 @@
 //! Startup-only adaptation of KLBF Lab v26.11.17 `movies.rs` (GPL-3.0-or-later).
 //!
-//! `VICTORY_SKIP_INTRO=end` seeks only an explicitly confirmed, ordered list of
-//! startup paths (`VICTORY_INTRO_MOVIES`, semicolon-separated). No default path
+//! `VICTORY_SKIP_INTRO=end` seeks only the confirmed startup Rockstar logo movie
+//! (`VICTORY_ROCKSTAR_LOGO`, one exact path). No default path
 //! guesses, wildcards, session-wide skipping or title phase/address assumptions.
 //! The first different/unreadable open ends the startup phase permanently.
-//! Each listed movie is eligible once; close removes its handle before reuse.
+//! Only that logo is eligible once; close removes its handle before reuse.
 //! `VICTORY_MOVIE_LOG=1` observes opens without changing playback by default.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -23,8 +23,7 @@ type CloseFn = unsafe extern "system" fn(Hbink);
 
 #[derive(Default)]
 struct Startup {
-    paths: Vec<String>,
-    next: usize,
+    logo: String,
     stopped: bool,
     cancelled: bool,
     armed: BTreeSet<usize>,
@@ -35,18 +34,13 @@ fn path(name: &str) -> String {
 }
 
 impl Startup {
-    fn new(mode: &str, names: &str) -> Self {
-        let paths: Vec<_> = names
-            .split(';')
-            .map(path)
-            .filter(|p| !p.is_empty())
-            .collect();
+    fn new(mode: &str, name: &str) -> Self {
+        let logo = path(name);
         let enabled = mode.trim().eq_ignore_ascii_case("end")
-            && !paths.is_empty()
-            && paths.iter().all(|p| !p.contains(['*', '?']))
-            && paths.iter().collect::<BTreeSet<_>>().len() == paths.len();
+            && !logo.is_empty()
+            && !logo.contains(['*', '?', ';']);
         Self {
-            paths,
+            logo,
             stopped: !enabled,
             ..Default::default()
         }
@@ -58,19 +52,18 @@ impl Startup {
             self.armed.clear();
             return false;
         }
-        if name.map(path).as_ref() != self.paths.get(self.next) {
+        if name.map(path).as_ref() != Some(&self.logo) {
             self.stopped = true;
             self.cancelled = true;
             self.armed.clear();
             tracing::info!(
-                "intro skipping finished: next movie is not the next confirmed startup path"
+                "intro skipping finished: movie is not the confirmed startup Rockstar logo"
             );
             return false;
         }
-        self.next += 1;
-        // No more opens may be skipped, even if the same intro is replayed
+        // No more opens may be skipped, even if the same logo is replayed
         // from a menu later. Already opened startup handles can finish seeking.
-        self.stopped = self.next == self.paths.len();
+        self.stopped = true;
         true
     }
 }
@@ -114,9 +107,9 @@ pub(crate) fn redirect(
         if (mode.is_empty() || mode == "0") && !log {
             return None;
         }
-        let startup = Startup::new(&mode, &std::env::var("VICTORY_INTRO_MOVIES").unwrap_or_default());
+        let startup = Startup::new(&mode, &std::env::var("VICTORY_ROCKSTAR_LOGO").unwrap_or_default());
         if startup.stopped && !mode.is_empty() && mode != "0" {
-            tracing::warn!("intro skipping disabled: requires end and a nonempty, unique, exact VICTORY_INTRO_MOVIES list; no movie is skipped");
+            tracing::warn!("intro skipping disabled: requires end and one exact confirmed VICTORY_ROCKSTAR_LOGO path; no movie is skipped");
         }
         // Resolve everything before redirecting anything. Even observation-only
         // mode must forward every original call, including close.
@@ -231,7 +224,7 @@ unsafe fn advance(bink: Bink, startup: &Mutex<Startup>, handle: Hbink) {
         // an asynchronous decode is in flight. Read a shared field once.
         let frames = unsafe { handle.cast::<u32>().add(2).read_volatile() };
         if frames > 1 {
-            tracing::info!(frames, "startup movie seek to final frame");
+            tracing::info!(frames, "startup Rockstar logo seek to final frame");
             // SAFETY: DLL's own seek on the live handle; normal decode follows.
             unsafe { (bink.goto)(handle, frames, 0) };
             return;
@@ -267,15 +260,15 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
-    fn only_confirmed_startup_sequence_once() {
+    fn only_confirmed_startup_logo_once() {
         for mode in ["", "0", "open", "fast", "all"] {
             assert!(!Startup::new(mode, "test:/boot.bk2").select(Some("test:/boot.bk2")));
         }
         assert!(!Startup::new("end", "").select(Some("test:/boot.bk2")));
         assert!(!Startup::new("end", "*.bk2").select(Some("test:/boot.bk2")));
-        let mut s = Startup::new("end", "test:/boot.bk2; test:/publisher.bk2");
+        let mut s = Startup::new("end", "test:/boot.bk2");
         assert!(s.select(Some(r"TEST:\BOOT.BK2")));
-        assert!(s.select(Some("test:/publisher.bk2")));
+        assert!(!s.select(Some("test:/publisher.bk2")));
         assert!(!s.select(Some("test:/story.bk2")));
         assert!(!s.select(Some("test:/boot.bk2")));
         let mut s = Startup::new("end", "test:/boot.bk2");
