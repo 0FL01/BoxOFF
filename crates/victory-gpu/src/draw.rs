@@ -56,6 +56,52 @@ impl<T: Copy, const N: usize> Few<T, N> {
         self.len = 0;
         self.many.clear();
     }
+
+    pub(crate) fn resize(&mut self, new_len: usize, value: T) {
+        if self.many.is_empty() && new_len <= N {
+            if new_len > self.len {
+                self.few[self.len..new_len].fill(value);
+            }
+            self.len = new_len;
+        } else {
+            if self.many.is_empty() {
+                self.many.extend_from_slice(&self.few[..self.len]);
+            }
+            self.many.resize(new_len, value);
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> Clone for Few<T, N> {
+    fn clone(&self) -> Self {
+        Self {
+            few: self.few,
+            len: self.len,
+            many: self.many.clone(),
+        }
+    }
+}
+
+impl<T: std::fmt::Debug, const N: usize> std::fmt::Debug for Few<T, N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq, const N: usize> Eq for Few<T, N> {}
+
+impl<'a, T, const N: usize> IntoIterator for &'a Few<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        (**self).iter()
+    }
 }
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
@@ -199,7 +245,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(Few<u32, 16>),
     /// A root view's GPU address.
     View(u64),
 }
@@ -326,7 +372,15 @@ pub(crate) struct State {
     /// Cached `(address, kind) -> (gpu, gpu_written)` root-view resolutions valid
     /// while `root_views_epoch == (list.copy_epoch(), shadow::buffer_generation(), shadow::died())`.
     root_views: crate::fx::Map<(u64, u8), (u64, bool)>,
+    /// Cached `address -> root_limit` valid for `root_views_epoch`.
+    root_limits: crate::fx::Map<u64, u32>,
+    /// Cached `(address, len) -> (Arc<Shadow>, refreshed_in_list)` valid for `root_views_epoch`.
+    indirect_shadows: crate::fx::Map<(u64, u64), (std::sync::Arc<crate::shadow::Shadow>, bool)>,
     root_views_epoch: (u64, u64, u64),
+    /// Cached `HostList` pointer for which `self.batch` was opened.
+    batch_list: usize,
+    /// Reusable `batch::Table` allocations across `open_batch`.
+    spare_batch_table: Option<crate::indirect::batch::Table>,
     /// Records clamped by the open batch clamp pass ([`batches`]).
     batch: Option<Batch>,
 }
@@ -722,9 +776,19 @@ impl State {
         self.host_topology = 0;
         self.refreshes_buf.clear();
         self.root_views.clear();
+        self.root_limits.clear();
+        self.indirect_shadows.clear();
         self.root_views_epoch = (0, 0, 0);
-        self.batch = None;
+        self.batch_list = 0;
+        self.drop_batch();
         self.hoist = None;
+    }
+
+    #[inline]
+    fn drop_batch(&mut self) {
+        if let Some(old) = self.batch.take() {
+            self.spare_batch_table = Some(old.table);
+        }
     }
 
     fn rebound(&mut self, what: usize, changed: bool) {
@@ -738,7 +802,7 @@ impl State {
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
-    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) -> bool {
         self.topology = topology;
         let host = match topology {
             RECTANGLES => 4,
@@ -749,7 +813,7 @@ impl State {
             t => t,
         };
         if self.host_topology == host && self.host_topology != 0 {
-            return;
+            return false;
         }
         self.host_topology = host;
         // SAFETY: an open list.
@@ -757,6 +821,7 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        true
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -800,7 +865,7 @@ impl State {
         let s = slot as usize;
         let mut changed = false;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(Few::default()));
             changed = true;
         }
         if let Root::Constants(c) = &mut roots[s] {
@@ -889,7 +954,7 @@ impl State {
         self.host_topology = 0;
         self.host_targets = None;
         if self.topology != 0 {
-            self.set_topology(list, self.topology);
+            let _ = self.set_topology(list, self.topology);
         }
         if !self.fixed.viewports.is_empty() {
             viewports(list, &self.fixed.viewports);
@@ -904,7 +969,7 @@ impl State {
             stencil_ref(list, reference);
         }
         if let Some((targets, depth)) = self.fixed.views.take() {
-            self.bind_targets_iter(list, targets.len(), targets.into_iter(), depth);
+            let _ = self.bind_targets_iter(list, targets.len(), targets.into_iter(), depth);
         }
     }
 
@@ -916,8 +981,11 @@ impl State {
         self.large_tables.clear();
         self.longest_tables.clear();
         self.root_views.clear();
+        self.root_limits.clear();
+        self.indirect_shadows.clear();
         self.root_views_epoch = (0, 0, 0);
-        self.batch = None;
+        self.batch_list = 0;
+        self.drop_batch();
         self.host_state_lost(list);
     }
 
@@ -927,44 +995,48 @@ impl State {
         if heap.index(table + u64::from(*most - 1) * 32).is_some() { *most } else { n }
     }
 
-    pub(crate) fn set_viewports(&mut self, list: &HostList, items: &[D3D12_VIEWPORT]) {
+    pub(crate) fn set_viewports(&mut self, list: &HostList, items: &[D3D12_VIEWPORT]) -> bool {
         if self.fixed.viewports.as_slice() == items {
-            return;
+            return false;
         }
         self.fixed.viewports.clear();
         self.fixed.viewports.extend_from_slice(items);
         viewports(list, items);
+        true
     }
 
-    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) -> bool {
         if self.fixed.scissors.as_slice() == rects {
-            return;
+            return false;
         }
         self.fixed.scissors.clear();
         self.fixed.scissors.extend_from_slice(rects);
         scissors(list, rects);
+        true
     }
 
-    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) -> bool {
         let next = factor.copied();
         if self.fixed.blend == Some(next) {
-            return;
+            return false;
         }
         self.fixed.blend = Some(next);
         blend_factor(list, factor);
+        true
     }
 
-    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) -> bool {
         if self.fixed.stencil == Some(reference) {
-            return;
+            return false;
         }
         self.fixed.stencil = Some(reference);
         stencil_ref(list, reference);
+        true
     }
 
     /// Render targets and depth, set on the host list at once, unless it has
     /// the same ones already (`VICTORY_BIND_CACHE=0` sets them every time).
-    pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+    pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) -> bool {
         let mut stack: [Option<crate::descriptor::RtvRecord>; 8] = [None; 8];
         let mut n = 0usize;
         let mut overflow = Vec::new();
@@ -989,9 +1061,9 @@ impl State {
         }
         let dsv = crate::descriptor::dsv_record(depth);
         if overflow.is_empty() {
-            self.bind_targets_iter(list, n, stack[..n].iter().flatten().copied(), dsv);
+            self.bind_targets_iter(list, n, stack[..n].iter().flatten().copied(), dsv)
         } else {
-            self.bind_targets_iter(list, overflow.len(), overflow.into_iter(), dsv);
+            self.bind_targets_iter(list, overflow.len(), overflow.into_iter(), dsv)
         }
     }
 
@@ -1001,9 +1073,9 @@ impl State {
         cap_hint: usize,
         targets: impl Iterator<Item = crate::descriptor::RtvRecord>,
         depth: Option<crate::descriptor::RtvRecord>,
-    ) {
+    ) -> bool {
         let Some(host) = crate::host::host() else {
-            return;
+            return false;
         };
         let mut stack_srcs: [Option<(&ID3D12Resource, crate::descriptor::RtvRecord)>; 8] =
             [None; 8];
@@ -1058,7 +1130,7 @@ impl State {
             && prev_rtvs.as_slice() == keys
             && *prev_dsv == dsv_key
         {
-            return;
+            return false;
         }
         self.targets.clear();
         let mut formats = [0u32; 9];
@@ -1109,6 +1181,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        true
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -1647,16 +1720,19 @@ impl State {
             return None;
         }
         if self.host_heaps != self.heaps && !(by_address && self.heaps[0] == 0) {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
+            let mut heaps = [const { None::<ID3D12DescriptorHeap> }; 2];
+            let mut heap_count = 0usize;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(hh) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&hh.heap);
+                    heaps[heap_count] = Some(hh.heap.clone());
+                    heap_count += 1;
+                }
+            }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            unsafe { l.SetDescriptorHeaps(&heaps[..heap_count]) };
             self.host_heaps = self.heaps;
             self.bound_bindless = None;
             self.host_roots = [0; 2];
@@ -1752,7 +1828,16 @@ impl State {
                     if u.root == RootType::LIMIT {
                         values[u.index as usize] =
                             match self.roots_ref(compute).get(u.dword as usize) {
-                                Some(Root::View(address)) => root_limit(*address),
+                                Some(&Root::View(address)) => {
+                                    let _ = self.sync_root_views_epoch(list);
+                                    if self.root_limits.len() >= 4096 {
+                                        self.root_limits.clear();
+                                    }
+                                    *self
+                                        .root_limits
+                                        .entry(address)
+                                        .or_insert_with(|| root_limit(address))
+                                }
                                 _ => 0,
                             };
                         continue;
@@ -2187,6 +2272,8 @@ impl State {
         );
         if self.root_views_epoch != epoch {
             self.root_views.clear();
+            self.root_limits.clear();
+            self.indirect_shadows.clear();
             self.root_views_epoch = epoch;
         }
         epoch
@@ -3050,7 +3137,7 @@ impl State {
     fn buffers_written(&mut self) {
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+            _ => self.drop_batch(),
         }
     }
 
@@ -3067,15 +3154,17 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
-        self.batch = None;
+        self.drop_batch();
         self.root_views.clear();
+        self.root_limits.clear();
+        self.indirect_shadows.clear();
         self.root_views_epoch = (0, 0, 0);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
+            self.drop_batch();
         }
     }
 
@@ -3089,10 +3178,11 @@ impl State {
         arguments: u64,
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, bool)> {
-        const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
-        if list.first_use(BATCH_USE) {
-            self.batch = None;
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        if self.batch_list != list_ptr {
+            self.drop_batch();
+            self.batch_list = list_ptr;
         }
         if kind != DISPATCH {
             self.synced();
@@ -3103,11 +3193,16 @@ impl State {
         {
             return Some((b.scratch.clone(), at, false));
         }
-        self.batch = None;
+        self.drop_batch();
         unsettle_indirect(list);
         list.flush_barriers();
-        let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let recycle = self.spare_batch_table.take();
+        let (mut table, scratch) = crate::indirect::open_batch(
+            list,
+            (id, &args.buffer),
+            &argument_copies(args),
+            recycle,
+        )?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.host_const[1].clear();
@@ -3168,9 +3263,21 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find(arguments, len) else {
-            why("arguments outside title buffers");
-            return false;
+        let _ = self.sync_root_views_epoch(list);
+        let (args, already_refreshed) = match self.indirect_shadows.get(&(arguments, len)) {
+            Some((s, refreshed)) => (s.clone(), *refreshed),
+            None => {
+                let Some(s) = crate::shadow::find(arguments, len) else {
+                    why("arguments outside title buffers");
+                    return false;
+                };
+                if self.indirect_shadows.len() >= 2048 {
+                    self.indirect_shadows.clear();
+                }
+                self.indirect_shadows
+                    .insert((arguments, len), (s.clone(), false));
+                (s, false)
+            }
         };
         let counter = match count {
             Some(at) => match crate::shadow::find(at, 4) {
@@ -3215,13 +3322,20 @@ impl State {
                 let src_id = args.buffer.as_raw() as u64;
                 let (scratch, at, recorded) = crate::indirect::gather(
                     list,
-                    (&args.buffer, src_id),
+                    (&args.buffer, src_id, args.base_gpu()),
                     args.offset(arguments),
                     (kind, stride),
                 )?;
-                args.refresh(list, arguments, len);
+                if !already_refreshed {
+                    args.refresh(list, arguments, len);
+                    if let Some(entry) = self.indirect_shadows.get_mut(&(arguments, len)) {
+                        entry.1 = true;
+                    }
+                }
                 if recorded {
-                    if let Some((r, _)) = list.indirect_run().as_mut() {
+                    if (crate::indirect::merge::on() || cfg!(feature = "diagnostics"))
+                        && let Some((r, _)) = list.indirect_run().as_mut()
+                    {
                         r.settled = false;
                     }
                     self.host_pipeline = 0;
@@ -3238,7 +3352,12 @@ impl State {
             && count.is_none()
             && !rects_indirect)
             .then(|| {
-                args.refresh(list, arguments, len);
+                if !already_refreshed {
+                    args.refresh(list, arguments, len);
+                    if let Some(entry) = self.indirect_shadows.get_mut(&(arguments, len)) {
+                        entry.1 = true;
+                    }
+                }
                 self.batched(list, &args, arguments, kind)
                     .map(|(scratch, at, opened)| (scratch, at, crate::indirect::batch::SLOT, opened))
             })
@@ -3323,20 +3442,27 @@ impl State {
         };
         let joining = merge::on();
         let verdict;
-        let joined = {
+        let joined = if joining || cfg!(feature = "diagnostics") {
             let mut run = list.indirect_run();
             verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
             let joined = verdict == merge::Verdict::Joins
                 && joining
                 && match run.as_mut() {
-                    Some((r, Some(held))) => match host_signature(kind, r.step) {
-                        Some(sig) => {
-                            held.signature = sig;
-                            r.join(&call, call.epoch);
+                    Some((r, Some(held))) => {
+                        let sig_ok = if r.step == stride {
+                            held.signature = signature.clone();
                             true
+                        } else if let Some(sig) = host_signature(kind, r.step) {
+                            held.signature = sig;
+                            true
+                        } else {
+                            false
+                        };
+                        if sig_ok {
+                            r.join(&call, call.epoch);
                         }
-                        None => false,
-                    },
+                        sig_ok
+                    }
                     _ => false,
                 };
             if !joined {
@@ -3346,8 +3472,13 @@ impl State {
                 }
             }
             joined
+        } else {
+            verdict = merge::Verdict::First;
+            false
         };
-        merge::count(verdict, joined);
+        if joining || cfg!(feature = "diagnostics") {
+            merge::count(verdict, joined);
+        }
         let mut compute_made = Few::default();
         if !joined {
             // Rectangle lists: their vertices expanded and the records rewritten
@@ -3413,6 +3544,7 @@ impl State {
                 }
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
             list.flush_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
@@ -3467,10 +3599,12 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
-                let mut run = list.indirect_run();
-                match run.as_mut() {
-                    Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),
-                    _ => *run = Some((merge::Run::of(&call, epoch), None)),
+                if joining || cfg!(feature = "diagnostics") {
+                    let mut run = list.indirect_run();
+                    match run.as_mut() {
+                        Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),
+                        _ => *run = Some((merge::Run::of(&call, epoch), None)),
+                    }
                 }
             }
         }
@@ -3529,14 +3663,7 @@ fn title_words(address: u64, n: usize) -> String {
     format!("{words:x?}")
 }
 
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
-    }
+fn make_host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
         ..Default::default()
@@ -3560,7 +3687,37 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
+    signature
+}
+
+/// once.
+fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    struct CachedSig(Option<ID3D12CommandSignature>);
+    // SAFETY: D3D12 command signatures are free-threaded.
+    unsafe impl Send for CachedSig {}
+    // SAFETY: D3D12 command signatures are free-threaded.
+    unsafe impl Sync for CachedSig {}
+    static FAST: [std::sync::OnceLock<CachedSig>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    let fast_slot = match (kind, stride) {
+        (0, 16) => Some(0),
+        (1, 20) => Some(1),
+        (2, 12) => Some(2),
+        (10, 12) => Some(3),
+        _ => None,
+    };
+    if let Some(slot) = fast_slot {
+        return FAST[slot]
+            .get_or_init(|| CachedSig(make_host_signature(kind, stride)))
+            .0
+            .clone();
+    }
+    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s.clone());
+    }
+    let signature = make_host_signature(kind, stride)?;
     made.push(((kind, stride), signature.clone()));
     Some(signature)
 }

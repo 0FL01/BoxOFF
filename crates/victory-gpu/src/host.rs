@@ -1355,6 +1355,10 @@ pub(crate) struct HostList {
     /// Single-record indirect arguments gathered for this list's prelude
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
+    /// Lock-free mirror of `gather.closed` (1), `!gather.runs.is_empty()` (2), `gather.buf_written` (4).
+    gather_state: std::sync::atomic::AtomicU8,
+    /// Lock-free mirror of `deferred.budget_zeroed`.
+    budget_zeroed: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -1412,7 +1416,7 @@ struct Gather {
     run_spare: Vec<(ID3D12Resource, bool)>,
 }
 
-const GATHER_SETS: usize = 8;
+pub(crate) const GATHER_SETS: usize = 8;
 const BATCHES: u32 = 8;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -1997,6 +2001,8 @@ impl Host {
                 uav_dirty: std::sync::atomic::AtomicU8::new(UAV_DIRTY_ALL),
                 clamp_chunks: Mutex::default(),
                 gather: Mutex::default(),
+                gather_state: std::sync::atomic::AtomicU8::new(0),
+                budget_zeroed: std::sync::atomic::AtomicBool::new(false),
                 pipelines: Mutex::default(),
                 queries: Mutex::default(),
                 budget: OnceLock::new(),
@@ -3950,6 +3956,8 @@ impl HostList {
                 spare.1 = false;
             }
         }
+        self.gather_state.store(0, Ordering::Release);
+        self.budget_zeroed.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
@@ -4129,7 +4137,6 @@ impl HostList {
         match states.map.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = o.get().1;
@@ -4781,10 +4788,21 @@ impl HostList {
     /// and marks `buf_written` so the next barrier/sync drains `gather.runs`.
     pub(crate) fn note_buffer_write(&self) {
         self.writes.fetch_add(1, Ordering::Relaxed);
+        const CLOSED: u8 = 1;
+        const HAS_RUNS: u8 = 2;
+        const BUF_WRITTEN: u8 = 4;
+        let prev = self.gather_state.fetch_or(CLOSED, Ordering::AcqRel);
+        if (prev & HAS_RUNS) == 0 && (prev & CLOSED) != 0 {
+            return;
+        }
+        if (prev & HAS_RUNS) != 0 && (prev & BUF_WRITTEN) != 0 {
+            return;
+        }
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         gather.closed = true;
         if !gather.runs.is_empty() {
             gather.buf_written = true;
+            self.gather_state.fetch_or(BUF_WRITTEN, Ordering::Release);
         }
     }
 
@@ -4792,25 +4810,40 @@ impl HostList {
     /// when `stop_prelude` is set, and drains `gather.runs` if any buffer write
     /// was recorded since the open runs began.
     pub(crate) fn close_runs_on_sync(&self, stop_prelude: bool) {
+        const CLOSED: u8 = 1;
+        const HAS_RUNS: u8 = 2;
+        const BUF_WRITTEN: u8 = 4;
+        let st = self.gather_state.load(Ordering::Acquire);
+        let need_close_prelude = stop_prelude && (st & CLOSED) == 0;
+        let need_drain_runs = (st & BUF_WRITTEN) != 0;
+        if !need_close_prelude && !need_drain_runs {
+            return;
+        }
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         if stop_prelude {
             gather.closed = true;
+            self.gather_state.fetch_or(CLOSED, Ordering::Release);
         }
         if gather.buf_written {
             gather.buf_written = false;
             let Gather { runs, run_spare, .. } = &mut *gather;
             run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
+            self.gather_state.fetch_and(!(HAS_RUNS | BUF_WRITTEN), Ordering::Release);
         }
     }
 
     /// Stops gathering single-record indirect calls for this list's prelude and
     /// immediately closes any open mid-list gather runs.
     pub(crate) fn gather_close(&self) {
+        if (self.gather_state.load(Ordering::Acquire) & 3) == 1 {
+            return;
+        }
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         gather.closed = true;
         gather.buf_written = false;
         let Gather { runs, run_spare, .. } = &mut *gather;
         run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
+        self.gather_state.store(1, Ordering::Release);
     }
 
     fn gather_run_slot(
@@ -4881,6 +4914,7 @@ impl HostList {
         let scratch = set.scratch.clone();
         crate::indirect::GATHER_RUN_STATS[0].fetch_add(1, Ordering::Relaxed);
         gather.runs.push(set);
+        self.gather_state.fetch_or(2, Ordering::Release);
         Some((scratch, u64::from(dst_at), true))
     }
 
@@ -4894,6 +4928,12 @@ impl HostList {
         offset: u32,
         (kind, stride): (u32, u32),
     ) -> Option<(ID3D12Resource, u64, bool)> {
+        if (self.gather_state.load(Ordering::Acquire) & 1) != 0 {
+            if crate::indirect::gather_runs() {
+                return self.gather_run_slot(src, src_id, offset, (kind, stride));
+            }
+            return None;
+        }
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         if gather.closed {
             if crate::indirect::gather_runs() {
@@ -5219,19 +5259,23 @@ impl HostList {
             .as_ref()?;
         let buffer = match budget {
             Budget::Card(b) => {
-                let mut deferred = self.deferred();
-                deferred.budget_zeroed = true;
+                if !self.budget_zeroed.swap(true, Ordering::AcqRel) {
+                    let mut deferred = self.deferred();
+                    deferred.budget_zeroed = true;
+                }
                 b
             }
             Budget::Shared(b, data) => {
-                let mut deferred = self.deferred();
-                if !deferred.budget_zeroed {
-                    deferred.budget_zeroed = true;
-                    let at = *data;
-                    // SAFETY: the list's own mapped words, zeroed before it runs.
-                    deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                        std::ptr::write_bytes(at as *mut u8, 0, 12);
-                    })));
+                if !self.budget_zeroed.swap(true, Ordering::AcqRel) {
+                    let mut deferred = self.deferred();
+                    if !deferred.budget_zeroed {
+                        deferred.budget_zeroed = true;
+                        let at = *data;
+                        // SAFETY: the list's own mapped words, zeroed before it runs.
+                        deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                            std::ptr::write_bytes(at as *mut u8, 0, 12);
+                        })));
+                    }
                 }
                 b
             }
@@ -7792,7 +7836,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 fn late_free_present() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();

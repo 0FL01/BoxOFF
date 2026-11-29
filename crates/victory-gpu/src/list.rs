@@ -131,7 +131,7 @@ struct List {
     #[cfg(windows)]
     parts: std::cell::UnsafeCell<Vec<Arc<crate::host::HostList>>>,
     #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::cell::UnsafeCell<crate::draw::State>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -160,21 +160,16 @@ fn with_state_on(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
     let handler = std::time::Instant::now();
-    f(list, &mut state);
+    // SAFETY: the title passes one of our lists and records on one thread at a time.
+    let state = unsafe { &mut *(*this.cast::<List>()).state.get() };
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         let elapsed = handler.elapsed().as_micros() as u64;
-        let waiting = handler.duration_since(started).as_micros() as u64;
         add(C::Calls, 1);
         add(C::CallUs, elapsed);
-        add(C::CallWaitUs, waiting);
     }
 }
 
@@ -247,9 +242,8 @@ fn cut(this: This) {
     // and no reference to the host list is in use here.
     let (host, parts, state) = unsafe {
         let list = &*this.cast::<List>();
-        (&mut *list.host.get(), &mut *list.parts.get(), &list.state)
+        (&mut *list.host.get(), &mut *list.parts.get(), &mut *list.state.get())
     };
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     state.end_hoist();
     if let Some(old) = host.replace(next) {
         old.close();
@@ -274,9 +268,8 @@ fn hoist(this: This) {
     // and no reference to the host list is in use here.
     let (host, parts, state) = unsafe {
         let list = &*this.cast::<List>();
-        (&mut *list.host.get(), &mut *list.parts.get(), &list.state)
+        (&mut *list.host.get(), &mut *list.parts.get(), &mut *list.state.get())
     };
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(current) = host.as_ref() else { return };
     if state.hoists_into(current) {
         return;
@@ -352,7 +345,7 @@ impl Drop for List {
         {
             host.keep_until_run(Box::new((
                 std::mem::take(&mut self.uploads),
-                std::mem::take(&mut self.state),
+                std::mem::take(self.state.get_mut()),
             )));
         }
     }
@@ -480,9 +473,9 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
-        // SAFETY: the title passes one of our lists.
-        let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).end_hoist();
+        // SAFETY: the title passes one of our lists and closes it on one thread.
+        let state = unsafe { &mut *(*this.cast::<List>()).state.get() };
+        state.end_hoist();
         host.close();
     }
     S_OK
@@ -503,9 +496,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: as above; the title uses a list on one thread at a time.
         let (host, state) = unsafe {
             let list = &*this.cast::<List>();
-            (&mut *list.host.get(), &list.state)
+            (&mut *list.host.get(), &mut *list.state.get())
         };
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         state.end_hoist();
         // SAFETY: as above.
         let parts = unsafe { &mut *(*this.cast::<List>()).parts.get() };
@@ -623,6 +615,16 @@ const UAV_BARRIER: Barrier = Barrier {
 /// same `(resource, subresource)` within one `ResourceBarrier` batch when no
 /// aliasing or UAV barrier separates them.
 fn coalesce_barriers(barriers: Vec<Barrier>) -> Vec<Barrier> {
+    if barriers.is_empty() {
+        return barriers;
+    }
+    if barriers.len() == 1 {
+        let b = &barriers[0];
+        if b.kind != 0 || (b.second >> 32) as u32 != b.last as u32 {
+            return barriers;
+        }
+        return Vec::new();
+    }
     let mut out: Vec<Barrier> = Vec::with_capacity(barriers.len());
     let mut active: Vec<((usize, u32), usize)> = Vec::new();
     for b in barriers {
@@ -673,80 +675,80 @@ pub(crate) fn uav_elide() -> bool {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && !barriers.is_null()
-    {
-        list.flush_barriers();
-        // SAFETY: the title passes `count` barriers.
-        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(&list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for shader writes when UAV state may be dirty.
-        let elide = uav_elide();
-        let buf_uav = barriers.iter().any(|b| {
-            b.kind != 1
-                && !b.first.is_null()
-                && (!elide
-                    || b.kind == 2
-                    || (b.kind == 0 && ((b.second >> 32) as u32 & 0x8) != 0))
-                && crate::resource::buffer_bytes(b.first).is_some()
-        });
-        let null_uav = barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
-        if buf_uav {
-            host.push(UAV_BARRIER);
-        }
-        let mut host = coalesce_barriers(host);
-        let has_uav = host.iter().any(|b| b.kind == 2);
-        if has_uav {
-            let has_tex_uav = host.iter().any(|b| b.kind == 2 && !b.first.is_null());
-            let has_global_uav = buf_uav || null_uav;
-            list.close_runs_on_sync(has_global_uav);
-            with_state(this, |_, state| state.synced());
-            let dirty = if !elide {
-                true
-            } else if has_global_uav {
-                list.take_uav_dirty_for_global(true, null_uav || has_tex_uav) != 0
-            } else {
-                list.take_uav_dirty_tex_only()
-            };
-            if !dirty {
-                host.retain(|b| b.kind != 2);
-                UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                let mut seen_global = false;
-                host.retain(|b| {
-                    if b.kind != 2 {
-                        return true;
-                    }
-                    if has_global_uav {
-                        if b.first.is_null() && !seen_global {
-                            seen_global = true;
+    if !barriers.is_null() && count > 0 {
+        with_state(this, |list, state| {
+            list.flush_barriers();
+            // SAFETY: the title passes `count` barriers.
+            let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            let mut host: Vec<Barrier> = barriers
+                .iter()
+                .filter_map(|b| host_barrier(list, b))
+                .collect();
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for shader writes when UAV state may be dirty.
+            let elide = uav_elide();
+            let buf_uav = barriers.iter().any(|b| {
+                b.kind != 1
+                    && !b.first.is_null()
+                    && (!elide
+                        || b.kind == 2
+                        || (b.kind == 0 && ((b.second >> 32) as u32 & 0x8) != 0))
+                    && crate::resource::buffer_bytes(b.first).is_some()
+            });
+            let null_uav = barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
+            if buf_uav {
+                host.push(UAV_BARRIER);
+            }
+            let mut host = coalesce_barriers(host);
+            let has_uav = host.iter().any(|b| b.kind == 2);
+            if has_uav {
+                let has_tex_uav = host.iter().any(|b| b.kind == 2 && !b.first.is_null());
+                let has_global_uav = buf_uav || null_uav;
+                list.close_runs_on_sync(has_global_uav);
+                state.synced();
+                let dirty = if !elide {
+                    true
+                } else if has_global_uav {
+                    list.take_uav_dirty_for_global(true, null_uav || has_tex_uav) != 0
+                } else {
+                    list.take_uav_dirty_tex_only()
+                };
+                if !dirty {
+                    host.retain(|b| b.kind != 2);
+                    UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let mut seen_global = false;
+                    host.retain(|b| {
+                        if b.kind != 2 {
                             return true;
                         }
-                        return false;
-                    }
-                    true
-                });
-                UAV_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if has_global_uav {
+                            if b.first.is_null() && !seen_global {
+                                seen_global = true;
+                                return true;
+                            }
+                            return false;
+                        }
+                        true
+                    });
+                    UAV_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-        }
-        if !host.is_empty() {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
+            if !host.is_empty() {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // SAFETY: the same layout; borrowed resource pointers, never
+                // released through this slice.
+                let host = unsafe {
+                    std::slice::from_raw_parts(
+                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        host.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host) };
+            }
+        });
     }
     0
 }
@@ -788,32 +790,34 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
+    with_state(this, |list, state| {
         list.count_write();
         list.count_work();
-        with_state(this, |_, state| state.copied());
-    }
-    #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
-        && let Some(from) = buffer_range(src, src_offset, len)
-    {
-        list.defer_copy(to, from, len as usize);
-    }
+        state.copied();
+        if let Some(to) = buffer_range(dst, dst_offset, len)
+            && let Some(from) = buffer_range(src, src_offset, len)
+        {
+            list.defer_copy(to, from, len as usize);
+        }
+    });
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.count_write();
-        list.count_work();
-        with_state(this, |_, state| state.copied());
-    }
-    #[cfg(windows)]
     {
-        let Some(list) = host_list(this) else {
+        let mut has_list = false;
+        with_state(this, |list, state| {
+            has_list = true;
+            list.count_write();
+            list.count_work();
+            state.copied();
+        });
+        if !has_list {
+            return;
+        }
+        let Some(list) = host_list_held(this) else {
             return;
         };
         if let (Some(to), Some(from)) = (
@@ -994,20 +998,16 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.count_work();
-    }
-    #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        list.count_work();
         // SAFETY: the title passes both locations (null is tolerated).
-        let (Some(list), Some(&dst), Some(&src)) =
-            (host_list(this), unsafe { dst.as_ref() }, unsafe {
-                src.as_ref()
-            })
-        else {
+        let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
             return;
         };
         const _: () =
@@ -1362,22 +1362,18 @@ extern "system" fn resolve(
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.count_work();
-    }
-    #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
+        if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
-        )
-    {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
-        use windows::core::Interface;
-        const RESOLVE_DEST: u32 = 0x1000;
-        const RESOLVE_SOURCE: u32 = 0x2000;
-        ensure_state(&list, dst, RESOLVE_DEST);
+        ) {
+            use windows::Win32::Foundation::RECT;
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+            };
+            use windows::core::Interface;
+            const RESOLVE_DEST: u32 = 0x1000;
+            const RESOLVE_SOURCE: u32 = 0x2000;
+            ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(&list, src, RESOLVE_SOURCE);
         list.flush_barriers();
         crate::texture::host_written(dst);
@@ -1416,6 +1412,7 @@ extern "system" fn resolve(
                     },
                 );
             }
+        }
         }
     }
     #[cfg(not(windows))]
@@ -1479,13 +1476,12 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.count_work();
-    }
-    #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-        else {
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        list.count_work();
+        let Some(record) = crate::descriptor::rtv_record(handle) else {
             return;
         };
         let (Some(texture), Some(host)) = (
@@ -1527,14 +1523,13 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
-        list.count_work();
-    }
-    #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-        else {
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        list.count_work();
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
             return;
         };
         let (Some(texture), Some(host)) = (
@@ -1565,14 +1560,14 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
+    with_state(this, |list, state| {
         list.count_write();
         list.count_work();
-        with_state(this, |_, state| state.copied());
+        state.copied();
         if dst != 0 && src != 0 {
             list.defer_copy(dst as *mut u8, src as *const u8, len as usize);
         }
-    }
+    });
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
 }
@@ -1812,10 +1807,10 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// (It ends the run of clamped dispatch records: `HostList::dispatch_slot`.)
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
+    with_state(this, |list, state| {
         list.close_runs_on_sync(true);
-        with_state(this, |_, state| state.synced());
-    }
+        state.synced();
+    });
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1881,24 +1876,44 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state_held(this, |list, s| {
+            if s.set_topology(list, topology) {
+                list.title_call();
+            }
+        });
     }
     pub(super) extern "system" fn viewports(
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_held(this, |list, s| {
+            if s.set_viewports(list, items(viewports, count)) {
+                list.title_call();
+            }
+        });
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_held(this, |list, s| {
+            if s.set_scissors(list, items(rects, count)) {
+                list.title_call();
+            }
+        });
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         // SAFETY: the title passes four floats or null.
-        with_state(this, |list, s| s.set_blend_factor(list, unsafe { factor.as_ref() }));
+        with_state_held(this, |list, s| {
+            if s.set_blend_factor(list, unsafe { factor.as_ref() }) {
+                list.title_call();
+            }
+        });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_held(this, |list, s| {
+            if s.set_stencil_ref(list, reference) {
+                list.title_call();
+            }
+        });
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state_held(this, |_, s| s.set_heaps(items(heaps, count)));
@@ -1996,7 +2011,11 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, handles, depth));
+        with_state_held(this, |list, s| {
+            if s.set_targets(list, handles, depth) {
+                list.title_call();
+            }
+        });
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2372,7 +2391,7 @@ fn enhanced_groups_need_uav(count: u32, groups: *const u8) -> (bool, bool, bool)
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = host_list_held(this)
     {
         let elide = uav_elide();
         let (needs_buf, needs_tex, stop_prelude) = if elide {
@@ -2382,13 +2401,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         };
         if stop_prelude {
             list.close_runs_on_sync(true);
-            with_state(this, |_, state| state.synced());
+            with_state_held(this, |_, state| state.synced());
         }
         if !needs_buf && !needs_tex {
             UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         if !elide || list.take_uav_dirty_for_global(needs_buf, needs_tex) != 0 {
+            list.title_call();
             if !stop_prelude {
                 list.close_runs_on_sync(false);
             }

@@ -239,35 +239,49 @@ pub(crate) fn land(back: &Back) -> usize {
         }
         return 0;
     }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Preserve title bytes that the subresources do not overwrite.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return 0;
-    }
-    let data = back.data as *const u8;
-    for (i, (footprint, &row_count)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * row_count as usize * f.Depth as usize;
-        // SAFETY: mapped readback buffer covers `[Offset, Offset + len)` and GPU work completed.
-        let linear = unsafe { std::slice::from_raw_parts(data.add(footprint.Offset as usize), len) };
-        if let Err(e) = back
-            .layout
-            .tile(&mut tiled, mip, slice, linear, pitch, pitch * row_count as usize)
-        {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled");
-            });
-            return 0;
+    let ok = SCRATCH.with(|cell| -> bool {
+        let mut tiled = cell.borrow_mut();
+        if tiled.len() < size {
+            tiled.resize(size, 0);
         }
-    }
-    if !crate::watch::write_beside(at, &tiled) {
-        crate::watch::open_for_sync_write(at, size);
-        crate::host::write_mapped(at as *mut u8, tiled.as_ptr(), size);
+        let tiled = &mut tiled[..size];
+        // Preserve title bytes that the subresources do not overwrite.
+        if !crate::host::read_into(at as *const u8, tiled) {
+            return false;
+        }
+        let data = back.data as *const u8;
+        for (i, (footprint, &row_count)) in back.footprints.iter().zip(&back.rows).enumerate() {
+            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * row_count as usize * f.Depth as usize;
+            // SAFETY: mapped readback buffer covers `[Offset, Offset + len)` and GPU work completed.
+            let linear =
+                unsafe { std::slice::from_raw_parts(data.add(footprint.Offset as usize), len) };
+            if let Err(e) =
+                back.layout
+                    .tile(tiled, mip, slice, linear, pitch, pitch * row_count as usize)
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled");
+                });
+                return false;
+            }
+        }
+        if !crate::watch::write_beside(at, tiled) {
+            crate::watch::open_for_sync_write(at, size);
+            crate::host::write_mapped(at as *mut u8, tiled.as_ptr(), size);
+        }
+        true
+    });
+    if !ok {
+        return 0;
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {

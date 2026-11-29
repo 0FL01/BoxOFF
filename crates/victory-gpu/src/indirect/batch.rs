@@ -132,8 +132,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         } else {
             uint before;
             budget.InterlockedOr(0, 0, before);
+            bool settled = false;
             [allow_uav_condition]
-            while (before < BUDGET) {
+            for (uint tries = 0u; tries < 256u && before < BUDGET; tries++) {
                 uint next = before;
                 for (uint j = 0; j < n; j++) {
                     uint c = costs[j];
@@ -141,10 +142,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                         next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
                     }
                 }
-                if (next == before) break;
+                if (next == before) { settled = true; break; }
                 uint prev;
                 budget.InterlockedCompareExchange(0, before, next, prev);
-                if (prev == before) break;
+                if (prev == before) { settled = true; break; }
                 before = prev;
             }
             uint at = before;
@@ -154,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 uint c = costs[k];
                 uint fit = 1;
                 if (c > 0) {
-                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    fit = (settled && at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
                     at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
                     refused += 1 - fit;
                     biggest = max(biggest, c);
@@ -218,7 +219,7 @@ pub(crate) struct Table {
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    known: crate::fx::Map<(u32, u32, u32), u32>,
 }
 
 impl Table {
@@ -229,9 +230,28 @@ impl Table {
     /// live until the list that reads them is recorded and is not run
     /// before.
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
+        let mut table = Table {
+            times: Vec::with_capacity(64),
+            known: crate::fx::Map::default(),
+            ..Table::default()
+        };
+        // SAFETY: the caller's.
+        unsafe { table.reset(at, base, sources) };
+        table
+    }
+
+    /// Reuses this table's allocations for a new batch at `at`.
+    ///
+    /// # Safety
+    /// Same invariants as [`Table::new`].
+    pub(crate) unsafe fn reset(&mut self, at: *mut u8, base: u32, sources: [u64; SOURCES]) {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        self.at = at as usize;
+        self.base = base;
+        self.sources = sources;
+        self.times.clear();
+        self.known.clear();
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -265,11 +285,11 @@ impl Table {
         self.known.insert(key, i);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
-            let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
-            to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            let entry = [job(source, kind, 1), offset, self.base + i * SLOT, 0];
+            table
+                .add(4 + 4 * i as usize)
+                .cast::<[u32; 4]>()
+                .write_volatile(entry);
             table.write_volatile(i + 1);
         }
         Some(place(i))

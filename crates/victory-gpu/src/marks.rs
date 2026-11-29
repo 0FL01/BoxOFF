@@ -113,13 +113,15 @@ fn mark_range_in(m: &Marks, address: usize, len: usize) {
 
 fn clear_pending_in(m: &Marks) {
     let _gate = CLEAR_GATE.lock().unwrap_or_else(|e| e.into_inner());
-    let words = {
+    let mut words = {
         let mut dirty = DIRTY_WORDS.lock().unwrap_or_else(|e| e.into_inner());
         if dirty.is_empty() {
             return;
         }
         std::mem::take(&mut *dirty)
     };
+    words.sort_unstable();
+    words.dedup();
     for word_idx in words {
         let idx = word_idx as usize;
         if idx < WORDS {
@@ -150,10 +152,12 @@ pub(crate) fn note_dirty_words(words: &[u32]) {
     if words.is_empty() {
         return;
     }
-    DIRTY_WORDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend_from_slice(words);
+    let mut dirty = DIRTY_WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    dirty.extend_from_slice(words);
+    if dirty.len() > 256 {
+        dirty.sort_unstable();
+        dirty.dedup();
+    }
 }
 
 /// Marks the 64 KiB page bits covering `[address, address + len)` from the CPU
@@ -222,13 +226,15 @@ pub(crate) fn clear_if_idle() {
     if ACTIVE_SUBMISSIONS.load(Ordering::Acquire) != 0 {
         return;
     }
-    let words = {
+    let mut words = {
         let mut dirty = DIRTY_WORDS.lock().unwrap_or_else(|e| e.into_inner());
         if dirty.is_empty() {
             return;
         }
         std::mem::take(&mut *dirty)
     };
+    words.sort_unstable();
+    words.dedup();
     for word_idx in words {
         let idx = word_idx as usize;
         if idx < WORDS {

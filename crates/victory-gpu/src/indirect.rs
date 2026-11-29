@@ -615,6 +615,7 @@ pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
+    recycle: Option<batch::Table>,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -648,7 +649,16 @@ pub(crate) fn open_batch(
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs, emit_uav);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    let table = match recycle {
+        Some(mut t) => {
+            // SAFETY: same as `Table::new`.
+            unsafe { t.reset(at, base, ids) };
+            t
+        }
+        // SAFETY: same as above.
+        None => unsafe { batch::Table::new(at, base, ids) },
+    };
+    Some((table, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -873,7 +883,15 @@ pub(crate) struct GatherSet {
     cap: u32,
     next_dst: u32,
     fixed_sources: bool,
-    slots: std::collections::HashMap<(u8, u32, u32, u32), u32>,
+    slots: crate::fx::Map<u64, u32>,
+}
+
+#[inline]
+fn slot_key(src_idx: u8, kind: u32, stride: u32, offset: u32) -> u64 {
+    (u64::from(offset) << 16)
+        | u64::from(src_idx)
+        | (u64::from(kind & 15) << 3)
+        | (u64::from((stride / 4) & 15) << 7)
 }
 
 // SAFETY: D3D12 objects are free-threaded; `table` is list upload memory
@@ -948,7 +966,8 @@ impl GatherSet {
             }
             None => return None,
         };
-        if let Some(&dst_at) = self.slots.get(&(src_idx, kind, stride, offset)) {
+        let key = slot_key(src_idx, kind, stride, offset);
+        if let Some(&dst_at) = self.slots.get(&key) {
             return Some(dst_at);
         }
         let slot = self.slots.len() as u32;
@@ -965,7 +984,7 @@ impl GatherSet {
         // SAFETY: `self.table` is 256-byte aligned upload memory holding `self.most` u64 entries.
         unsafe { (self.table as *mut u64).add(slot as usize).write_volatile(packed) };
         self.next_dst = end_dst;
-        self.slots.insert((src_idx, kind, stride, offset), dst_at);
+        self.slots.insert(key, dst_at);
         Some(dst_at)
     }
 
@@ -1104,13 +1123,12 @@ pub(crate) static DISPATCH_RUNS: [std::sync::atomic::AtomicU64; 2] =
 /// (requiring compute root/pipeline cache invalidation).
 pub(crate) fn gather(
     list: &HostList,
-    (src, src_id): (&ID3D12Resource, u64),
+    (src, src_id, src_gpu): (&ID3D12Resource, u64, u64),
     offset: u64,
     spec: (u32, u32),
 ) -> Option<(ID3D12Resource, u64, bool)> {
     gather_clamp()?;
-    // SAFETY: a live D3D12 buffer resource.
-    let offset = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec)?;
+    let offset = gatherable(src_gpu, offset, spec)?;
     list.gather_slot(src, src_id, offset, spec)
 }
 
@@ -1194,19 +1212,25 @@ pub(crate) fn record_gathers(
         Dest: at + offset,
         Value: 0,
     });
-    let mut pre_barriers = Vec::with_capacity(active.len() + 1);
-    pre_barriers.push(transition(
+    let mut pre_buf = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() };
+        crate::host::GATHER_SETS + 1];
+    let mut pre_len = 0usize;
+    pre_buf[pre_len].write(transition(
         budget,
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     ));
+    pre_len += 1;
     for set in &active {
-        pre_barriers.push(transition(
+        pre_buf[pre_len].write(transition(
             &set.scratch,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         ));
+        pre_len += 1;
     }
+    // SAFETY: `pre_buf[..pre_len]` was initialized above.
+    let pre_barriers = unsafe { std::slice::from_raw_parts(pre_buf.as_ptr().cast(), pre_len) };
     // SAFETY: an open prelude list; `budget` and each `set.scratch` belong to this list.
     unsafe {
         l.ResourceBarrier(&[transition(
@@ -1215,13 +1239,15 @@ pub(crate) fn record_gathers(
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
         l2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-        l.ResourceBarrier(&pre_barriers);
+        l.ResourceBarrier(pre_barriers);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(11, at);
     }
     let mut all = true;
-    let mut post_barriers = Vec::with_capacity(active.len() + 1);
+    let mut post_buf = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() };
+        crate::host::GATHER_SETS + 1];
+    let mut post_len = 0usize;
     for set in &active {
         let records = set.records();
         let Some(srcs) = source_gpus(set) else {
@@ -1248,20 +1274,24 @@ pub(crate) fn record_gathers(
             l.SetComputeRootUnorderedAccessView(10, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        post_barriers.push(transition(
+        post_buf[post_len].write(transition(
             &set.scratch,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ));
+        post_len += 1;
     }
-    post_barriers.push(transition(
+    post_buf[post_len].write(transition(
         budget,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COMMON,
     ));
+    post_len += 1;
+    // SAFETY: `post_buf[..post_len]` was initialized above.
+    let post_barriers = unsafe { std::slice::from_raw_parts(post_buf.as_ptr().cast(), post_len) };
     // SAFETY: as above.
     unsafe {
-        l.ResourceBarrier(&post_barriers);
+        l.ResourceBarrier(post_barriers);
     }
     all
 }

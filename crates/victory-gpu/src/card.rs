@@ -1087,7 +1087,9 @@ impl CardEngine {
                     }
                 }
             }
-            // Flush hash UAV writes and return transitioned VRAM buffers to COMMON.
+        }
+
+        if !need_full_hash.is_empty() || !rehash_uploads.is_empty() {
             to_common.push(uav_barrier());
         }
 
@@ -1198,9 +1200,7 @@ impl CardEngine {
         plans: &[&CardPlan],
     ) -> (Vec<(Arc<crate::shadow::Shadow>, Arc<CardState>, u32, u32, u64)>, u64) {
         let piece = piece_bytes() as u64;
-        // (shadow_ptr, piece_idx) -> (Shadow, CardState)
-        let mut wanted: std::collections::BTreeMap<(usize, u32), (&CardWriteEntry, u32)> =
-            std::collections::BTreeMap::new();
+        let mut wanted: Vec<(usize, u32, &CardWriteEntry)> = Vec::new();
         for &plan in plans {
             if plan.entries.is_empty() {
                 continue;
@@ -1229,17 +1229,19 @@ impl CardEngine {
                             || differs.get(out_rel).copied().unwrap_or(0) != 0;
                         if dirty {
                             let sptr = Arc::as_ptr(&entry.shadow) as usize;
-                            wanted.entry((sptr, piece_idx)).or_insert((entry, piece_idx));
+                            wanted.push((sptr, piece_idx, entry));
                         }
                         out_rel += 1;
                     }
                 }
             }
         }
+        wanted.sort_unstable_by_key(|&(sptr, piece_idx, _)| (sptr, piece_idx));
+        wanted.dedup_by_key(|e| (e.0, e.1));
         let mut runs: Vec<(Arc<crate::shadow::Shadow>, Arc<CardState>, u32, u32, u64)> =
             Vec::new();
         let mut total_bytes = 0u64;
-        for ((sptr, piece_idx), (entry, _)) in wanted {
+        for (sptr, piece_idx, entry) in wanted {
             let off = u64::from(piece_idx) * piece;
             let bytes = piece.min(entry.card.size.saturating_sub(off));
             if bytes == 0 {

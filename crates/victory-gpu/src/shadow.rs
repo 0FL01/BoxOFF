@@ -576,6 +576,11 @@ impl Shadow {
         self.id
     }
 
+    /// The host GPU virtual address at offset `0` of this buffer copy.
+    pub(crate) fn base_gpu(&self) -> u64 {
+        self.gpu
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -1200,15 +1205,23 @@ impl Shadow {
             let filter_marks = crate::marks::filter_copy_back();
             let mut dirty_words = Vec::new();
             let mut seen = crate::fx::Set::default();
-            let mut pieces = Vec::new();
-            let views = root.tiles_of_spans(s, ranges);
             let before = s.before.lock().unwrap_or_else(|e| e.into_inner());
-            for (at, data, n, _) in views {
+            if before.is_empty() {
+                return RelayPieces::Sparse(Vec::new());
+            }
+            let tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidates: Vec<(usize, usize, usize, usize)> = Vec::new();
+            for &(from, to) in ranges {
+                let mut at = from;
+                while at < to {
+                    let n = (PAGE - at % PAGE).min(to - at);
                     if !seen.insert((at, n)) {
+                        at += n;
                         continue;
                     }
                     if filter_marks {
                         if !crate::marks::is_page_marked(at) {
+                            at += n;
                             continue;
                         }
                         let w = crate::marks::word_index(at);
@@ -1218,16 +1231,37 @@ impl Shadow {
                     }
                     let tile = ((at - start) / PAGE) as u32;
                     let Some(old) = before.get(&tile) else {
+                        at += n;
                         continue;
                     };
-                    // SAFETY: live tile view & snapshot covering `[at % PAGE .. + n]`.
+                    if let Some(t) = tiles.get(&tile) {
+                        let off = at % PAGE;
+                        candidates.push((at, t.data + off, n, old.as_ptr() as usize + off));
+                    }
+                    at += n;
+                }
+            }
+            drop(tiles);
+            crate::marks::note_dirty_words(&dirty_words);
+            if candidates.is_empty() {
+                return RelayPieces::Sparse(Vec::new());
+            }
+            let pieces_mu = Mutex::new(Vec::new());
+            crate::host::in_parallel(&candidates, 8, |chunk| {
+                let mut local = Vec::new();
+                for &(at, data, n, old_ptr) in chunk {
+                    // SAFETY: `before` lock is held across `in_parallel`; `data` points to `n` live tile bytes.
                     let host = unsafe { std::slice::from_raw_parts(data as *const u8, n) };
-                    let old_slice = &old[at % PAGE..at % PAGE + n];
+                    let old_slice = unsafe { std::slice::from_raw_parts(old_ptr as *const u8, n) };
                     if !slices_equal(host, old_slice) {
-                        pieces.push((at, data, n));
+                        local.push((at, data, n));
                     }
                 }
-            crate::marks::note_dirty_words(&dirty_words);
+                if !local.is_empty() {
+                    pieces_mu.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                }
+            });
+            let pieces = pieces_mu.into_inner().unwrap_or_else(|e| e.into_inner());
             return RelayPieces::Sparse(pieces);
         }
         let start = self.start as usize;
@@ -1399,11 +1433,6 @@ impl Shadow {
                     let old = before.get_mut(&(((at - start) / PAGE) as u32))?;
                     let off = at % PAGE;
                     if off + n > old.len() {
-                        return None;
-                    }
-                    // SAFETY: `data` points to `n` live tile bytes.
-                    let live = unsafe { std::slice::from_raw_parts(data as *const u8, n) };
-                    if slices_equal(live, &old[off..off + n]) {
                         return None;
                     }
                     Some((at, data, n, old.as_mut_ptr() as usize + off))
@@ -5528,7 +5557,7 @@ static BUFFERS: std::sync::RwLock<BufferMap> = std::sync::RwLock::new(BufferMap:
 static BUFFER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn buffer_generation() -> u64 {
-    BUFFER_GENERATION.load(Ordering::SeqCst)
+    BUFFER_GENERATION.load(Ordering::Acquire)
 }
 
 const FIND_CACHE_LIMIT: usize = 8192;
