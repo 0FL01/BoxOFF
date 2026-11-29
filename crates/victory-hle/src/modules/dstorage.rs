@@ -809,8 +809,9 @@ fn staging_bytes(request: &Request) -> u64 {
     bytes
 }
 
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
+/// Xbox IDStorageQueueX::Close blocks until all enqueued requests complete or
+/// fail, including unsubmitted/held commands (public Xbox Series GDK contract).
+/// Adapted from weaselrock ddbe09896aa0, retaining Boxon's waiter accounting.
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
@@ -820,11 +821,16 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.held.clear();
-    lane.reads.clear();
-    lane.statuses.clear(); // releases their arrays
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+    if lane.entries() != 0 {
+        tracing::info!(queue = id, unsubmitted = lane.unsubmitted.len(), held = lane.held.len(),
+            submitted = lane.reads.len(), statuses = lane.statuses.len(), running = lane.running.len(),
+            "dstorage: Close drains enqueued work");
+    }
+    if !lane.unsubmitted.is_empty() || !lane.held.is_empty() {
+        lanes.submit(id);
+    }
+    scheduler.work.notify_all();
+    while lanes.lanes.get(&id).is_some_and(|l| l.entries() != 0) {
         lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
@@ -1023,9 +1029,8 @@ extern "system" fn submit(this: QueueRef) {
     wake_workers(scheduler, lanes.idle_workers, added);
 }
 
-/// Ends the queue whatever its reference count: what was not started never
-/// completes, and this returns once the reads already running have
-/// finished. Grand Theft Auto VI calls this, not `Release`.
+/// Ends the queue whatever its reference count, completing all enqueued work
+/// before returning. Grand Theft Auto VI calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
@@ -1566,8 +1571,9 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_queue_releases_unsubmitted_file_reads() {
-        let (dir, file) = file_with(&pattern(64));
+    fn closing_a_queue_completes_unsubmitted_file_reads() {
+        let contents = pattern(64);
+        let (dir, file) = file_with(&contents);
         let queue = new_queue(0);
         let mut out = [0u8; 16];
         enqueue(
@@ -1578,8 +1584,56 @@ mod tests {
 
         void(queue, 0x40);
         std::fs::remove_file(dir.path().join("data.bin")).unwrap();
-        assert_eq!(out, [0; 16]);
+        assert_eq!(out, contents[..16]);
         assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+    }
+
+    #[test]
+    fn close_drains_unsubmitted_and_held_reads_and_statuses() {
+        // Xbox IDStorageQueueX::Close: all enqueued work, including commands
+        // not yet submitted, must complete or fail before Close returns.
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let (queue, array) = (new_queue(0), status_array(4));
+        let mut out = [[0u8; 16]; 4];
+        // SAFETY: the live queue returned by new_queue above.
+        let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+        enqueue(queue, &request(0, out[0].as_mut_ptr().cast(), 16, file, 0, 16));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        enqueue(queue, &request(0, out[1].as_mut_ptr().cast(), 16, file, 16, 16));
+        enqueue_status(queue, array, 1);
+        {
+            let mut lanes = scheduler().unwrap().lock();
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            // Exercise the held-command path independently of xmem page-list
+            // setup; both kinds of deferred commands have the same lifecycle.
+            assert_eq!(lane.unsubmitted.len(), 2);
+            lane.held = std::mem::take(&mut lane.unsubmitted);
+        }
+        enqueue(queue, &request(0, out[2].as_mut_ptr().cast(), 16, file, 32, 16));
+        enqueue_status(queue, array, 2);
+        {
+            let lanes = scheduler().unwrap().lock();
+            assert_eq!(lanes.lanes[&id].held.len(), 2);
+            assert_eq!(lanes.lanes[&id].unsubmitted.len(), 2);
+        }
+        void(queue, 0x40);
+        for i in 0..3 {
+            assert_eq!(result(array, i as u32), S_OK, "status {i} completed at Close");
+            assert_eq!(out[i], data[i * 16..(i + 1) * 16]);
+        }
+        assert!(!scheduler().unwrap().lock().lanes.contains_key(&id));
+        // No new work runs after closing, regardless of Submit or refcount.
+        enqueue(queue, &request(0, out[3].as_mut_ptr().cast(), 16, file, 48, 16));
+        enqueue_status(queue, array, 3);
+        void(queue, 0x30);
+        assert_eq!(out[3], [0; 16]);
+        assert_eq!(result(array, 3), E_PENDING);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
+        assert_eq!(release(file.cast::<Instance<File>>()), 0);
     }
 
     #[test]
@@ -1932,9 +1986,10 @@ mod tests {
         let (_dir, file) = file_with(&pattern(64));
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
+        // Only work enqueued after Close is rejected; earlier work must drain.
+        void(queue, 0x40);
         enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 0, 16));
         enqueue_status(queue, array, 0);
-        void(queue, 0x40);
         void(queue, 0x30);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
