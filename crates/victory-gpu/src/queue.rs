@@ -118,44 +118,111 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Lists submitted together, run and waited for (decision 0007).
 #[cfg(windows)]
+struct SubmissionInner {
+    runs: Vec<Arc<crate::host::HostList>>,
+    pending: std::collections::VecDeque<Arc<crate::list::thin::Recording>>,
+}
+
+#[cfg(windows)]
+impl SubmissionInner {
+    fn resolve_done(&mut self) {
+        if !crate::timeline::submit_off_thread() {
+            while let Some(rec) = self.pending.pop_front() {
+                rec.wait();
+                crate::list::push_submitted(rec.back(), &mut self.runs);
+                drop(rec);
+            }
+            return;
+        }
+        while self.pending.front().is_some_and(|r| r.done()) {
+            let Some(rec) = self.pending.pop_front() else {
+                break;
+            };
+            // Clone `Arc<HostList>` into `self.runs` BEFORE dropping `rec` so
+            // `Arc::strong_count(h) > 1` holds before `Recording::drop` returns
+            // the hidden `back` list to `BACKS`.
+            crate::list::push_submitted(rec.back(), &mut self.runs);
+            drop(rec);
+        }
+    }
+}
+
+#[cfg(windows)]
 struct Submission {
     host: &'static crate::host::Host,
-    runs: Vec<Arc<crate::host::HostList>>,
+    inner: std::sync::Mutex<SubmissionInner>,
+}
+
+#[cfg(windows)]
+impl Submission {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SubmissionInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[cfg(windows)]
 impl crate::timeline::Lists for Submission {
     fn ready(&self) -> usize {
-        self.runs
+        let mut inner = self.lock();
+        inner.resolve_done();
+        inner
+            .runs
             .iter()
             .take_while(|l| !l.has_waits() || l.unmet().is_empty())
             .count()
     }
     fn len(&self) -> usize {
-        self.runs.len()
+        let mut inner = self.lock();
+        inner.resolve_done();
+        inner.runs.len() + inner.pending.len()
+    }
+    fn translating(&self) -> bool {
+        let mut inner = self.lock();
+        inner.resolve_done();
+        inner.runs.is_empty() && !inner.pending.is_empty()
     }
     fn early(&mut self) -> bool {
-        self.runs.first().is_some_and(|l| l.write_early())
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner.resolve_done();
+        inner.runs.first().is_some_and(|l| l.write_early())
     }
     fn take(&mut self, n: usize) -> Box<dyn FnOnce()> {
         let host = self.host;
-        let runs = if n == self.runs.len() {
-            std::mem::take(&mut self.runs)
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner.resolve_done();
+        let take_n = n.min(inner.runs.len());
+        let runs = if take_n == inner.runs.len() && inner.pending.is_empty() {
+            std::mem::take(&mut inner.runs)
         } else {
-            self.runs.drain(..n).collect()
+            inner.runs.drain(..take_n).collect()
         };
-        Box::new(move || host.execute_title(runs))
+        Box::new(move || {
+            if !runs.is_empty() {
+                host.execute_title(runs);
+            }
+        })
     }
     fn run(&mut self, n: usize) {
-        let runs = if n == self.runs.len() {
-            std::mem::take(&mut self.runs)
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner.resolve_done();
+        let take_n = n.min(inner.runs.len());
+        let runs = if take_n == inner.runs.len() && inner.pending.is_empty() {
+            std::mem::take(&mut inner.runs)
         } else {
-            self.runs.drain(..n).collect()
+            inner.runs.drain(..take_n).collect()
         };
-        self.host.execute_title(runs);
+        if !runs.is_empty() {
+            self.host.execute_title(runs);
+        }
     }
     fn waits(&self) -> String {
-        self.runs.iter().map(|l| l.script()).collect::<Vec<_>>().join(" || ")
+        let mut inner = self.lock();
+        inner.resolve_done();
+        let mut parts: Vec<String> = inner.runs.iter().map(|l| l.script()).collect();
+        if !inner.pending.is_empty() {
+            parts.push(format!("{} thin translating", inner.pending.len()));
+        }
+        parts.join(" || ")
     }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
@@ -164,10 +231,19 @@ impl crate::timeline::Lists for Submission {
         let Some(other) = other.as_any_mut().and_then(|a| a.downcast_mut::<Self>()) else {
             return false;
         };
-        if !std::ptr::eq(self.host, other.host) || self.runs.len() + other.runs.len() > 64 {
+        if !std::ptr::eq(self.host, other.host) {
             return false;
         }
-        self.runs.append(&mut other.runs);
+        let s = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let o = other.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if s.runs.len() + s.pending.len() + o.runs.len() + o.pending.len() > 64 {
+            return false;
+        }
+        if !s.pending.is_empty() && !o.runs.is_empty() {
+            return false;
+        }
+        s.runs.append(&mut o.runs);
+        s.pending.append(&mut o.pending);
         true
     }
 }
@@ -181,13 +257,27 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        let mut runs = Vec::with_capacity(lists.len());
-        for &l in lists {
-            crate::list::push_submitted(l, &mut runs);
-        }
+        let inner = if crate::list::thin::on() {
+            SubmissionInner {
+                runs: Vec::new(),
+                pending: crate::list::thin::submitted(lists),
+            }
+        } else {
+            let mut runs = Vec::with_capacity(lists.len());
+            for &l in lists {
+                crate::list::push_submitted(l, &mut runs);
+            }
+            SubmissionInner {
+                runs,
+                pending: std::collections::VecDeque::new(),
+            }
+        };
         queue(this)
             .timeline
-            .submit(Op::Lists(Box::new(Submission { host, runs })));
+            .submit(Op::Lists(Box::new(Submission {
+                host,
+                inner: std::sync::Mutex::new(inner),
+            })));
         return;
     }
     static ONCE: AtomicBool = AtomicBool::new(false);

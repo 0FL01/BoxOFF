@@ -21,6 +21,9 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(windows)]
+pub(crate) mod thin;
+
 const E_FAIL: HRESULT = 0x8000_4005_u32 as HRESULT;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -132,6 +135,9 @@ struct List {
     parts: std::cell::UnsafeCell<Vec<Arc<crate::host::HostList>>>,
     #[cfg(windows)]
     state: std::cell::UnsafeCell<crate::draw::State>,
+    /// With `VICTORY_THIN=1`, title-side word-stream recorder (`host` is `None`).
+    #[cfg(windows)]
+    thin: thin::Front,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -399,11 +405,11 @@ pub(crate) extern "system" fn create_list(
     _nodes: u32,
     kind: u32,
     allocator: This,
-    _pipeline: This,
+    pipeline: This,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    new_list(kind, allocator, iid, out)
+    new_list_with_pipeline(kind, allocator, pipeline, iid, out)
 }
 
 /// The console's list creation: type, flags, node mask and barrier batch
@@ -421,7 +427,7 @@ pub(crate) extern "system" fn create_list_x(
     _: This,
     desc: *const ListDesc,
     allocator: This,
-    _pipeline: This,
+    pipeline: This,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -430,19 +436,47 @@ pub(crate) extern "system" fn create_list_x(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "console command list");
-    new_list(desc.kind, allocator, iid, out)
+    new_list_with_pipeline(desc.kind, allocator, pipeline, iid, out)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn new_list(kind: u32, allocator: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    new_list_with_pipeline(kind, allocator, std::ptr::null(), iid, out)
+}
+
+fn new_list_with_pipeline(
+    kind: u32,
+    allocator: This,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    #[cfg(windows)]
+    if thin::on() {
+        let mut list = boxed(kind, pipeline, true);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+}
+
+fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    #[cfg(not(windows))]
+    let _ = (pipeline, thin);
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+        object: match (crate::device::newer(), thin) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (true, true) => Object::new(&NEWER_THIN_LIST_FUNCTIONS),
+            #[cfg(windows)]
+            (false, true) => Object::new(&THIN_LIST_FUNCTIONS),
+            #[cfg(not(windows))]
+            _ => Object::new(&LIST_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -455,21 +489,32 @@ fn new_list(kind: u32, allocator: This, iid: *const Iid, out: *mut This) -> HRES
         uploads: Default::default(),
         #[cfg(windows)]
         #[allow(clippy::arc_with_non_send_sync)] // see `Submitted`
-        host: crate::host::host()
-            .and_then(|h| match h.new_list() {
+        host: if thin {
+            None
+        } else {
+            crate::host::host().and_then(|h| match h.new_list() {
                 Ok(list) => Some(Arc::new(list)),
                 Err(e) => {
                     tracing::warn!(error = %e, "no host command list");
                     None
                 }
             })
-            .into(),
+        }
+        .into(),
         #[cfg(windows)]
         parts: Default::default(),
         #[cfg(windows)]
         state: Default::default(),
+        #[cfg(windows)]
+        thin: Default::default(),
     });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+    #[cfg(windows)]
+    if !thin && !pipeline.is_null() {
+        crate::pipeline::bound(pipeline);
+        // SAFETY: newly allocated `List`, exclusive before handing out.
+        unsafe { (*list.state.get()).set_pipeline(pipeline) };
+    }
+    list
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -2538,29 +2583,37 @@ fn note_wait(this: This, address: u64, comparison: u32, reference: u64, bytes: u
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 #[cfg(windows)]
-struct EnhancedUavScan {
-    needs_buf: bool,
-    needs_tex: bool,
-    stop_prelude: bool,
-    sync_after: u32,
-    access_after: u32,
-    tex_res: [This; 8],
-    tex_len: usize,
-    tex_all_resolved: bool,
+#[derive(Clone, Copy)]
+pub(super) struct EnhancedUavScan {
+    pub(super) needs_buf: bool,
+    pub(super) needs_tex: bool,
+    pub(super) stop_prelude: bool,
+    pub(super) sync_after: u32,
+    pub(super) access_after: u32,
+    pub(super) tex_res: [This; 8],
+    pub(super) tex_len: usize,
+    pub(super) tex_all_resolved: bool,
 }
 
 #[cfg(windows)]
-fn enhanced_groups_need_uav(count: u32, groups: *const u8) -> EnhancedUavScan {
-    let fallback = EnhancedUavScan {
-        needs_buf: true,
-        needs_tex: true,
-        stop_prelude: true,
-        sync_after: 0,
-        access_after: 0,
-        tex_res: [std::ptr::null(); 8],
-        tex_len: 0,
-        tex_all_resolved: false,
-    };
+impl EnhancedUavScan {
+    pub(super) const fn fallback() -> Self {
+        Self {
+            needs_buf: true,
+            needs_tex: true,
+            stop_prelude: true,
+            sync_after: 0,
+            access_after: 0,
+            tex_res: [std::ptr::null(); 8],
+            tex_len: 0,
+            tex_all_resolved: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn enhanced_groups_need_uav(count: u32, groups: *const u8) -> EnhancedUavScan {
+    let fallback = EnhancedUavScan::fallback();
     if groups.is_null() {
         return fallback;
     }
@@ -2707,24 +2760,22 @@ fn enhanced_groups_need_uav(count: u32, groups: *const u8) -> EnhancedUavScan {
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list_held(this)
-    {
-        let elide = uav_elide();
-        let scan = if elide {
+    if count > 0 {
+        let scan = if uav_elide() {
             enhanced_groups_need_uav(count, groups)
         } else {
-            EnhancedUavScan {
-                needs_buf: true,
-                needs_tex: true,
-                stop_prelude: true,
-                sync_after: 0,
-                access_after: 0,
-                tex_res: [std::ptr::null(); 8],
-                tex_len: 0,
-                tex_all_resolved: false,
-            }
+            EnhancedUavScan::fallback()
         };
+        barrier_groups_scanned(this, &scan);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+#[cfg(windows)]
+pub(super) fn barrier_groups_scanned(this: This, scan: &EnhancedUavScan) {
+    if let Some(list) = host_list_held(this) {
+        let elide = uav_elide();
         if scan.stop_prelude {
             list.close_runs_on_sync(true);
             with_state_held(this, |_, state| state.synced());
@@ -2862,8 +2913,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    #[cfg(not(windows))]
-    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -3016,13 +3065,17 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+#[cfg(windows)]
+static THIN_LIST_FUNCTIONS: Table<160> = Table(thin::table(false));
+#[cfg(windows)]
+static NEWER_THIN_LIST_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(all(test, windows))]
 pub(crate) fn has_newer_table(list: This) -> bool {
     // SAFETY: one of our lists; its first field is the table. The device
     // tests can switch layouts, so use this list's table.
     let table = unsafe { *list.cast::<*const *const ()>() };
-    table == NEWER_LIST_FUNCTIONS.0.as_ptr()
+    table == NEWER_LIST_FUNCTIONS.0.as_ptr() || table == NEWER_THIN_LIST_FUNCTIONS.0.as_ptr()
 }
 
 #[cfg(test)]

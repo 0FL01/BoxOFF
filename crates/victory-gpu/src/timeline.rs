@@ -20,6 +20,11 @@ pub(crate) trait Lists: Send {
     /// an earlier one writes counts once that ran).
     fn ready(&self) -> usize;
     fn len(&self) -> usize;
+    /// Whether background list translation is still running (`VICTORY_THIN=1`)
+    /// so no ready lists are available yet without blocking.
+    fn translating(&self) -> bool {
+        false
+    }
     /// Writes what the first, not ready, writes before its wait, if it does
     /// no work before that; whether it wrote anything. Two queues may meet
     /// this way halfway through a list each.
@@ -380,7 +385,7 @@ fn start_submit_worker() -> bool {
     })
 }
 
-fn wake_submit() {
+pub(crate) fn wake_submit() {
     if ON_SUBMIT_THREAD.with(|c| c.get()) {
         return;
     }
@@ -563,9 +568,18 @@ impl Timeline {
                         }
                     }
                     Some(Op::Lists(lists)) => {
-                        let (ready, len) = (lists.ready(), lists.len());
-                        let n = if force { ready.max(1) } else { ready }.min(len);
+                        let (ready, len, translating) =
+                            (lists.ready(), lists.len(), lists.translating());
+                        let n = if force && !translating {
+                            ready.max(1)
+                        } else {
+                            ready
+                        }
+                        .min(len);
                         if n == 0 && len > 0 {
+                            if translating {
+                                return moved;
+                            }
                             if lists.early() {
                                 progress();
                                 moved = true;

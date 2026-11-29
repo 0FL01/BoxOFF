@@ -294,7 +294,10 @@ groupshared float3 gs_mean[64];
 [numthreads(64, 1, 1)]
 void mean(uint gi : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = gi; i < CELLS; i += 64) sum += cells[i].rgb;
+    for (uint i = gi; i < CELLS; i += 64) {
+        float3 v = cells[i].rgb;
+        if (!any(isnan(v)) && !any(isinf(v))) sum += max(v, 0.0);
+    }
     gs_mean[gi] = sum;
     GroupMemoryBarrierWithGroupSync();
     if (gi < 32) gs_mean[gi] += gs_mean[gi + 32];
@@ -307,8 +310,10 @@ void mean(uint gi : SV_GroupIndex) {
         float3 total = gs_mean[0] + gs_mean[1] + gs_mean[2] + gs_mean[3]
                      + gs_mean[4] + gs_mean[5] + gs_mean[6] + gs_mean[7];
         float4 was = cells[CELLS];
+        float3 was_rgb = (any(isnan(was.rgb)) || any(isinf(was.rgb))) ? 0.0 : max(was.rgb, 0.0);
         float3 now = total / CELLS;
-        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+        now = (any(isnan(now)) || any(isinf(now))) ? 0.0 : clamp(now, 0.0, 8.0);
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was_rgb, now, follow) : now, 1.0);
     }
 }
 #endif
@@ -319,7 +324,8 @@ void mean(uint gi : SV_GroupIndex) {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    float w = p.z >= 999.0 ? 0.0 : p.z * p.z;
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, w);
 }
 #endif
 
@@ -389,10 +395,15 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint z1 = min(z0 + 16, d);
     for (uint z = z0; z < z1; z++) {
         float cap = air * lerp(base_luma, seen_luma, float(z) / float(d));
+        cap = (isnan(cap) || isinf(cap)) ? 0.0 : max(cap, 0.0);
         uint3 p = uint3(at.xy, z);
         float3 c = scattered[p];
-        float has = dot(c, LUMA);
-        if (has > cap) scattered[p] = c * (cap / has);
+        if (any(isnan(c)) || any(isinf(c))) {
+            scattered[p] = 0.0;
+        } else {
+            float has = dot(c, LUMA);
+            if (has > cap && has > 0.0) scattered[p] = max(c, 0.0) * (cap / has);
+        }
     }
 }
 #endif
@@ -412,8 +423,15 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
+    float3 existing = reflected[at.xy];
+    bool existing_bad = any(isnan(existing)) || any(isinf(existing))
+        || (existing.g < 0.5 * min(existing.r, existing.b) && max(existing.r, existing.b) > 0.02)
+        || (existing.b > 2.5 * existing.g && existing.b > existing.r && existing.b > 0.02);
     // Nothing is reflected by the sky.
-    if (c.z >= 999.0) return;
+    if (c.z >= 999.0) {
+        if (existing_bad) reflected[at.xy] = 0.0;
+        return;
+    }
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -447,13 +465,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     [branch]
     if (constant > 0.0) {
-        float3 was = reflected[at.xy];
-        was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+        float3 was = existing_bad ? 0.0 : max(existing, 0.0);
         float has = dot(was, LUMA);
         was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
         found = lerp(found, was, constant);
     }
-    reflected[at.xy] = found;
+    reflected[at.xy] = clamp(found, 0.0, 16.0);
 }
 #endif
 
@@ -544,7 +561,9 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : 
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = (any(isnan(found)) || any(isinf(found))) ? 0.0 : clamp(found, 0.0, 16.0);
     float3 was = unpack(light[p]);
+    was = (any(isnan(was)) || any(isinf(was))) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
@@ -721,7 +740,8 @@ fn global_uav_barrier(
             SyncBefore: before,
             SyncAfter: after,
             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
         };
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -935,15 +955,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         match role {
             Role::Radiance => {
                 run_cs(&pass.keep, 4, 9, 1);
-                l.SetPipelineState(&pass.mean);
-                l.Dispatch(1, 1, 1);
+                run_cs(&pass.mean, 1, 1, 1);
                 RADIANCE_GEN.fetch_add(1, Ordering::Relaxed);
                 list.clear_ambient_points();
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run_last(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(16)),
             Role::Resolve => {
-                if constant == 0.0 && !list.match_or_set_ambient_points(points_key) {
+                if constant == 0.0 {
+                    let _ = list.match_or_set_ambient_points(points_key);
                     run_cs(&pass.place, 4, 9, 1);
                     run_cs(&pass.gather, 10, 23, 1);
                 }
@@ -957,9 +977,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run_last(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
-    }
-    if role != Role::Radiance {
-        list.clear_uav_dirty();
     }
     true
 }

@@ -5144,6 +5144,7 @@ impl HostList {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn clear_uav_dirty(&self) {
         self.uav_dirty.store(0, Ordering::Relaxed);
     }
@@ -8819,6 +8820,8 @@ struct Presenter {
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
+    last_present: std::time::Instant,
+    frame_us: Vec<u32>,
     frames: u32,
     log_frames: u32,
     drawn: u64,
@@ -8832,6 +8835,8 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
+            last_present: now,
+            frame_us: Vec::with_capacity(512),
             frames: 0,
             log_frames: 0,
             drawn: crate::draw::drawn(),
@@ -8844,6 +8849,15 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
+        let now_present = std::time::Instant::now();
+        let dt_us = now_present
+            .duration_since(self.last_present)
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
+        self.last_present = now_present;
+        if self.frame_us.len() < 4096 {
+            self.frame_us.push(dt_us);
+        }
         self.frames += 1;
         self.log_frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -8891,6 +8905,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             crate::shadow::cold_skip_log(beside_frames);
             crate::port_placed::log();
+            crate::list::thin::line(beside_frames);
             #[cfg(feature = "diagnostics")]
             log_gpu_waits();
             #[cfg(feature = "diagnostics")]
@@ -8907,8 +8922,25 @@ impl Meter {
             );
             #[cfg(feature = "diagnostics")]
             log_gpu_times();
+            let [p50_ms, p90_ms, p99_ms, max_ms] = if self.frame_us.is_empty() {
+                [ms; 4]
+            } else {
+                self.frame_us.sort_unstable();
+                let n = self.frame_us.len();
+                let pick = |pct: usize| {
+                    f64::from(self.frame_us[(n * pct / 100).min(n - 1)]) / 1000.0
+                };
+                let out = [
+                    pick(50),
+                    pick(90),
+                    pick(99),
+                    f64::from(self.frame_us[n - 1]) / 1000.0,
+                ];
+                self.frame_us.clear();
+                out
+            };
             tracing::info!(
-                "[{} {}] {fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                "[{} {}] {fps:.1} fps, {ms:.1} ms/frame [p50/p90/p99/max {p50_ms:.1}/{p90_ms:.1}/{p99_ms:.1}/{max_ms:.1} ms] ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB, bindless plans \
                  {plans_ms:.1} ms; {gpu:.1} on the GPU; {back_ms:.1} copying back {back_mb:.1} MB; \
                  bindless records {records_ms:.1} ms), {draws:.0} draws/frame, \
