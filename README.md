@@ -43,9 +43,9 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 | Repository | Role | Highlights |
 |------------|------|------------|
 | [`CaullenOmdahl/Boxon`](https://github.com/CaullenOmdahl/Boxon) | Core HLE, D3D12.X & RDNA2→DXIL translator | Lock-free host memory paths, ReBAR GPU upload heap, relay submit batching, and `VK_LAYER_VICTORY_placed` L0 VRAM placement |
-| [`CaullenOmdahl/victory-cachyos-radv-runtime`](https://github.com/CaullenOmdahl/victory-cachyos-radv-runtime) | Runtime builder & A/B harness | Reproducible `ntdll.so` / `vkd3d-proton` builds, patch exports, and `flock`-serialized A/B benchmarking |
-| [`CaullenOmdahl/wine-cachyos-victory-radv`](https://github.com/CaullenOmdahl/wine-cachyos-victory-radv) (`victory-radv-rx6800`) | Custom Wine (`cachyos-11.0` base) | 128-way 2 MiB `vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `vm_tree_state` rwlock + AVX2 range queries, native `VK_EXT_map_memory_placed` |
-| [`CaullenOmdahl/vkd3d-proton-victory-radv`](https://github.com/CaullenOmdahl/vkd3d-proton-victory-radv) (`victory-radv-rx6800`) | Custom `vkd3d-proton` (`3.2.0` base) | `VK_KHR_map_memory2` + `VK_EXT_map_memory_placed` wiring for zero-copy placed heap placement |
+| [`CaullenOmdahl/boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) | Runtime builder & A/B harness | Reproducible `ntdll.so` / `vkd3d-proton` builds, patch exports, and `flock`-serialized A/B benchmarking |
+| [`CaullenOmdahl/wine-cachyos-boxon-radv`](https://github.com/CaullenOmdahl/wine-cachyos-boxon-radv) (`victory-radv-rx6800`) | Custom Wine (`cachyos-11.0` base) | 128-way 2 MiB `vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `vm_tree_state` rwlock + AVX2 range queries, native `VK_EXT_map_memory_placed` |
+| [`CaullenOmdahl/vkd3d-proton-boxon-radv`](https://github.com/CaullenOmdahl/vkd3d-proton-boxon-radv) (`victory-radv-rx6800`) | Custom `vkd3d-proton` (`3.2.0` base) | `VK_KHR_map_memory2` + `VK_EXT_map_memory_placed` wiring for zero-copy placed heap placement |
 
 ---
 
@@ -59,7 +59,7 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 | **Lock Contention Reduction** | Per-pipeline wait `Condvar`, skip `RETIRED` lock when slot keeps same resource | **7.40 fps** med (`-12.2 ms / +8.27%`, `0` faults) | [`a782ba8`](https://github.com/CaullenOmdahl/Boxon/commit/a782ba8) |
 | **Pure `--release` Baseline** | `--release` (`lto=thin`) verified on `proton-patched` | **6.70 fps** (`150.0 ms/f`, `0` faults) | [`2c933d7`](https://github.com/CaullenOmdahl/Boxon/commit/2c933d7) |
 | **WC Copy-Back Bypass & Placed L0 VRAM** | `VICTORY_WC_NO_BACK=1` (`23.5 → 1.7 ms/f`) + `VK_LAYER_VICTORY_placed` + ReBAR `GPU_UPLOAD` | **7.0–7.2 fps** (`0` faults) | [`271eea4`](https://github.com/CaullenOmdahl/Boxon/commit/271eea4), [`8755d8c`](https://github.com/CaullenOmdahl/Boxon/commit/8755d8c) |
-| **Custom Proton Runtime** | `ntdll` `vm_prot_stripes` + lockless `PAGEMAP_SCAN` (`prot lock` `>6×` faster) | **+6–10%** A/B uplift (`copies -33%`, `watches -38%`) | [`victory-cachyos-radv-runtime`](https://github.com/CaullenOmdahl/victory-cachyos-radv-runtime) |
+| **Custom Proton Runtime** | `ntdll` `vm_prot_stripes` + lockless `PAGEMAP_SCAN` (`prot lock` `>6×` faster) | **+6–10%** A/B uplift (`copies -33%`, `watches -38%`) | [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) |
 
 <details>
 <summary>Runtime compatibility fixes &amp; tuning environment flags</summary>
@@ -87,7 +87,7 @@ cargo xwin build --release --target x86_64-pc-windows-msvc -p victory
 cargo xwin build --profile diag --target x86_64-pc-windows-msvc -p victory --features diagnostics
 ```
 
-Copy `victory.example.toml` to `victory.toml` (git-ignored) and configure external title/cache paths outside the repository. For best performance, build the companion runtime from [`victory-cachyos-radv-runtime`](https://github.com/CaullenOmdahl/victory-cachyos-radv-runtime) and launch under Proton with:
+Copy `victory.example.toml` to `victory.toml` (git-ignored) and configure external title/cache paths outside the repository. For best performance, build the companion runtime from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) and launch under Proton with:
 - `WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n"`
 - `VKD3D_SHADER_CACHE_PATH` set outside the repository
 
