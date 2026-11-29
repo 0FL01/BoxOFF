@@ -1,8 +1,8 @@
 # Goal: Linux/RDNA2 compatibility and Quick Boot
 
-Status: active
+Status: blocked
 Source: user work packages P0–P5, “Boxon — Linux/RDNA2 compatibility, Quick Boot & donor integration”
-Last updated: 2026-11-29
+Last updated: 2026-11-30
 
 ## Objective
 Prepare donor-based compatibility/correctness increments, optional startup-only
@@ -23,7 +23,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: DLL pair/provenance, versions/features, dxil-spirv #371 status,
     diagnostic result and precise next approved experiment documented.
   - Primary evidence: synthetic/offline pipeline check and runtime inventory.
-  - Status: in_progress
+  - Status: verified
+  - Evidence: docs/linux-rdna2.md actual stack/mesh section. Matched vkd3d
+    71cae091 pair includes dxil-spirv #371, unlike installed 2576c0b4; Wine and
+    driver unchanged. Minimal synthetic mesh draws and the old fault's mesh
+    container compiles standalone with both old/new pairs. Historical full
+    linked-pipeline failure not reproduced, cause not attributed to #371.
+    Existing watchdog signatures match latest exit-5 crash; hook prepared.
 - R2 (P1): Adapt BC7 dictionary index fix and the two named regression tests.
   - Acceptance: no skipped dictionary index; other BC formats keep passing.
   - Primary evidence: `cargo test -p victory-formats`.
@@ -32,40 +38,65 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     comparison-only environment toggle); both named tests; victory-formats
     40 passed / 5 ignored, including synthetic BC1–BC7 layout round trips.
 - R3 (P2): Optional `VICTORY_SKIP_INTRO=end` (or equivalent), donor Bink seam,
-  restricted to confirmed startup movies; unknown/story movies pass unchanged.
+  restricted to the confirmed startup Rockstar logo; all other movies unchanged
+  (user clarification during execution).
   - Acceptance: no session-wide movie bypass or asset changes; regression
     coverage distinguishes intro/story and default-off behavior; replay reused
     rather than a second input mechanism for optional Continue.
   - Primary evidence: loader tests and Windows build.
   - Status: verified
-  - Evidence: startup-only end adapter, exact ordered once-only external path
-    list, default off, unknown opens cancel, close removes handles. Windows
+  - Evidence: logo-only end adapter, one exact once-only external path,
+    default off, unknown opens cancel, close removes handles. Windows
     loader 34 passed / 1 ignored; native new policy tests pass (three existing
     ELF-as-PE prepare failures). docs/linux-rdna2.md describes safe mode and
-    existing replay reuse. Actual startup filenames still require an approved
-    observation; no speculative default list or timing speedup claimed.
+    existing replay reuse. Offline phase-0 metadata identifies the dedicated
+    logo stinger; exact path set only in ignored local env. Runtime spelling and
+    actual end seek still need approval; no timing speedup claimed.
 - R4 (P3): Prepare available shaders and recorded pipelines offline, preserving
   persistent caches and explaining invalidation/reuse and missing recipes.
   - Acceptance: commands/artifacts and cold/warm limitations documented; no
     claim of full prewarm without recipes.
   - Primary evidence: translate/warm output and cache implementation comparison.
-  - Status: pending
+  - Status: verified
+  - Evidence: raw embedded DXBC extent/hash mismatch fixed (synthetic CLI
+    regression passes); 25,735 successful translations cached, unchanged repeat
+    25,735 hits/0 misses; corrected raw keys need 37 one-time misses. Final warm
+    finds all 998 containers/873 recipes; repeat builds 0, loads 841; 32 existing
+    BVH-address translation failures reported explicitly, not full world prewarm.
 - R5 (P4–P5): Compare named RDNA2/lighting donors against Boxon; port missing,
   compatible, evidence-supported fixes as independent increments.
   - Acceptance: provenance and apply/already-present/defer decisions; affected
     tests; no wholesale Windows presets, disabled passes passed off as fixes,
     or unsupported claims of visual correctness.
   - Primary evidence: source comparison, scoped patches and package checks.
-  - Status: in_progress
+  - Status: verified
   - Evidence: RDNA2 donor matrix in docs/linux-rdna2.md; missing ambient
     descriptor-kind guard ported, ambient Windows tests 6/6 including pipeline
-    construction. Lighting fallback comparison next; no Windows preset imported.
+    construction. Optional skin probe fill adapted with list-owned immutable
+    descriptors and list-local dedup, not donor's unsafe shared ring/frame stamp.
+    Ambient checks 7/7 including array/volume PSO creation. No Windows preset
+    imported; original rays and existing reflection/NaN guards preserved.
 - R6: Test changed packages, build release and diagnostics, prepare unchanged
   persistent local profile for approval, commit/push increments to origin.
   - Acceptance: build artifacts, test report, Quick Boot parameters, remaining
     blocker and launch milestones/cold-warm procedure; game not started.
   - Primary evidence: package tests, cross-build logs, git remote commit IDs.
-  - Status: pending
+  - Status: verified
+  - Evidence: formats 40/0/5 ignored; Windows HLE 149/0/1 ignored, loader
+    34/0/1 ignored, affected ambient 7/0 plus list reset 1/0; release and diag
+    builds/config checks pass. Input source unchanged. Known native/platform and
+    asset-policy baseline failures documented. Subsystem commits through
+    2ccdaa4 pushed to origin; final report records provenance, results and limits.
+- R7: Demonstrate the requested controllable world and visual/startup milestones
+  in a separately approved game run; do not substitute offline success.
+  - Source: user's Objective and explicit game-launch approval boundary.
+  - Acceptance: direct world/control/visual observations, distinct startup
+    milestones, cold/warm provenance and real Rockstar-logo end behavior.
+  - Primary evidence: approved runtime log, input recording and game-only captures.
+  - Status: blocked
+  - Evidence: no new game approval. This mandatory ultimate objective was only
+    implicit in the original prelaunch contract; made explicit here, not a new
+    work package. Preparation is done; R7 cannot be verified by offline checks.
 
 ### Constraints
 - One agent, no subagents. New game launch requires fresh explicit approval.
@@ -90,27 +121,40 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   preserve DLL backups and never replace the whole Wine/driver stack at once.
 
 ## Current Checkpoint
-- Closes R1: verify actual pinned DLL pair, latest crash and no-game tests;
-  compare donor minimal mesh/translation guidance before selecting experiments.
-- Expected evidence: exact hashes/version lineage, supported device features and
-  distinction between the old Vulkan fault and the latest title null write.
+- R1–R6 prelaunch delivery resolved; R7 requires explicit user approval.
+- Smallest unlock: approve one bounded 300 s game run with the prepared matched
+  runtime pair, existing watchdog hook, logo-only end setting and input recording.
+- Procedure/milestones: docs/linux-rdna2.md. Optional skin fill stays off for
+  the baseline; no new GPU/memory/driver tuning before observing that run.
 
 ## Current State
 - Starting HEAD b4ac64b, clean main tracking origin/main; input is committed.
 - Local docs lag the final previous experiment: vkd3d 3.2 passed the former
   Vulkan crash site; latest captured crash is title null-write at +0x23cf683
   (exit 5), not the prior Unix-call exception (exit 3).
-- Interrupted pinned-runtime HLE log contains only Wine initialization; no
-  surviving runtime/test process. Pinned pair/backups exist; tests incomplete.
+- Previous interrupted pinned-runtime HLE check was incomplete (Wine init only).
+  That result is superseded by the completed follow-up suites below; no surviving
+  runtime/test process. Both older pairs/backups remain external.
+- Follow-up verification completed: supported Windows HLE/loader and affected
+  GPU checks pass with the prepared pair, release/diag artifacts built. Prefix,
+  saves, settings, input/replay and MangoHud config retained.
+- Full offline preparation performed without title code execution. 841 recipes
+  reuse host pipelines on repeat; 32 fail existing BVH addressing translation.
+  No valid/controllable world frame has been observed in this work.
 
 ## R&D Handoff
-- Confirmed: latest external crash log records a title null write; compiler
-  vs_5_1 issue and older vkd3d crash are separate observations.
-- Cause unknown: neither dxil-spirv #371 nor input/GPU memory has yet been
-  established as the cause of the current title crash.
-- Run next: current checkpoint, no game. Read actual DLL hashes and donor
-  versions, then choose minimal synthetic mesh/offline recipe preparation.
-- Check result at: compatibility documentation and external diagnostic logs.
+- Confirmed: latest null-write offsets/bytes are the deliberate watchdog.
+  Existing hook can suppress timeout, not an actual deadlock. Both mesh-only
+  offline reproductions pass; prepared dxil-spirv includes #371 and recipe
+  compilation finishes without pipeline-worker stack overflow.
+- Cause unknown: the historical linked-pipeline Unix-call fault is not
+  reproduced by its mesh container alone; #371 causality is not established.
+  Underlying title long stall/controllable world still unverified.
+- Run next: **stop for game approval**, current checkpoint. No speculative
+  memory/GPU edits, no automatic game rerun. Unsupported BVH shader translation
+  is reported separately, not silently counted as prewarmed.
+- Check result at: docs/linux-rdna2.md and external boxon-compat-recon logs;
+  next approved run must distinguish logo/menu/loading/world/control milestones.
 
 ## Checkpoint History
 - 2026-11-29: contract frozen after named local docs/config and latest experiment
@@ -120,6 +164,17 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - 2026-11-29: R3 adapter validated with synthetic Bink headers/fake exports on
   Windows; no session-wide skip. No confirmed startup names in captured evidence:
   next approved observation must supply the external allowlist before enabling.
+- 2026-11-30: user clarified R3 is only the startup Rockstar logo. Narrowed to
+  one once-only exact path; offline phase-0 metadata identified the stinger and
+  ignored local env now targets it. No other startup/story video is selected.
+- 2026-11-30: R1/R4 completed offline: verified paired-runtime provenance/#371,
+  mesh-only A/B passes, corrected raw container extents; final warm repeat
+  0 built / 841 loaded, 32 existing translation failures. No game started.
+- 2026-11-30: R5/R6 verified: optional skin fill and descriptor-kind fix, targeted
+  GPU/lifecycle checks, Windows HLE/loader, release/diag build/config. Stop at R7.
 
 ## Completion
-- Not complete; gameplay approval boundary remains in force.
+- Prelaunch increments committed/pushed; artifact paths and validation in
+  docs/linux-rdna2.md. R1–R6 verified for preparation, not gameplay.
+- Ultimate objective **blocked**, R7 requires explicit approval. No controllable
+  frame, visual fix or Quick Boot timing gain claimed without that observation.
