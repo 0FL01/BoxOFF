@@ -323,6 +323,7 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    heaps_capped: bool,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -355,6 +356,7 @@ pub(crate) struct State {
         FreshTable,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    recent_tables: Vec<RecentTable>,
     /// Of them, large ones by table: the records it was made from and the
     /// first dynamic slot. A shader that reads less of one takes the same.
     large_tables: std::collections::HashMap<
@@ -413,6 +415,8 @@ pub(crate) struct State {
     cached_vbs: CachedVbs,
     cached_ib: Option<CachedBoundBuffer>,
     cached_buffers_epoch: (usize, u64, u64, u64),
+    host_vbs_clean: u32,
+    host_ib_clean: bool,
 }
 
 impl Drop for State {
@@ -529,25 +533,32 @@ struct Batch {
 /// as the executions after the first may read theirs from another one.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
     std::sync::Mutex::new(Vec::new());
-static LAST_ARG_COPY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECENT_ARG_PTRS: [std::sync::atomic::AtomicUsize; crate::indirect::GATHER_SOURCES] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; crate::indirect::GATHER_SOURCES];
 
 fn note_argument_copy(first: &std::sync::Arc<crate::shadow::Shadow>) {
     let ptr = std::sync::Arc::as_ptr(first) as usize;
-    if LAST_ARG_COPY.load(Ordering::Relaxed) == ptr {
+    if RECENT_ARG_PTRS.iter().any(|p| p.load(Ordering::Relaxed) == ptr) {
         return;
     }
-    LAST_ARG_COPY.store(ptr, Ordering::Relaxed);
     let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = copies
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .filter(|s| s.id() != first.id())
-        .collect();
-    *copies = std::iter::once(first)
-        .chain(&live)
-        .take(crate::indirect::GATHER_SOURCES)
-        .map(std::sync::Arc::downgrade)
-        .collect();
+    let cap = copies.capacity();
+    if cap < crate::indirect::GATHER_SOURCES {
+        copies.reserve(crate::indirect::GATHER_SOURCES - cap);
+    }
+    let id = first.id();
+    copies.retain(|w| {
+        w.upgrade()
+            .is_some_and(|s| s.id() != id && !std::sync::Arc::ptr_eq(&s, first))
+    });
+    if copies.len() >= crate::indirect::GATHER_SOURCES {
+        copies.truncate(crate::indirect::GATHER_SOURCES - 1);
+    }
+    copies.insert(0, std::sync::Arc::downgrade(first));
+    for (slot, dst) in RECENT_ARG_PTRS.iter().enumerate() {
+        let p = copies.get(slot).map_or(0, |w| w.as_ptr() as usize);
+        dst.store(p, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn recent_gather_copies() -> Vec<(u64, ID3D12Resource)> {
@@ -621,6 +632,17 @@ struct LargeTable {
     first: u32,
     epoch: u64,
     ready: Few<usize, 16>,
+}
+
+struct RecentTable {
+    heap: usize,
+    table: u64,
+    n: u32,
+    first: u32,
+    fresh_key: (u64, u32, u64, u64),
+    words: [[u32; 3]; 32],
+    epoch: u64,
+    ready_plans: Few<usize, 64>,
 }
 
 #[derive(Clone, Copy)]
@@ -766,6 +788,7 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
+        self.heaps_capped = false;
         for r in &mut self.graphics {
             *r = Root::None;
         }
@@ -790,6 +813,7 @@ impl State {
         self.host_targets = None;
         self.recording = 0;
         self.fresh_tables.clear();
+        self.recent_tables.clear();
         self.large_tables.clear();
         self.longest_tables.clear();
         crate::descriptor::release_dynamic_batch(&self.dynamic);
@@ -803,6 +827,8 @@ impl State {
         self.host_root_views[1].clear();
         self.host_vbs.1 = 0;
         self.host_ib = None;
+        self.host_vbs_clean = 0;
+        self.host_ib_clean = false;
         self.host_topology = 0;
         self.refreshes_buf.clear();
         self.root_views.clear();
@@ -815,6 +841,8 @@ impl State {
         self.cached_vbs.clear();
         self.cached_ib = None;
         self.cached_buffers_epoch = (0, 0, 0, 0);
+        self.host_vbs_clean = 0;
+        self.host_ib_clean = false;
         self.hoist = None;
     }
 
@@ -873,6 +901,14 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+        self.heaps_capped = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .any(|&h| crate::descriptor::heap(h as This).capped());
+        if was != self.heaps {
+            self.recent_tables.clear();
+        }
         self.rebound(OTHERS, was != self.heaps);
     }
 
@@ -919,27 +955,48 @@ impl State {
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         let mut changed = false;
+        let mut dirty = 0u32;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                changed |= *slot != *v;
+            let idx = start as usize + i;
+            if let Some(slot) = self.vertex.get_mut(idx)
+                && *slot != *v
+            {
+                changed = true;
+                dirty |= 1u32 << idx;
                 *slot = *v;
             }
         }
+        self.host_vbs_clean &= !dirty;
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            changed |= *slot != VertexView::default();
-            *slot = VertexView::default();
+        let mut dirty = 0u32;
+        for (idx, slot) in self
+            .vertex
+            .iter_mut()
+            .enumerate()
+            .skip(start as usize)
+            .take(count as usize)
+        {
+            if *slot != VertexView::default() {
+                changed = true;
+                dirty |= 1u32 << idx;
+                *slot = VertexView::default();
+            }
         }
+        self.host_vbs_clean &= !dirty;
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let next = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != next);
+        let changed = self.index != next;
+        if changed {
+            self.host_ib_clean = false;
+        }
+        self.rebound(OTHERS, changed);
         self.index = next;
     }
 
@@ -985,6 +1042,8 @@ impl State {
         self.host_root_views[1].clear();
         self.host_vbs.1 = 0;
         self.host_ib = None;
+        self.host_vbs_clean = 0;
+        self.host_ib_clean = false;
         self.host_topology = 0;
         self.host_targets = None;
         self.targets_ensured = None;
@@ -1013,6 +1072,7 @@ impl State {
         // Making one refreshes what it names, which is each list's own work.
         self.recording = 0;
         self.fresh_tables.clear();
+        self.recent_tables.clear();
         self.large_tables.clear();
         self.longest_tables.clear();
         self.root_views.clear();
@@ -1023,6 +1083,8 @@ impl State {
         self.cached_vbs.clear();
         self.cached_ib = None;
         self.cached_buffers_epoch = (0, 0, 0, 0);
+        self.host_vbs_clean = 0;
+        self.host_ib_clean = false;
         self.drop_batch();
         self.host_state_lost(list);
     }
@@ -1656,141 +1718,174 @@ impl State {
         if self.cached_buffers_epoch != buf_epoch {
             self.cached_vbs.clear();
             self.cached_ib = None;
+            self.host_vbs_clean = 0;
+            self.host_ib_clean = false;
             self.cached_buffers_epoch = buf_epoch;
         }
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        let mut mark_vb_mask = 0u32;
-        self.refreshes_buf.clear();
-        for (slot, view) in views.iter_mut().enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
-            }
-            let v = self.vertex[slot];
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
-            }
-            let gpu = if let Some(c) = &self.cached_vbs.0[slot]
-                && c.address == v.address
-                && c.size == v.size
-            {
-                if !c.refreshed
-                    && let Some(entry) = &c.refresh
+        let vb_count = if p.slots == 0 {
+            0
+        } else {
+            32 - p.slots.leading_zeros() as usize
+        };
+        let vbs_ready = (p.slots & !self.host_vbs_clean) == 0 && self.host_vbs.1 >= vb_count;
+        let ib_ready = !indexed || self.host_ib_clean;
+        if !vbs_ready || !ib_ready {
+            self.refreshes_buf.clear();
+            let mut mark_vb_mask = 0u32;
+            let mut resolved_clean = 0u32;
+            if !vbs_ready {
+                let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                let mut slots = p.slots;
+                while slots != 0 {
+                    let slot = slots.trailing_zeros() as usize;
+                    slots &= slots - 1;
+                    let v = self.vertex[slot];
+                    if v.address == 0 || v.size == 0 {
+                        resolved_clean |= 1u32 << slot;
+                        continue;
+                    }
+                    let gpu = if let Some(c) = &self.cached_vbs.0[slot]
+                        && c.address == v.address
+                        && c.size == v.size
+                    {
+                        if !c.refreshed
+                            && let Some(entry) = &c.refresh
+                        {
+                            self.refreshes_buf.push(entry.clone());
+                            mark_vb_mask |= 1u32 << slot;
+                        } else {
+                            resolved_clean |= 1u32 << slot;
+                        }
+                        c.gpu
+                    } else {
+                        let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                            continue;
+                        };
+                        let gpu = shadow.gpu(v.address);
+                        let refresh = shadow
+                            .refresh_params(v.address, u64::from(v.size))
+                            .map(|(address, len)| (shadow, address, len));
+                        let refreshed = refresh.is_none();
+                        if let Some(entry) = &refresh {
+                            self.refreshes_buf.push(entry.clone());
+                            mark_vb_mask |= 1u32 << slot;
+                        } else {
+                            resolved_clean |= 1u32 << slot;
+                        }
+                        self.cached_vbs.0[slot] = Some(CachedBoundBuffer {
+                            address: v.address,
+                            size: v.size,
+                            gpu,
+                            refresh,
+                            refreshed,
+                        });
+                        gpu
+                    };
+                    views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: gpu,
+                        SizeInBytes: v.size,
+                        StrideInBytes: v.stride,
+                    };
+                }
+                if vb_count > 0
+                    && (self.host_vbs.1 != vb_count
+                        || !views[..vb_count]
+                            .iter()
+                            .zip(&self.host_vbs.0[..vb_count])
+                            .all(|(a, b)| {
+                                a.BufferLocation == b.BufferLocation
+                                    && a.SizeInBytes == b.SizeInBytes
+                                    && a.StrideInBytes == b.StrideInBytes
+                            }))
                 {
-                    self.refreshes_buf.push(entry.clone());
-                    mark_vb_mask |= 1u32 << slot;
+                    // SAFETY: an open list; the views name live host buffers.
+                    unsafe { l.IASetVertexBuffers(0, Some(&views[..vb_count])) };
+                    self.host_vbs.0[..vb_count].copy_from_slice(&views[..vb_count]);
+                    self.host_vbs.1 = vb_count;
+                    let keep = if vb_count >= 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << vb_count) - 1
+                    };
+                    self.host_vbs_clean &= !(keep & !p.slots);
                 }
-                c.gpu
-            } else {
-                let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                    continue;
-                };
-                let gpu = shadow.gpu(v.address);
-                let refresh = shadow
-                    .refresh_params(v.address, u64::from(v.size))
-                    .map(|(address, len)| (shadow, address, len));
-                let refreshed = refresh.is_none();
-                if let Some(entry) = &refresh {
-                    self.refreshes_buf.push(entry.clone());
-                    mark_vb_mask |= 1u32 << slot;
-                }
-                self.cached_vbs.0[slot] = Some(CachedBoundBuffer {
-                    address: v.address,
-                    size: v.size,
-                    gpu,
-                    refresh,
-                    refreshed,
-                });
-                gpu
-            };
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: gpu,
-                SizeInBytes: v.size,
-                StrideInBytes: v.stride,
-            };
-        }
-        if count > 0
-            && (self.host_vbs.1 != count
-                || !views[..count]
-                    .iter()
-                    .zip(&self.host_vbs.0[..count])
-                    .all(|(a, b)| {
-                        a.BufferLocation == b.BufferLocation
-                            && a.SizeInBytes == b.SizeInBytes
-                            && a.StrideInBytes == b.StrideInBytes
-                    }))
-        {
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
-            self.host_vbs.0[..count].copy_from_slice(&views[..count]);
-            self.host_vbs.1 = count;
-        }
-        let mut mark_ib = false;
-        if indexed {
-            let v = self.index;
-            let gpu = if let Some(c) = &self.cached_ib
-                && c.address == v.address
-                && c.size == v.size
-            {
-                if !c.refreshed
-                    && let Some(entry) = &c.refresh
-                {
-                    self.refreshes_buf.push(entry.clone());
-                    mark_ib = true;
-                }
-                c.gpu
-            } else {
-                let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                    return no("no index buffer");
-                };
-                let gpu = shadow.gpu(v.address);
-                let refresh = shadow
-                    .refresh_params(v.address, u64::from(v.size))
-                    .map(|(address, len)| (shadow, address, len));
-                let refreshed = refresh.is_none();
-                if let Some(entry) = &refresh {
-                    self.refreshes_buf.push(entry.clone());
-                    mark_ib = true;
-                }
-                self.cached_ib = Some(CachedBoundBuffer {
-                    address: v.address,
-                    size: v.size,
-                    gpu,
-                    refresh,
-                    refreshed,
-                });
-                gpu
-            };
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: gpu,
-                SizeInBytes: v.size,
-                Format: DXGI_FORMAT(v.format as i32),
-            };
-            if self.host_ib.is_none_or(|b| {
-                b.BufferLocation != view.BufferLocation
-                    || b.SizeInBytes != view.SizeInBytes
-                    || b.Format != view.Format
-            }) {
-                // SAFETY: an open list; the view names a live host buffer.
-                unsafe { l.IASetIndexBuffer(Some(&view)) };
-                self.host_ib = Some(view);
             }
-        }
-        if !self.refreshes_buf.is_empty() {
-            list.defer_refreshes(&self.refreshes_buf);
-            while mark_vb_mask != 0 {
-                let slot = mark_vb_mask.trailing_zeros() as usize;
-                mark_vb_mask &= mark_vb_mask - 1;
-                if let Some(c) = &mut self.cached_vbs.0[slot] {
+            let mut mark_ib = false;
+            let mut ib_clean_now = false;
+            if !ib_ready {
+                let v = self.index;
+                let gpu = if let Some(c) = &self.cached_ib
+                    && c.address == v.address
+                    && c.size == v.size
+                {
+                    if !c.refreshed
+                        && let Some(entry) = &c.refresh
+                    {
+                        self.refreshes_buf.push(entry.clone());
+                        mark_ib = true;
+                    } else {
+                        ib_clean_now = true;
+                    }
+                    c.gpu
+                } else {
+                    let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                        return no("no index buffer");
+                    };
+                    let gpu = shadow.gpu(v.address);
+                    let refresh = shadow
+                        .refresh_params(v.address, u64::from(v.size))
+                        .map(|(address, len)| (shadow, address, len));
+                    let refreshed = refresh.is_none();
+                    if let Some(entry) = &refresh {
+                        self.refreshes_buf.push(entry.clone());
+                        mark_ib = true;
+                    } else {
+                        ib_clean_now = true;
+                    }
+                    self.cached_ib = Some(CachedBoundBuffer {
+                        address: v.address,
+                        size: v.size,
+                        gpu,
+                        refresh,
+                        refreshed,
+                    });
+                    gpu
+                };
+                let view = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: gpu,
+                    SizeInBytes: v.size,
+                    Format: DXGI_FORMAT(v.format as i32),
+                };
+                if self.host_ib.is_none_or(|b| {
+                    b.BufferLocation != view.BufferLocation
+                        || b.SizeInBytes != view.SizeInBytes
+                        || b.Format != view.Format
+                }) {
+                    // SAFETY: an open list; the view names a live host buffer.
+                    unsafe { l.IASetIndexBuffer(Some(&view)) };
+                    self.host_ib = Some(view);
+                }
+            }
+            resolved_clean |= mark_vb_mask;
+            if !self.refreshes_buf.is_empty() {
+                list.defer_refreshes(&self.refreshes_buf);
+                while mark_vb_mask != 0 {
+                    let slot = mark_vb_mask.trailing_zeros() as usize;
+                    mark_vb_mask &= mark_vb_mask - 1;
+                    if let Some(c) = &mut self.cached_vbs.0[slot] {
+                        c.refreshed = true;
+                    }
+                }
+                if mark_ib
+                    && let Some(c) = &mut self.cached_ib
+                {
                     c.refreshed = true;
+                    ib_clean_now = true;
                 }
             }
-            if mark_ib
-                && let Some(c) = &mut self.cached_ib
-            {
-                c.refreshed = true;
+            self.host_vbs_clean |= resolved_clean;
+            if ib_clean_now {
+                self.host_ib_clean = true;
             }
         }
         let depth_write = p.writes_depth_stencil;
@@ -1926,13 +2021,10 @@ impl State {
                 self.bound_bindless = Some((hptr, prev_w || p.writes_memory));
             }
         }
-        let capped = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .any(|&h| crate::descriptor::heap(h as This).capped());
+        let capped = self.heaps_capped;
         let mut bind_cache = BindStageCache::new(capped, list.table_epoch());
         let mut last_made = Few::default();
+        let mut rv_epoch = self.sync_root_views_epoch(list);
         for stage in &p.stages {
             let t = stage.translated();
             let Some(made) =
@@ -1943,12 +2035,21 @@ impl State {
             };
             if let Some((param, dwords)) = stage.user_data {
                 // A root signature holds at most 64 dwords, constants included.
-                let mut stack = [0u32; 64];
-                let values = &mut stack[..dwords as usize];
+                let len = dwords as usize;
+                let mut stack_raw = [const { std::mem::MaybeUninit::<u32>::uninit() }; 64];
+                stack_raw[..len].fill(std::mem::MaybeUninit::new(0));
+                // SAFETY: `0..len` are initialized to 0 above.
+                let values = unsafe {
+                    std::slice::from_raw_parts_mut(stack_raw.as_mut_ptr().cast::<u32>(), len)
+                };
                 for u in &t.host.user_data {
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    if u.root == RootType::Table {
+                        values[u.index as usize] = match made.iter().find(|m| m.0 == u.slot) {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        };
+                        continue;
+                    }
                     if u.root == RootType::MEMORY {
                         values[u.index as usize] = memory.unwrap_or(0);
                         continue;
@@ -1964,7 +2065,6 @@ impl State {
                         values[u.index as usize] =
                             match self.roots_ref(compute).get(u.dword as usize) {
                                 Some(&Root::View(address)) => {
-                                    let _ = self.sync_root_views_epoch(list);
                                     if self.root_limits.len() >= 4096 {
                                         self.root_limits.clear();
                                     }
@@ -1991,10 +2091,7 @@ impl State {
                             };
                         continue;
                     }
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
+                    values[u.index as usize] = self.user_value(compute, u.slot, u.root, u.dword);
                 }
                 let hit = if let Some(slot) = self.host_const[cidx]
                     .iter_mut()
@@ -2004,28 +2101,37 @@ impl State {
                         && slot
                             .1
                             .as_ref()
-                            .is_some_and(|prev| prev[..dwords as usize] == stack[..dwords as usize])
+                            .is_some_and(|prev| prev[..len] == *values)
                     {
                         true
                     } else {
-                        slot.1 = Some(stack);
+                        match &mut slot.1 {
+                            Some(prev) => prev[..len].copy_from_slice(values),
+                            None => {
+                                let mut buf = [0u32; 64];
+                                buf[..len].copy_from_slice(values);
+                                slot.1 = Some(buf);
+                            }
+                        }
                         slot.2 = dwords;
                         false
                     }
                 } else {
-                    self.host_const[cidx].push((param, Some(stack), dwords));
+                    let mut buf = [0u32; 64];
+                    buf[..len].copy_from_slice(values);
+                    self.host_const[cidx].push((param, Some(buf), dwords));
                     false
                 };
                 if !hit {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
                         if compute {
-                            l.SetComputeRoot32BitConstants(param, dwords, stack.as_ptr().cast(), 0);
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                         } else {
                             l.SetGraphicsRoot32BitConstants(
                                 param,
                                 dwords,
-                                stack.as_ptr().cast(),
+                                values.as_ptr().cast(),
                                 0,
                             );
                         }
@@ -2052,7 +2158,9 @@ impl State {
                         return None;
                     };
                     let writes = kind == 2 && stage.written_root_uavs.contains(&slot);
-                    let Some(gpu) = self.resolve_root_view(list, address, kind, writes) else {
+                    let Some(gpu) =
+                        self.resolve_root_view_synced(list, address, kind, writes, &mut rv_epoch)
+                    else {
                         once!(
                             slot,
                             kind,
@@ -2208,7 +2316,6 @@ impl State {
             list.note_buffer_write();
             self.buffers_written();
         }
-        self.targets_ensured = None;
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         // Depth textures it wrote as images get what it wrote; then the
         // title's state goes back on the list.
@@ -2417,14 +2524,14 @@ impl State {
         epoch
     }
 
-    fn resolve_root_view(
+    fn resolve_root_view_synced(
         &mut self,
         list: &HostList,
         address: u64,
         kind: u8,
         writes: bool,
+        epoch: &mut (u64, u64, u64),
     ) -> Option<u64> {
-        let epoch = self.sync_root_views_epoch(list);
         if let Some(&(gpu, gpu_written)) = self.root_views.get(&(address, kind))
             && (!writes || gpu_written)
         {
@@ -2436,13 +2543,19 @@ impl State {
             crate::shadow::buffer_generation(),
             crate::shadow::died(),
         );
-        if after == epoch {
+        if after == *epoch {
             if self.root_views.len() >= 4096 {
                 self.root_views.clear();
             }
             let entry = self.root_views.entry((address, kind)).or_insert((gpu, false));
             entry.0 = gpu;
             entry.1 |= writes;
+        } else {
+            self.root_views.clear();
+            self.root_limits.clear();
+            self.indirect_shadows.clear();
+            self.root_views_epoch = after;
+            *epoch = after;
         }
         Some(gpu)
     }
@@ -2555,10 +2668,9 @@ impl State {
             };
             let entries = &group.entries;
             let has_half = !group.half_records.is_empty();
-            let max_needed_n = spans.iter().find(|s| s.0 == slot).map_or(
-                group.base_len,
-                |&(_, wf, all)| group.base_len.max(wf).max(all),
-            );
+            let span = spans.iter().find(|s| s.0 == slot).copied();
+            let max_needed_n =
+                span.map_or(group.base_len, |(_, wf, all)| group.base_len.max(wf).max(all));
             if max_needed_n > 0
                 && let Some(bt_pos) = bind_cache.tables[..bind_cache.tables_len]
                     .iter()
@@ -2607,7 +2719,7 @@ impl State {
                                 known.epoch = epoch;
                                 known.ready.clear();
                             }
-                            if known.ready.len() < 16 && !known.ready.contains(&plan_id) {
+                            if known.ready.len() < 64 && !known.ready.contains(&plan_id) {
                                 known.ready.push(plan_id);
                             }
                         }
@@ -2673,7 +2785,7 @@ impl State {
                                     lt.epoch = epoch;
                                     lt.ready.clear();
                                 }
-                                if lt.ready.len() < 16 && !lt.ready.contains(&plan_id) {
+                                if lt.ready.len() < 64 && !lt.ready.contains(&plan_id) {
                                     lt.ready.push(plan_id);
                                 }
                             }
@@ -2689,8 +2801,9 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
             let mut n = group.base_len;
-            if let Some(&(_, with_fresh, all)) = spans.iter().find(|s| s.0 == slot) {
+            if let Some((_, with_fresh, all)) = span {
                 let last_all = table + u64::from(all.saturating_sub(1)) * 32;
                 let past = all > 0 && heap.index(last_all).is_some_and(|at| at >= host.count());
                 let target = if past { all } else { with_fresh };
@@ -2711,6 +2824,81 @@ impl State {
             }
             let needed = group.used_len as usize;
             let table_epoch = list.table_epoch();
+            if n <= 32
+                && !has_half
+                && let Some(pos) = self.recent_tables.iter().position(|r| {
+                    r.heap == heap_ptr
+                        && r.table == table
+                        && r.n == n
+                        && r.words[..n as usize]
+                            .iter()
+                            .enumerate()
+                            .all(|(k, w)| *w == record(table, k as u32))
+                })
+            {
+                let (first, fresh_key, srv_ready) = {
+                    let r = &self.recent_tables[pos];
+                    (
+                        r.first,
+                        r.fresh_key,
+                        use_ready_once && r.epoch == table_epoch && r.ready_plans.contains(&plan_id),
+                    )
+                };
+                if !srv_ready || group.has_uav {
+                    for u in entries.iter().filter(|u| {
+                        u.kind != ResourceType::Cbv && !(srv_ready && u.kind == ResourceType::Srv)
+                    }) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        let ep = list.table_epoch();
+                        bind_cache.sync_epoch(ep);
+                        if bind_cache.has_direct(handle, u.kind) {
+                            continue;
+                        }
+                        match crate::descriptor::view(handle) {
+                            Some(view) => readable(list, u, &view),
+                            None => self.null_uav |= u.kind == ResourceType::Uav,
+                        }
+                        let after_ep = list.table_epoch();
+                        bind_cache.sync_epoch(after_ep);
+                        if after_ep == ep {
+                            bind_cache.push_direct(handle, u.kind);
+                        }
+                    }
+                    if !srv_ready && use_ready_once {
+                        let epoch = list.table_epoch();
+                        let r = &mut self.recent_tables[pos];
+                        if r.epoch != epoch {
+                            r.epoch = epoch;
+                            r.ready_plans.clear();
+                        }
+                        if r.ready_plans.len() < 64 && !r.ready_plans.contains(&plan_id) {
+                            r.ready_plans.push(plan_id);
+                        }
+                        if let Some(known) = self.fresh_tables.get_mut(&fresh_key) {
+                            if known.epoch != epoch {
+                                known.epoch = epoch;
+                                known.ready.clear();
+                            }
+                            if known.ready.len() < 64 && !known.ready.contains(&plan_id) {
+                                known.ready.push(plan_id);
+                            }
+                        }
+                    }
+                }
+                bind_cache.push_table(BoundTable {
+                    table,
+                    n,
+                    half_hash: 0,
+                    half_records: &[],
+                    first,
+                    verified_len: n,
+                    records_len: n,
+                    fresh_key: Some(fresh_key),
+                    large_idx: None,
+                });
+                made.push((slot, first * 32));
+                continue;
+            }
             if !has_half
                 && n >= LARGE
                 && let Some(idx) = self.large_tables.get(&table).and_then(|made_list| {
@@ -2760,7 +2948,7 @@ impl State {
                             lt.epoch = epoch;
                             lt.ready.clear();
                         }
-                        if lt.ready.len() < 16 && !lt.ready.contains(&plan_id) {
+                        if lt.ready.len() < 64 && !lt.ready.contains(&plan_id) {
                             lt.ready.push(plan_id);
                         }
                     }
@@ -2779,10 +2967,28 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            let mut recent_words = [[0u32; 3]; 32];
+            let mut all_valid = !has_half && n <= 32;
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
-                    h.add(record(table, k));
+                    let w = record(table, k);
+                    h.add(w);
+                    if crate::descriptor::record_at(table + u64::from(k) * 32).is_none() {
+                        all_valid = false;
+                        if let Some(u) = group.entry(k) {
+                            let kind_tag = match u.kind {
+                                ResourceType::Cbv => 1u32,
+                                ResourceType::Srv => 2,
+                                ResourceType::Uav => 3,
+                                ResourceType::Sampler => 4,
+                                ResourceType::Other(x) => 5 + u32::from(x),
+                            };
+                            h.add([0xffff_fffe, k ^ (kind_tag << 24), u32::from(u.dwords)]);
+                        }
+                    } else if (k as usize) < 32 {
+                        recent_words[k as usize] = w;
+                    }
                 }
                 (table, n, h.0, group.half_hash)
             };
@@ -2816,22 +3022,50 @@ impl State {
                             known.epoch = epoch;
                             known.ready.clear();
                         }
-                        if known.ready.len() < 16 && !known.ready.contains(&plan_id) {
+                        if known.ready.len() < 64 && !known.ready.contains(&plan_id) {
                             known.ready.push(plan_id);
                         }
                     }
                 }
-                bind_cache.push_table(BoundTable {
-                    table,
-                    n,
-                    half_hash: group.half_hash,
-                    half_records: group.half_records.as_slice(),
-                    first,
-                    verified_len: n,
-                    records_len: n,
-                    fresh_key: Some(key),
-                    large_idx: None,
-                });
+                if all_valid {
+                    bind_cache.push_table(BoundTable {
+                        table,
+                        n,
+                        half_hash: group.half_hash,
+                        half_records: group.half_records.as_slice(),
+                        first,
+                        verified_len: n,
+                        records_len: n,
+                        fresh_key: Some(key),
+                        large_idx: None,
+                    });
+                    let mut ready_plans = Few::default();
+                    if use_ready_once {
+                        ready_plans.push(plan_id);
+                    }
+                    let entry = RecentTable {
+                        heap: heap_ptr,
+                        table,
+                        n,
+                        first,
+                        fresh_key: key,
+                        words: recent_words,
+                        epoch: if use_ready_once { list.table_epoch() } else { 0 },
+                        ready_plans,
+                    };
+                    if let Some(old) = self
+                        .recent_tables
+                        .iter_mut()
+                        .find(|r| r.heap == heap_ptr && r.table == table && r.n == n)
+                    {
+                        *old = entry;
+                    } else if self.recent_tables.len() < 16 {
+                        self.recent_tables.push(entry);
+                    } else {
+                        self.recent_tables.rotate_left(1);
+                        self.recent_tables[15] = entry;
+                    }
+                }
                 made.push((slot, first * 32));
                 continue;
             }
@@ -2867,19 +3101,21 @@ impl State {
                 });
                 created_large = Some(idx);
             }
-            bind_cache.push_table(BoundTable {
-                table,
-                n,
-                half_hash: group.half_hash,
-                half_records: group.half_records.as_slice(),
-                first,
-                verified_len: n,
-                records_len: n,
-                fresh_key: Some(key),
-                large_idx: created_large,
-            });
+            if all_valid || created_large.is_some() {
+                bind_cache.push_table(BoundTable {
+                    table,
+                    n,
+                    half_hash: group.half_hash,
+                    half_records: group.half_records.as_slice(),
+                    first,
+                    verified_len: n,
+                    records_len: n,
+                    fresh_key: all_valid.then_some(key),
+                    large_idx: created_large,
+                });
+            }
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+                .push((heap_ptr, first, n));
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -2968,6 +3204,7 @@ impl State {
                         }
                     }
                     None => {
+                        all_valid = false;
                         if let Some(u) = used {
                             host.make_null_kind(index, u.kind, u.dwords);
                             once!(slot, "a table entry without a view");
@@ -2981,8 +3218,8 @@ impl State {
             if !self.refreshes_buf.is_empty() {
                 list.defer_refreshes(&self.refreshes_buf);
             }
+            let done_epoch = if use_ready_once { list.table_epoch() } else { 0 };
             if use_ready_once {
-                let done_epoch = list.table_epoch();
                 if let Some(known) = self.fresh_tables.get_mut(&key) {
                     known.epoch = done_epoch;
                     known.ready.push(plan_id);
@@ -2992,6 +3229,34 @@ impl State {
                 {
                     lt.epoch = done_epoch;
                     lt.ready.push(plan_id);
+                }
+            }
+            if all_valid {
+                let mut ready_plans = Few::default();
+                if use_ready_once {
+                    ready_plans.push(plan_id);
+                }
+                let entry = RecentTable {
+                    heap: heap_ptr,
+                    table,
+                    n,
+                    first,
+                    fresh_key: key,
+                    words: recent_words,
+                    epoch: done_epoch,
+                    ready_plans,
+                };
+                if let Some(old) = self
+                    .recent_tables
+                    .iter_mut()
+                    .find(|r| r.heap == heap_ptr && r.table == table && r.n == n)
+                {
+                    *old = entry;
+                } else if self.recent_tables.len() < 16 {
+                    self.recent_tables.push(entry);
+                } else {
+                    self.recent_tables.rotate_left(1);
+                    self.recent_tables[15] = entry;
                 }
             }
             made.push((slot, first * 32));
@@ -3165,6 +3430,7 @@ impl State {
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
             self.host_vbs.1 = 0;
+            self.host_vbs_clean = 0;
         }
         true
     }
@@ -3317,6 +3583,8 @@ impl State {
         self.cached_vbs.clear();
         self.cached_ib = None;
         self.cached_buffers_epoch = (0, 0, 0, 0);
+        self.host_vbs_clean = 0;
+        self.host_ib_clean = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -3453,7 +3721,7 @@ impl State {
             None => None,
         };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+            .then(|| host_sig(kind, stride))
             .flatten()
         else {
             why("no host signature");
@@ -3613,10 +3881,9 @@ impl State {
                 && match run.as_mut() {
                     Some((r, Some(held))) => {
                         let sig_ok = if r.step == stride {
-                            held.signature = signature.clone();
                             true
-                        } else if let Some(sig) = host_signature(kind, r.step) {
-                            held.signature = sig;
+                        } else if let Some(sig) = host_sig(kind, r.step) {
+                            held.signature = sig.into_owned();
                             true
                         } else {
                             false
@@ -3669,6 +3936,7 @@ impl State {
                             unsafe { list.list.IASetVertexBuffers(*slot, Some(&[*view])) };
                         }
                         self.host_vbs.1 = 0;
+                        self.host_vbs_clean = 0;
                     }
                     ok
                 }
@@ -3729,7 +3997,7 @@ impl State {
                 *list.indirect_run() = Some((
                     merge::Run::of(&call, epoch),
                     Some(merge::Held {
-                        signature: signature.clone(),
+                        signature: signature.into_owned(),
                         buffer: bounded.clone(),
                     }),
                 ));
@@ -3748,7 +4016,7 @@ impl State {
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
                     list.list.ExecuteIndirect(
-                        &signature,
+                        &*signature,
                         max,
                         arg_buffer,
                         bounded_at,
@@ -3772,7 +4040,6 @@ impl State {
                 list.note_buffer_write();
                 self.buffers_written();
             }
-            self.targets_ensured = None;
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             if !joined {
                 let has_twin = crate::twin::any_written();
@@ -3853,8 +4120,32 @@ fn make_host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     signature
 }
 
+enum HostSig {
+    Static(&'static ID3D12CommandSignature),
+    Owned(ID3D12CommandSignature),
+}
+
+impl HostSig {
+    fn into_owned(self) -> ID3D12CommandSignature {
+        match self {
+            Self::Static(s) => s.clone(),
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+impl std::ops::Deref for HostSig {
+    type Target = ID3D12CommandSignature;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+fn host_sig(kind: u32, stride: u32) -> Option<HostSig> {
     struct CachedSig(Option<ID3D12CommandSignature>);
     // SAFETY: D3D12 command signatures are free-threaded.
     unsafe impl Send for CachedSig {}
@@ -3872,17 +4163,18 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         return FAST[slot]
             .get_or_init(|| CachedSig(make_host_signature(kind, stride)))
             .0
-            .clone();
+            .as_ref()
+            .map(HostSig::Static);
     }
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+        return Some(HostSig::Owned(s.clone()));
     }
     let signature = make_host_signature(kind, stride)?;
     made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    Some(HostSig::Owned(signature))
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data

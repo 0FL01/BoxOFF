@@ -21,8 +21,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, RwLock};
 
 use super::{
     display, speech, storage, xasync, xgame, xgamesave, xgameui, xnetworking, xpackage, xstore,
@@ -224,7 +224,14 @@ pub extern "system" fn QueryApiImpl(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    static QUERIED: Mutex<Vec<(Guid, Guid)>> = Mutex::new(Vec::new());
+    static FLAT_INTERFACES: LazyLock<Vec<(Guid, Guid, usize)>> = LazyLock::new(|| {
+        AREAS
+            .iter()
+            .flat_map(|area| area.iter())
+            .map(|&(p, i, object)| (p, i, (object as *const Object) as usize))
+            .collect()
+    });
+    static QUERIED: RwLock<Vec<(Guid, Guid)>> = RwLock::new(Vec::new());
     // SAFETY: the title passes pointers to GUIDs (null is tolerated).
     let (Some(&provider), Some(&iid)) = (unsafe { provider.as_ref() }, unsafe { iid.as_ref() })
     else {
@@ -233,7 +240,7 @@ pub extern "system" fn QueryApiImpl(
     #[cfg(feature = "diagnostics")]
     if tracing::enabled!(tracing::Level::DEBUG) {
         // Each runtime call site once: which title code uses which area, when.
-        static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let from = super::kernel::callers();
         let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
         if !calls.contains(&from) {
@@ -241,21 +248,26 @@ pub extern "system" fn QueryApiImpl(
             calls.push(from);
         }
     }
-    let found = AREAS
-        .iter()
-        .flat_map(|area| area.iter())
-        .find(|(p, i, _)| (*p, *i) == (provider, iid));
+    let found = FLAT_INTERFACES.iter().find(|&&(p, i, _)| {
+        p.data1 == provider.data1 && i.data1 == iid.data1 && p == provider && i == iid
+    });
     if let Some(&(_, _, object)) = found
         && !out.is_null()
     {
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write((object as *const Object).cast_mut().cast()) };
+        unsafe { out.write((object as *mut Object).cast()) };
         return S_OK;
     }
-    let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
-    if !queried.contains(&(provider, iid)) {
-        queried.push((provider, iid));
-        tracing::warn!(%provider, %iid, "runtime API area not implemented");
+    let seen = QUERIED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(provider, iid));
+    if !seen {
+        let mut queried = QUERIED.write().unwrap_or_else(|e| e.into_inner());
+        if !queried.contains(&(provider, iid)) {
+            queried.push((provider, iid));
+            tracing::warn!(%provider, %iid, "runtime API area not implemented");
+        }
     }
     NOT_SUPPORTED
 }

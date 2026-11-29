@@ -875,8 +875,9 @@ fn gather_clamp() -> Option<&'static Clamp> {
 /// indirect kinds (`DRAW`, `INDEXED`, `DISPATCH`, `MESH`) clamped in a single
 /// compute dispatch.
 pub(crate) struct GatherSet {
-    pub(crate) sources: Vec<(u64, ID3D12Resource)>,
+    pub(crate) sources: Vec<(u64, ID3D12Resource, u64)>,
     pub(crate) scratch: ID3D12Resource,
+    scratch_gpu: u64,
     table_gpu: u64,
     table: usize,
     most: u32,
@@ -902,12 +903,16 @@ impl GatherSet {
     pub(crate) fn new(
         src: ID3D12Resource,
         src_id: u64,
+        src_gpu: u64,
         scratch: ID3D12Resource,
         (table_gpu, table): (u64, *mut u8),
     ) -> Self {
+        // SAFETY: live D3D12 buffer resource.
+        let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
         Self {
-            sources: vec![(src_id, src)],
+            sources: vec![(src_id, src, src_gpu)],
             scratch,
+            scratch_gpu,
             table_gpu,
             table: table as usize,
             most: GATHER_MOST,
@@ -922,15 +927,18 @@ impl GatherSet {
     /// its 8-byte table initialized to "no record" (`0xff`) until later calls
     /// take slots.
     pub(crate) fn new_run(
-        sources: Vec<(u64, ID3D12Resource)>,
+        sources: Vec<(u64, ID3D12Resource, u64)>,
         scratch: ID3D12Resource,
         (table_gpu, table): (u64, *mut u8),
     ) -> Self {
         // SAFETY: the table holds `RUN_MOST` 8-byte entries of upload memory.
         unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 8) };
+        // SAFETY: live D3D12 buffer resource.
+        let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
         Self {
             sources,
             scratch,
+            scratch_gpu,
             table_gpu,
             table: table as usize,
             most: RUN_MOST,
@@ -945,6 +953,38 @@ impl GatherSet {
         self.slots.len() as u32
     }
 
+    pub(crate) fn clear_sources(&mut self) {
+        self.sources.clear();
+        self.slots.clear();
+        self.next_dst = 0;
+    }
+
+    pub(crate) fn reset(
+        &mut self,
+        src: ID3D12Resource,
+        src_id: u64,
+        src_gpu: u64,
+        (table_gpu, table): (u64, *mut u8),
+    ) {
+        self.sources.clear();
+        self.sources.push((src_id, src, src_gpu));
+        self.table_gpu = table_gpu;
+        self.table = table as usize;
+        self.next_dst = 0;
+        self.fixed_sources = false;
+        self.slots.clear();
+    }
+
+    pub(crate) fn reset_run(&mut self, (table_gpu, table): (u64, *mut u8)) {
+        // SAFETY: the table holds `RUN_MOST` 8-byte entries of upload memory.
+        unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 8) };
+        self.table_gpu = table_gpu;
+        self.table = table as usize;
+        self.next_dst = 0;
+        self.fixed_sources = true;
+        self.slots.clear();
+    }
+
     pub(crate) fn slot(
         &mut self,
         src: &ID3D12Resource,
@@ -956,12 +996,14 @@ impl GatherSet {
         let src_idx = match self
             .sources
             .iter()
-            .position(|(id, res)| *id == src_id && res.as_raw() == src.as_raw())
+            .position(|(id, res, _)| *id == src_id && res.as_raw() == src.as_raw())
         {
             Some(i) => i as u8,
             None if !self.fixed_sources && self.sources.len() < GATHER_SOURCES => {
                 let i = self.sources.len() as u8;
-                self.sources.push((src_id, src.clone()));
+                // SAFETY: live D3D12 buffer resource.
+                let gpu = unsafe { src.GetGPUVirtualAddress() };
+                self.sources.push((src_id, src.clone(), gpu));
                 i
             }
             None => return None,
@@ -987,10 +1029,6 @@ impl GatherSet {
         self.slots.insert(key, dst_at);
         Some(dst_at)
     }
-
-    pub(crate) fn into_scratch(self) -> ID3D12Resource {
-        self.scratch
-    }
 }
 
 /// The slots of a run's set ([`gather_runs`]): 8 groups of 64 threads.
@@ -1007,15 +1045,12 @@ pub(crate) fn gather_runs() -> bool {
 
 fn source_gpus(set: &GatherSet) -> Option<[u64; GATHER_SOURCES]> {
     let first = set.sources.first()?;
-    // SAFETY: live D3D12 buffer resources.
-    let gpu0 = unsafe { first.1.GetGPUVirtualAddress() };
+    let gpu0 = first.2;
     if !gpu0.is_multiple_of(4) {
         return None;
     }
     let mut gpus = [gpu0; GATHER_SOURCES];
-    for (i, (_, res)) in set.sources.iter().enumerate().take(GATHER_SOURCES).skip(1) {
-        // SAFETY: live D3D12 buffer resources.
-        let gpu = unsafe { res.GetGPUVirtualAddress() };
+    for (i, &(_, _, gpu)) in set.sources.iter().enumerate().take(GATHER_SOURCES).skip(1) {
         if !gpu.is_multiple_of(4) {
             return None;
         }
@@ -1035,8 +1070,7 @@ pub(crate) fn record_run(
     let (Some(c), Some(srcs)) = (gather_clamp(), source_gpus(set)) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resource.
-    let dst_gpu = unsafe { set.scratch.GetGPUVirtualAddress() };
+    let dst_gpu = set.scratch_gpu;
     if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) || !set.table_gpu.is_multiple_of(4) {
         return false;
     }
@@ -1129,7 +1163,7 @@ pub(crate) fn gather(
 ) -> Option<(ID3D12Resource, u64, bool)> {
     gather_clamp()?;
     let offset = gatherable(src_gpu, offset, spec)?;
-    list.gather_slot(src, src_id, offset, spec)
+    list.gather_slot(src, src_id, src_gpu, offset, spec)
 }
 
 #[cfg(test)]
@@ -1188,19 +1222,36 @@ fn record_gather_as(
     true
 }
 
-/// Records batched gather clamps into `list` (the host list's prelude), zeroing
-/// `budget` first.
+#[allow(dead_code)]
 pub(crate) fn record_gathers(
     l: &ID3D12GraphicsCommandList,
     sets: &[GatherSet],
     budget: &ID3D12Resource,
 ) -> bool {
     use windows::core::Interface;
-    let (Some(c), Ok(l2)) = (gather_clamp(), l.cast::<ID3D12GraphicsCommandList2>()) else {
+    let l2 = l.cast::<ID3D12GraphicsCommandList2>().ok();
+    record_gathers_with(l, l2.as_ref(), sets, budget, None)
+}
+
+/// Records batched gather clamps into `list` (the host list's prelude), zeroing
+/// `budget` (and optional `card_budget`) first.
+pub(crate) fn record_gathers_with(
+    l: &ID3D12GraphicsCommandList,
+    l2: Option<&ID3D12GraphicsCommandList2>,
+    sets: &[GatherSet],
+    budget: &ID3D12Resource,
+    card_budget: Option<&ID3D12Resource>,
+) -> bool {
+    let (Some(c), Some(l2)) = (gather_clamp(), l2) else {
         return false;
     };
-    let active: Vec<&GatherSet> = sets.iter().filter(|s| s.records() > 0).collect();
-    if active.is_empty() {
+    let mut active_count = 0usize;
+    for s in sets {
+        if s.records() > 0 {
+            active_count += 1;
+        }
+    }
+    if active_count == 0 && card_budget.is_none() {
         return true;
     }
     // SAFETY: a live buffer.
@@ -1208,20 +1259,74 @@ pub(crate) fn record_gathers(
     if !at.is_multiple_of(4) {
         return false;
     }
-    let zeros = [0u64, 4, 8].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-        Dest: at + offset,
-        Value: 0,
-    });
+    let mut start_buf = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 2];
+    let mut start_len = 0usize;
+    let mut zero_buf =
+        [const { std::mem::MaybeUninit::<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER>::uninit() }; 6];
+    let mut zero_len = 0usize;
+    if let Some(cb) = card_budget {
+        // SAFETY: a live card budget buffer.
+        let cb_at = unsafe { cb.GetGPUVirtualAddress() };
+        start_buf[start_len].write(transition(
+            cb,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ));
+        start_len += 1;
+        for offset in [0u64, 4, 8] {
+            zero_buf[zero_len].write(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                Dest: cb_at + offset,
+                Value: 0,
+            });
+            zero_len += 1;
+        }
+    }
+    if active_count > 0 {
+        start_buf[start_len].write(transition(
+            budget,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ));
+        start_len += 1;
+        for offset in [0u64, 4, 8] {
+            zero_buf[zero_len].write(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                Dest: at + offset,
+                Value: 0,
+            });
+            zero_len += 1;
+        }
+    }
+    // SAFETY: `start_buf[..start_len]` and `zero_buf[..zero_len]` were initialized above.
+    let start_barriers = unsafe { std::slice::from_raw_parts(start_buf.as_ptr().cast(), start_len) };
+    // SAFETY: initialized above.
+    let zeros = unsafe { std::slice::from_raw_parts(zero_buf.as_ptr().cast(), zero_len) };
     let mut pre_buf = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() };
-        crate::host::GATHER_SETS + 1];
+        crate::host::GATHER_SETS + 2];
     let mut pre_len = 0usize;
+    if let Some(cb) = card_budget {
+        pre_buf[pre_len].write(transition(
+            cb,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+        ));
+        pre_len += 1;
+    }
+    if active_count == 0 {
+        // SAFETY: `start_barriers`, `zeros`, and `pre_buf[..pre_len]` are initialized.
+        unsafe {
+            l.ResourceBarrier(start_barriers);
+            l2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            l.ResourceBarrier(std::slice::from_raw_parts(pre_buf.as_ptr().cast(), pre_len));
+        }
+        return true;
+    }
     pre_buf[pre_len].write(transition(
         budget,
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     ));
     pre_len += 1;
-    for set in &active {
+    for set in sets.iter().filter(|s| s.records() > 0) {
         pre_buf[pre_len].write(transition(
             &set.scratch,
             D3D12_RESOURCE_STATE_COMMON,
@@ -1233,11 +1338,7 @@ pub(crate) fn record_gathers(
     let pre_barriers = unsafe { std::slice::from_raw_parts(pre_buf.as_ptr().cast(), pre_len) };
     // SAFETY: an open prelude list; `budget` and each `set.scratch` belong to this list.
     unsafe {
-        l.ResourceBarrier(&[transition(
-            budget,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )]);
+        l.ResourceBarrier(start_barriers);
         l2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
         l.ResourceBarrier(pre_barriers);
         l.SetComputeRootSignature(&c.root);
@@ -1248,7 +1349,7 @@ pub(crate) fn record_gathers(
     let mut post_buf = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() };
         crate::host::GATHER_SETS + 1];
     let mut post_len = 0usize;
-    for set in &active {
+    for set in sets.iter().filter(|s| s.records() > 0) {
         let records = set.records();
         let Some(srcs) = source_gpus(set) else {
             all = false;
@@ -1258,8 +1359,7 @@ pub(crate) fn record_gathers(
             all = false;
             continue;
         }
-        // SAFETY: live scratch buffer.
-        let dst_gpu = unsafe { set.scratch.GetGPUVirtualAddress() };
+        let dst_gpu = set.scratch_gpu;
         if !dst_gpu.is_multiple_of(4) {
             all = false;
             continue;

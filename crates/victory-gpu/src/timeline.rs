@@ -8,7 +8,7 @@
 //! what they wait for, so a submission never blocks.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,10 @@ pub(crate) trait Lists: Send {
     }
     /// Takes the first `n`, to be run.
     fn take(&mut self, n: usize) -> Box<dyn FnOnce()>;
+    /// Runs the first `n` directly without boxing when `n == len`.
+    fn run(&mut self, n: usize) {
+        (self.take(n))();
+    }
     /// What the first waits for (for the log).
     fn waits(&self) -> String;
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -201,26 +205,15 @@ pub(crate) fn active() -> bool {
 }
 
 /// Submissions and presents queued for the `victory-submit` worker thread.
-struct SubmitState {
-    asked: u64,
-    served: u64,
-    pending_runs: usize,
-    pending_presents: usize,
-    waiters: usize,
-    worker_sleeping: bool,
-    woke: bool,
-}
-
 static SUBMIT_ASKED: AtomicU64 = AtomicU64::new(0);
-static SUBMIT_STATE: Mutex<SubmitState> = Mutex::new(SubmitState {
-    asked: 0,
-    served: 0,
-    pending_runs: 0,
-    pending_presents: 0,
-    waiters: 0,
-    worker_sleeping: false,
-    woke: false,
-});
+static SUBMIT_SERVED: AtomicU64 = AtomicU64::new(0);
+static PENDING_RUNS: AtomicUsize = AtomicUsize::new(0);
+static PENDING_PRESENTS: AtomicUsize = AtomicUsize::new(0);
+static SUBMIT_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static SUBMIT_SLEEPING: AtomicBool = AtomicBool::new(false);
+static SUBMIT_WOKE: AtomicBool = AtomicBool::new(false);
+static SUBMIT_WAKE_LOCK: Mutex<()> = Mutex::new(());
+static SUBMIT_MOVED_LOCK: Mutex<()> = Mutex::new(());
 static SUBMIT_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 static SUBMIT_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -289,44 +282,51 @@ fn start_submit_worker() -> bool {
             ON_SUBMIT_THREAD.with(|c| c.set(true));
             let mut all: Vec<Arc<Timeline>> = Vec::new();
             loop {
-                let asked = {
+                let served = SUBMIT_SERVED.load(Ordering::Acquire);
+                if SUBMIT_ASKED.load(Ordering::Acquire) == served
+                    && !SUBMIT_WOKE.load(Ordering::Acquire)
+                {
+                    let mut spins = 0u32;
                     let spin_deadline = Instant::now() + Duration::from_micros(40);
-                    loop {
-                        let _ = SUBMIT_ASKED.load(Ordering::Acquire);
-                        {
-                            let s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                            if s.asked != s.served || s.woke {
-                                break;
-                            }
-                        }
-                        if Instant::now() >= spin_deadline {
-                            break;
-                        }
+                    while SUBMIT_ASKED.load(Ordering::Acquire) == served
+                        && !SUBMIT_WOKE.load(Ordering::Acquire)
+                    {
                         for _ in 0..32 {
                             std::hint::spin_loop();
                         }
-                    }
-                    let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    while s.asked == s.served && !s.woke {
-                        s.worker_sleeping = true;
-                        if !held() {
-                            s = SUBMIT_WAKE.wait(s).unwrap_or_else(|e| e.into_inner());
-                        } else {
-                            let (g, out) = SUBMIT_WAKE
-                                .wait_timeout(s, Duration::from_micros(500))
-                                .unwrap_or_else(|e| e.into_inner());
-                            s = g;
-                            if out.timed_out() {
-                                break;
-                            }
+                        spins += 1;
+                        if (spins & 15) == 0 && Instant::now() >= spin_deadline {
+                            break;
                         }
                     }
-                    s.worker_sleeping = false;
-                    s.woke = false;
-                    s.asked
-                };
+                    if SUBMIT_ASKED.load(Ordering::Acquire) == served
+                        && !SUBMIT_WOKE.load(Ordering::Acquire)
+                    {
+                        let mut g = SUBMIT_WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        SUBMIT_SLEEPING.store(true, Ordering::SeqCst);
+                        while SUBMIT_ASKED.load(Ordering::SeqCst) == served
+                            && !SUBMIT_WOKE.load(Ordering::SeqCst)
+                        {
+                            if !held() {
+                                g = SUBMIT_WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
+                            } else {
+                                let (next_g, out) = SUBMIT_WAKE
+                                    .wait_timeout(g, Duration::from_micros(500))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                g = next_g;
+                                if out.timed_out() {
+                                    break;
+                                }
+                            }
+                        }
+                        SUBMIT_SLEEPING.store(false, Ordering::Relaxed);
+                    }
+                }
+                SUBMIT_WOKE.store(false, Ordering::Release);
+                let asked = SUBMIT_ASKED.load(Ordering::Acquire);
                 let mut moved = false;
                 loop {
+                    let was_held = held();
                     all.clear();
                     {
                         let mut q = queues();
@@ -337,19 +337,25 @@ fn start_submit_worker() -> bool {
                     for queue in &all {
                         step_moved |= queue.step(false);
                     }
+                    let multi = all.len() > 1;
                     all.clear();
                     if !step_moved {
                         break;
                     }
                     moved = true;
                     crate::fence::wake();
+                    if !multi || (!was_held && !held()) {
+                        break;
+                    }
                 }
                 if !moved && held() {
                     force();
                 }
-                let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                s.served = s.served.max(asked);
-                if s.waiters > 0 {
+                SUBMIT_SERVED.fetch_max(asked, Ordering::SeqCst);
+                if SUBMIT_WAITERS.load(Ordering::SeqCst) > 0 {
+                    {
+                        let _g = SUBMIT_MOVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    }
                     SUBMIT_MOVED.notify_all();
                 }
             }
@@ -378,10 +384,11 @@ fn wake_submit() {
     if ON_SUBMIT_THREAD.with(|c| c.get()) {
         return;
     }
-    let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    s.woke = true;
-    if s.worker_sleeping {
-        s.worker_sleeping = false;
+    SUBMIT_WOKE.store(true, Ordering::SeqCst);
+    if SUBMIT_SLEEPING.load(Ordering::SeqCst) {
+        {
+            let _g = SUBMIT_WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        }
         SUBMIT_WAKE.notify_one();
     }
 }
@@ -403,56 +410,59 @@ impl Timeline {
         let is_run = matches!(op, Op::Lists(_));
         let is_present = matches!(op, Op::Present(_));
         if submit_off_thread() {
-            let merged = {
+            {
                 let mut st = self.lock();
                 if let Op::Lists(mut next) = op {
                     if let Some(Op::Lists(prev)) = st.ops.back_mut()
                         && prev.merge(&mut *next)
                     {
-                        true
                     } else {
+                        PENDING_RUNS.fetch_add(1, Ordering::Release);
                         st.ops.push_back(Op::Lists(next));
-                        false
                     }
                 } else {
+                    if is_present {
+                        PENDING_PRESENTS.fetch_add(1, Ordering::Release);
+                    }
                     st.ops.push_back(op);
-                    false
                 }
-            };
+            }
             let on_worker = ON_SUBMIT_THREAD.with(|c| c.get());
-            SUBMIT_ASKED.fetch_add(1, Ordering::Release);
-            let mut s = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if is_run && !merged {
-                s.pending_runs += 1;
-            }
-            if is_present {
-                s.pending_presents += 1;
-            }
-            s.asked += 1;
-            let asked = s.asked;
+            let asked = SUBMIT_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
             if !on_worker {
-                s.woke = true;
-                if s.worker_sleeping {
-                    s.worker_sleeping = false;
+                if SUBMIT_SLEEPING.load(Ordering::SeqCst) {
+                    {
+                        let _g = SUBMIT_WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    }
                     SUBMIT_WAKE.notify_one();
                 }
                 if is_run {
                     let depth = submit_depth();
-                    if s.pending_runs > depth && s.served < asked {
-                        s.waiters += 1;
-                        while s.pending_runs > depth && s.served < asked {
-                            s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                    if PENDING_RUNS.load(Ordering::Acquire) > depth
+                        && SUBMIT_SERVED.load(Ordering::Acquire) < asked
+                    {
+                        let mut g = SUBMIT_MOVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        SUBMIT_WAITERS.fetch_add(1, Ordering::SeqCst);
+                        while PENDING_RUNS.load(Ordering::SeqCst) > depth
+                            && SUBMIT_SERVED.load(Ordering::SeqCst) < asked
+                        {
+                            g = SUBMIT_MOVED.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                        s.waiters -= 1;
+                        SUBMIT_WAITERS.fetch_sub(1, Ordering::Relaxed);
                     }
                 } else if is_present {
                     let frames = submit_frames();
-                    if s.pending_presents > frames && (!held() || s.served < asked) {
-                        s.waiters += 1;
-                        while s.pending_presents > frames && (!held() || s.served < asked) {
-                            s = SUBMIT_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+                    if PENDING_PRESENTS.load(Ordering::Acquire) > frames
+                        && (!held() || SUBMIT_SERVED.load(Ordering::Acquire) < asked)
+                    {
+                        let mut g = SUBMIT_MOVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        SUBMIT_WAITERS.fetch_add(1, Ordering::SeqCst);
+                        while PENDING_PRESENTS.load(Ordering::SeqCst) > frames
+                            && (!held() || SUBMIT_SERVED.load(Ordering::SeqCst) < asked)
+                        {
+                            g = SUBMIT_MOVED.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                        s.waiters -= 1;
+                        SUBMIT_WAITERS.fetch_sub(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -471,13 +481,39 @@ impl Timeline {
     /// Runs what can run on this queue; whether anything did. `force`: the
     /// first op runs whether or not its wait is met.
     fn step(&self, mut force: bool) -> bool {
+        enum StepWork {
+            Finish,
+            Signal(Held, u64),
+            Fn(Box<dyn FnOnce() + Send>),
+            Taken(Box<dyn FnOnce()>),
+            ListsAll(Box<dyn Lists>, usize),
+        }
+        fn run_signal(fence: Held, value: u64) {
+            #[cfg(windows)]
+            if crate::host::relay() {
+                match crate::host::late_signal(fence, value) {
+                    Ok(()) => return,
+                    Err((fence, value)) => {
+                        crate::host::wait_in_flight_if_ready();
+                        fence.signal(value);
+                        return;
+                    }
+                }
+            }
+            if late() {
+                return signal_late(fence, value);
+            }
+            #[cfg(windows)]
+            crate::host::wait_in_flight_if_ready();
+            fence.signal(value);
+        }
         let mut moved = false;
         loop {
             let mut s = self.lock();
             if s.busy {
                 return moved;
             }
-            let (popped_lists, is_present_op, work): (usize, bool, Box<dyn FnOnce()>) =
+            let (popped_lists, is_present_op, work): (usize, bool, StepWork) =
                 match s.ops.front_mut() {
                     None => {
                         s.hold(false);
@@ -515,10 +551,15 @@ impl Timeline {
                                 finisher::ask();
                                 return moved;
                             }
-                            (0, false, Box::new(finish))
+                            (0, false, StepWork::Finish)
                         } else {
                             let op = s.ops.pop_front();
-                            (0, false, Box::new(move || drop(op)))
+                            s.hold(false);
+                            drop(s);
+                            drop(op);
+                            progress();
+                            (moved, force) = (true, false);
+                            continue;
                         }
                     }
                     Some(Op::Lists(lists)) => {
@@ -546,10 +587,10 @@ impl Timeline {
                                 finisher::ask();
                                 return moved;
                             }
-                            (0, false, Box::new(finish))
+                            (0, false, StepWork::Finish)
                         } else if n < len {
                             let work = lists.take(n);
-                            (0, false, work)
+                            (0, false, StepWork::Taken(work))
                         } else {
                             let Some(Op::Lists(mut first)) = s.ops.pop_front() else {
                                 unreachable!();
@@ -588,56 +629,16 @@ impl Timeline {
                                 }
                             }
                             let total = first.len();
-                            (popped, false, first.take(total))
+                            (popped, false, StepWork::ListsAll(first, total))
                         }
                     }
                     Some(Op::Signal(..) | Op::Work(_) | Op::Present(_)) => {
                         match s.ops.pop_front() {
-                            Some(Op::Signal(fence, value)) => (
-                                0,
-                                false,
-                                Box::new(move || {
-                                    #[cfg(windows)]
-                                    if crate::host::relay() {
-                                        match crate::host::late_signal(fence, value) {
-                                            Ok(()) => return,
-                                            Err((fence, value)) => {
-                                                crate::host::wait_in_flight_if_ready();
-                                                fence.signal(value);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    if late() {
-                                        return signal_late(fence, value);
-                                    }
-                                    #[cfg(windows)]
-                                    crate::host::wait_in_flight_if_ready();
-                                    fence.signal(value);
-                                }),
-                            ),
-                            Some(Op::Work(work)) => (
-                                0,
-                                false,
-                                Box::new(move || {
-                                    #[cfg(windows)]
-                                    if !crate::host::relay() {
-                                        crate::host::wait_in_flight_if_ready();
-                                    }
-                                    work();
-                                }),
-                            ),
-                            Some(Op::Present(work)) => (
-                                0,
-                                true,
-                                Box::new(move || {
-                                    #[cfg(windows)]
-                                    if !crate::host::relay() {
-                                        crate::host::wait_in_flight_if_ready();
-                                    }
-                                    work();
-                                }),
-                            ),
+                            Some(Op::Signal(fence, value)) => {
+                                (0, false, StepWork::Signal(fence, value))
+                            }
+                            Some(Op::Work(work)) => (0, false, StepWork::Fn(work)),
+                            Some(Op::Present(work)) => (0, true, StepWork::Fn(work)),
                             _ => return moved,
                         }
                     }
@@ -645,17 +646,31 @@ impl Timeline {
             s.hold(false);
             s.busy = true;
             drop(s);
-            work();
+            match work {
+                StepWork::Finish => finish(),
+                StepWork::Signal(fence, value) => run_signal(fence, value),
+                StepWork::Fn(work) => {
+                    #[cfg(windows)]
+                    if !crate::host::relay() {
+                        crate::host::wait_in_flight_if_ready();
+                    }
+                    work();
+                }
+                StepWork::Taken(work) => work(),
+                StepWork::ListsAll(mut lists, total) => lists.run(total),
+            }
             self.lock().busy = false;
             if (popped_lists > 0 || is_present_op) && submit_off_thread() {
-                let mut st = SUBMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 if popped_lists > 0 {
-                    st.pending_runs = st.pending_runs.saturating_sub(popped_lists);
+                    PENDING_RUNS.fetch_sub(popped_lists, Ordering::SeqCst);
                 }
                 if is_present_op {
-                    st.pending_presents = st.pending_presents.saturating_sub(1);
+                    PENDING_PRESENTS.fetch_sub(1, Ordering::SeqCst);
                 }
-                if st.waiters > 0 {
+                if SUBMIT_WAITERS.load(Ordering::SeqCst) > 0 {
+                    {
+                        let _g = SUBMIT_MOVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    }
                     SUBMIT_MOVED.notify_all();
                 }
             }
@@ -714,10 +729,11 @@ pub(crate) fn pump() {
 }
 
 /// When a queue last ran something.
-static MOVED: Mutex<Option<Instant>> = Mutex::new(None);
+static MOVED_SEQ: AtomicU64 = AtomicU64::new(0);
+static FORCE_OBSERVED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 
 fn progress() {
-    *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    MOVED_SEQ.fetch_add(1, Ordering::Relaxed);
 }
 
 static WAKE_LOCK: Mutex<bool> = Mutex::new(false);
@@ -775,10 +791,17 @@ fn watch() {
 
 /// Runs the op held back longest, if nothing moved for `LIMIT`.
 fn force() {
-    let quiet = MOVED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none_or(|at| at.elapsed() > LIMIT);
+    let seq = MOVED_SEQ.load(Ordering::Acquire);
+    let quiet = {
+        let mut obs = FORCE_OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+        match *obs {
+            Some((last_seq, at)) if last_seq == seq => at.elapsed() > LIMIT,
+            _ => {
+                *obs = Some((seq, Instant::now()));
+                false
+            }
+        }
+    };
     let all = queues().clone();
     if !quiet || all.iter().any(|q| q.lock().busy) {
         return;

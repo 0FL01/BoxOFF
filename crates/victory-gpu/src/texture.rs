@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -44,8 +44,9 @@ pub(crate) struct Staging {
     /// first when staging buffers pass [`budget`].
     used: AtomicU64,
     data: *mut u8,
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
+    base_offset: u64,
+    footprints: Arc<[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
+    rows: Arc<[u32]>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, and the title's larger ones left out.
     mips: u32,
@@ -376,7 +377,77 @@ impl Drop for Staging {
 /// again when their turn came), and because the runtime wrote them.
 pub(crate) static CHANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+#[derive(Default, Clone, Copy)]
+struct BuildFastHasher;
+
+struct FastHasher(u64);
+
+impl std::hash::BuildHasher for BuildFastHasher {
+    type Hasher = FastHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0x517c_c1b7_2722_0a95)
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^ (h >> 27)
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, rest) = bytes.split_at(8);
+            self.write_u64(u64::from_ne_bytes(head.try_into().unwrap()));
+            bytes = rest;
+        }
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+const STAGING_SHARDS: usize = 32;
+type StagingShard = RwLock<HashMap<usize, Arc<Staging>, BuildFastHasher>>;
+
+static STAGING: LazyLock<[StagingShard; STAGING_SHARDS]> = LazyLock::new(|| {
+    std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(BuildFastHasher)))
+});
+
+#[inline]
+fn staging_shard(resource: usize) -> usize {
+    (resource.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize
+}
 
 const DETILE_CACHE_BUDGET: u64 = 32 << 20;
 const DETILE_CACHE_MAX_TEX: usize = 1 << 20;
@@ -416,7 +487,7 @@ fn budget() -> u64 {
 
 /// Releases the least recently used staging buffers no list holds until
 /// those kept fit [`budget`] with `more` bytes on top.
-fn evict(map: &mut HashMap<usize, Arc<Staging>>, more: u64) {
+fn evict(more: u64) {
     let budget = budget();
     if STAGED.load(Ordering::Relaxed) + more <= budget {
         return;
@@ -425,22 +496,34 @@ fn evict(map: &mut HashMap<usize, Arc<Staging>>, more: u64) {
     let budget = budget / 4 * 3;
     // Held only by the map: no list will copy from it, and no submission
     // still running reads it (lists hold theirs until reset).
-    let mut idle: Vec<(u64, usize, u64)> = map
-        .iter()
-        .filter(|(_, s)| Arc::strong_count(s) == 1)
-        .map(|(&k, s)| (s.used.load(Ordering::Relaxed), k, s.size))
-        .collect();
+    let mut idle: Vec<(u64, usize, usize, u64)> = Vec::new();
+    for (si, shard) in STAGING.iter().enumerate() {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        idle.extend(
+            map.iter()
+                .filter(|(_, s)| Arc::strong_count(s) == 1)
+                .map(|(&k, s)| (s.used.load(Ordering::Relaxed), si, k, s.size)),
+        );
+    }
     idle.sort_unstable();
     let mut freed = 0u64;
     let mut count = 0usize;
-    for (_, key, size) in idle {
+    for (_, si, key, _) in idle {
         if STAGED.load(Ordering::Relaxed) + more <= budget {
             break;
         }
-        map.remove(&key);
-        STAGED.fetch_sub(size, Ordering::Relaxed);
-        freed += size;
-        count += 1;
+        let dropped = {
+            let mut map = STAGING[si].write().unwrap_or_else(|e| e.into_inner());
+            map.get(&key)
+                .is_some_and(|s| Arc::strong_count(s) == 1)
+                .then(|| map.remove(&key))
+                .flatten()
+        };
+        if let Some(s) = dropped {
+            STAGED.fetch_sub(s.size, Ordering::Relaxed);
+            freed += s.size;
+            count += 1;
+        }
     }
     if count > 0 {
         tracing::debug!(
@@ -487,8 +570,11 @@ pub(crate) fn host_written(resource: This) {
 
 /// The runtime wrote new contents into the texture `resource`'s memory.
 pub(crate) fn rewritten(resource: usize) {
-    if let Some(map) = STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && let Some(s) = map.get(&resource)
+    if STAGED.load(Ordering::Relaxed) != 0
+        && let Some(s) = STAGING[staging_shard(resource)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resource)
     {
         s.rewritten.store(true, Ordering::Release);
     }
@@ -505,9 +591,11 @@ pub(crate) fn rewritten(resource: usize) {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut()
-        && let Some(s) = map.remove(&resource)
+    if STAGED.load(Ordering::Relaxed) != 0
+        && let Some(s) = STAGING[staging_shard(resource)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource)
     {
         STAGED.fetch_sub(s.size, Ordering::Relaxed);
     }
@@ -662,55 +750,68 @@ impl Staging {
                     crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
                     return (size, true);
                 }
-                let changed = changed_byte_ranges(start, size, &written, last.asked);
-                if changed.is_empty() {
-                    last.asked = now;
-                    last.clean_epoch = Some(crate::watch::region_epoch(start, start + size));
-                    return (0, false);
+                thread_local! {
+                    static DIRTY_SCRATCH: RefCell<(
+                        Vec<(usize, usize)>,
+                        Vec<(u32, Option<std::ops::Range<u32>>)>,
+                        Vec<(usize, usize)>,
+                    )> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
                 }
-                let mut subs = Vec::new();
-                let mut read_spans = Vec::new();
-                let mut full_read = false;
-                for i in 0..self.footprints.len() {
-                    let (mip, slice) = (i as u32 % self.mips + self.skip, i as u32 / self.mips);
-                    match self.layout.touched_rows(mip, slice, &changed) {
-                        Some((rows, _)) if rows.is_empty() => continue,
-                        Some((rows, span)) => {
-                            let s = (span.start.min(size), span.end.min(size));
-                            if s.0 < s.1 {
-                                read_spans.push(s);
+                let (touched, read, ok) =
+                    DIRTY_SCRATCH.with_borrow_mut(|(changed, subs, read_spans)| {
+                        changed_byte_ranges_into(start, size, &written, last.asked, changed);
+                        if changed.is_empty() {
+                            return (false, 0, true);
+                        }
+                        subs.clear();
+                        read_spans.clear();
+                        let mut full_read = false;
+                        for i in 0..self.footprints.len() {
+                            let (mip, slice) = (i as u32 % self.mips + self.skip, i as u32 / self.mips);
+                            match self.layout.touched_rows(mip, slice, changed) {
+                                Some((rows, _)) if rows.is_empty() => continue,
+                                Some((rows, span)) => {
+                                    let s = (span.start.min(size), span.end.min(size));
+                                    if s.0 < s.1 {
+                                        read_spans.push(s);
+                                    }
+                                    subs.push((i as u32, Some(rows)));
+                                }
+                                None => {
+                                    full_read = true;
+                                    subs.push((i as u32, None));
+                                }
                             }
-                            subs.push((i as u32, Some(rows)));
                         }
-                        None => {
-                            full_read = true;
-                            subs.push((i as u32, None));
+                        if subs.is_empty() {
+                            return (false, 0, true);
                         }
-                    }
-                }
-                if subs.is_empty() {
+                        let (read, ok) = if full_read {
+                            let ok = with_tiled_copy(self.memory, size, |tiled| self.detile(tiled));
+                            if ok {
+                                last.dirty.clear();
+                            }
+                            (size, ok)
+                        } else {
+                            merge_ranges_in_place(read_spans);
+                            let mut ok = false;
+                            let bytes = with_tiled_spans(self.memory, size, read_spans, |tiled| {
+                                ok = self.detile_sub(tiled, subs);
+                            });
+                            if ok {
+                                last.dirty.clear();
+                                last.dirty.extend(subs.drain(..));
+                            }
+                            (bytes, ok)
+                        };
+                        (true, read, ok)
+                    });
+                if !touched {
                     last.asked = now;
                     last.clean_epoch = Some(crate::watch::region_epoch(start, start + size));
                     return (0, false);
                 }
                 let ep = crate::watch::region_epoch(start, start + size);
-                let (read, ok) = if full_read {
-                    let ok = with_tiled_copy(self.memory, size, |tiled| self.detile(tiled));
-                    if ok {
-                        last.dirty.clear();
-                    }
-                    (size, ok)
-                } else {
-                    let spans = merge_ranges(read_spans);
-                    let mut ok = false;
-                    let bytes = with_tiled_spans(self.memory, size, &spans, |tiled| {
-                        ok = self.detile_sub(tiled, &subs);
-                    });
-                    if ok {
-                        last.dirty = subs;
-                    }
-                    (bytes, ok)
-                };
                 if !ok {
                     last.asked = 0;
                     last.clean_epoch = None;
@@ -905,20 +1006,15 @@ impl Staging {
     /// Records `CopyTextureRegion` for the subresources dirtied by the last
     /// refresh (or every subresource whole) into `texture`.
     pub(crate) fn record_copies(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) {
-        let dirty = self
-            .last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dirty
-            .clone();
-        if dirty.is_empty() {
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.dirty.is_empty() {
             for (i, footprint) in self.footprints.iter().enumerate() {
                 self.copy_subresource(list, texture, i, footprint, None);
             }
         } else {
-            for (i, rows) in dirty {
-                let idx = i as usize;
-                self.copy_subresource(list, texture, idx, &self.footprints[idx], rows);
+            for (i, rows) in &last.dirty {
+                let idx = *i as usize;
+                self.copy_subresource(list, texture, idx, &self.footprints[idx], rows.as_ref());
             }
         }
     }
@@ -929,7 +1025,7 @@ impl Staging {
         texture: &ID3D12Resource,
         i: usize,
         footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        rows: Option<std::ops::Range<u32>>,
+        rows: Option<&std::ops::Range<u32>>,
     ) {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -939,18 +1035,20 @@ impl Staging {
                 SubresourceIndex: i as u32,
             },
         };
+        let mut placed = *footprint;
+        placed.Offset += self.base_offset;
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(&self.buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
+                PlacedFootprint: placed,
             },
         };
         let f = footprint.Footprint;
         let block = self.layout.desc.block.max(1);
         match rows {
-            Some(r) if r != (0..self.rows[i]) => {
+            Some(r) if *r != (0..self.rows[i]) => {
                 let (top, bottom) = (r.start * block, (r.end * block).min(f.Height));
                 if top >= bottom {
                     return;
@@ -984,16 +1082,21 @@ impl Staging {
     /// Returns `true` only when every subresource succeeded; otherwise the
     /// digest/asked state must not be committed (`avatarmanz #419`).
     fn detile(&self, tiled: &[u8]) -> bool {
-        let all: Vec<_> = (0..self.footprints.len() as u32)
-            .map(|i| (i, None))
-            .collect();
-        self.detile_sub(tiled, &all)
+        self.detile_entries(tiled, (0..self.footprints.len() as u32).map(|i| (i, None)))
     }
 
     /// Detiles only the specified `(subresource, optional_rows)` entries,
     /// preflighting every subresource first so a failing mip leaves staging
     /// and cached digests untouched.
     fn detile_sub(&self, tiled: &[u8], subs: &[(u32, Option<std::ops::Range<u32>>)]) -> bool {
+        self.detile_entries(tiled, subs.iter().map(|(i, r)| (*i, r.as_ref())))
+    }
+
+    fn detile_entries<'a>(
+        &self,
+        tiled: &[u8],
+        subs: impl IntoIterator<Item = (u32, Option<&'a std::ops::Range<u32>>)> + Clone,
+    ) -> bool {
         #[cfg(feature = "diagnostics")]
         if tracing::enabled!(tracing::Level::DEBUG) {
             if tiled.iter().all(|&b| b == 0) {
@@ -1004,10 +1107,10 @@ impl Staging {
                 );
             }
         }
-        for (idx, _) in subs {
-            let i = *idx as usize;
+        for (idx, _) in subs.clone() {
+            let i = idx as usize;
             let (footprint, rows) = (&self.footprints[i], self.rows[i]);
-            let (mip, slice) = (*idx % self.mips + self.skip, *idx / self.mips);
+            let (mip, slice) = (idx % self.mips + self.skip, idx / self.mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             let len = pitch * rows as usize * f.Depth as usize;
@@ -1020,15 +1123,18 @@ impl Staging {
             }
         }
         for (idx, rows_range) in subs {
-            let i = *idx as usize;
+            let i = idx as usize;
             let (footprint, rows) = (&self.footprints[i], self.rows[i]);
-            let (mip, slice) = (*idx % self.mips + self.skip, *idx / self.mips);
+            let (mip, slice) = (idx % self.mips + self.skip, idx / self.mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             let len = pitch * rows as usize * f.Depth as usize;
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(
+                    self.data.add((self.base_offset + footprint.Offset) as usize),
+                    len,
+                )
             };
             let res = match rows_range {
                 Some(r) => self.layout.detile_rows(
@@ -1058,40 +1164,42 @@ impl Staging {
     }
 }
 
-fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn merge_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
     ranges.retain(|r| r.0 < r.1);
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        if let Some(last) = merged.last_mut()
-            && a <= last.1
-        {
-            last.1 = last.1.max(b);
+    let mut out = 0usize;
+    for i in 0..ranges.len() {
+        let (a, b) = ranges[i];
+        if out > 0 && a <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(b);
         } else {
-            merged.push((a, b));
+            ranges[out] = (a, b);
+            out += 1;
         }
     }
-    merged
+    ranges.truncate(out);
 }
 
-fn changed_byte_ranges(
+fn changed_byte_ranges_into(
     start: usize,
     size: usize,
     written: &[(usize, u64)],
     asked: u64,
-) -> Vec<(usize, usize)> {
+    out: &mut Vec<(usize, usize)>,
+) {
     let page = crate::watch::PAGE;
     let end = start + size;
-    let raw = written
-        .iter()
-        .filter(|&&(_, w)| w > asked)
-        .filter_map(|&(p, _)| {
+    out.clear();
+    for &(p, w) in written {
+        if w > asked {
             let a = (p * page).max(start);
             let b = ((p + 1) * page).min(end);
-            (a < b).then_some((a - start, b - start))
-        })
-        .collect();
-    merge_ranges(raw)
+            if a < b {
+                out.push((a - start, b - start));
+            }
+        }
+    }
+    merge_ranges_in_place(out);
 }
 
 /// Diagnostics: which textures' contents change, how often, and whether they
@@ -1318,7 +1426,7 @@ fn any_mapped_hint(at: *const u8, len: usize, probe_head: bool) -> (bool, bool) 
             return (false, false);
         }
         if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 {
-            return (true, p == start && probe_head);
+            return (true, p == start);
         }
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= p {
@@ -1363,10 +1471,10 @@ pub(crate) fn first_level(view: Option<&[u32; 10]>) -> u32 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let key = resource as usize;
+    let shard = &STAGING[staging_shard(key)];
     let now = USES.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some(s) = map.get(&(resource as usize)) {
+    if let Some(s) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         s.used.store(now, Ordering::Relaxed);
         return Some(s.clone());
     }
@@ -1392,10 +1500,24 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         return None;
     }
     let host = host()?;
-    let s = create_staging(host, Some(map), now, resource, texture, layout, memory)?;
+    let s = create_staging(host, None, now, resource, texture, layout, memory)?;
+    evict(s.size);
+    let winner = {
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let existing = e.get().clone();
+                existing.used.store(now, Ordering::Relaxed);
+                STAGED.fetch_sub(s.size, Ordering::Relaxed);
+                drop(map);
+                drop(s);
+                return Some(existing);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(s).clone(),
+        }
+    };
     tracing::debug!(?desc, "texture contents queued for staging upload");
-    map.insert(resource as usize, s.clone());
-    Some(s)
+    Some(winner)
 }
 
 /// A staging buffer for `texture`; with `map` (the kept ones), those no
@@ -1404,15 +1526,20 @@ type FootprintKey = (i32, u64, u32, u16, u16, i32, u32, i32, i32);
 
 #[derive(Clone)]
 struct CachedFootprintPlan {
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
+    footprints: Arc<[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
+    rows: Arc<[u32]>,
     total: u64,
 }
 
-const FOOTPRINT_PLAN_CAP: usize = 256;
+const FOOTPRINT_PLAN_CAP: usize = 4096;
 
-static FOOTPRINT_PLANS: std::sync::LazyLock<Mutex<HashMap<FootprintKey, CachedFootprintPlan>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::with_capacity(FOOTPRINT_PLAN_CAP)));
+static FOOTPRINT_PLANS: LazyLock<RwLock<HashMap<FootprintKey, CachedFootprintPlan, BuildFastHasher>>> =
+    LazyLock::new(|| {
+        RwLock::new(HashMap::with_capacity_and_hasher(
+            FOOTPRINT_PLAN_CAP,
+            BuildFastHasher,
+        ))
+    });
 
 fn footprint_key(d: &D3D12_RESOURCE_DESC) -> FootprintKey {
     (
@@ -1432,16 +1559,15 @@ fn copyable_footprints_cached(
     device: &ID3D12Device,
     d: &D3D12_RESOURCE_DESC,
     count: u32,
-) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>, u64) {
+) -> (Arc<[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>, Arc<[u32]>, u64) {
     let key = footprint_key(d);
     if let Some(hit) = FOOTPRINT_PLANS
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
-        .cloned()
         && hit.footprints.len() == count as usize
     {
-        return (hit.footprints, hit.rows, hit.total);
+        return (Arc::clone(&hit.footprints), Arc::clone(&hit.rows), hit.total);
     }
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
@@ -1459,15 +1585,17 @@ fn copyable_footprints_cached(
             Some(&mut total),
         );
     }
-    let mut cache = FOOTPRINT_PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    let footprints: Arc<[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]> = Arc::from(footprints);
+    let rows: Arc<[u32]> = Arc::from(rows);
+    let mut cache = FOOTPRINT_PLANS.write().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= FOOTPRINT_PLAN_CAP && !cache.contains_key(&key) {
         cache.clear();
     }
     cache.insert(
         key,
         CachedFootprintPlan {
-            footprints: footprints.clone(),
-            rows: rows.clone(),
+            footprints: Arc::clone(&footprints),
+            rows: Arc::clone(&rows),
             total,
         },
     );
@@ -1476,7 +1604,7 @@ fn copyable_footprints_cached(
 
 pub(crate) fn create_staging(
     host: &crate::host::Host,
-    map: Option<&mut HashMap<usize, Arc<Staging>>>,
+    _map: Option<&mut HashMap<usize, Arc<Staging>>>,
     now: u64,
     resource: This,
     texture: &ID3D12Resource,
@@ -1490,20 +1618,12 @@ pub(crate) fn create_staging(
     } else {
         u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize)
     };
-    let (mut footprints, rows, total) = copyable_footprints_cached(&host.device, &d, count);
-    if let Some(map) = map {
-        evict(map, total);
-    }
-    let (buffer, data, slot) = match crate::texpool::staging(host, total) {
-        Some((buffer, data, offset, slot)) => {
-            for f in &mut footprints {
-                f.Offset += offset;
-            }
-            (buffer, data, Some(slot))
-        }
+    let (footprints, rows, total) = copyable_footprints_cached(&host.device, &d, count);
+    let (buffer, data, base_offset, slot) = match crate::texpool::staging(host, total) {
+        Some((buffer, data, offset, slot)) => (buffer, data, offset, Some(slot)),
         None => {
             let (buffer, data) = host.upload_buffer_host(total)?;
-            (buffer, data, None)
+            (buffer, data, 0, None)
         }
     };
     STAGED.fetch_add(total, Ordering::Relaxed);
@@ -1521,6 +1641,7 @@ pub(crate) fn create_staging(
         size: total,
         used: AtomicU64::new(now),
         data,
+        base_offset,
         footprints,
         rows,
         layout,
@@ -2288,22 +2409,22 @@ mod host_written_tests {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..Default::default()
         };
-        FOOTPRINT_PLANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        FOOTPRINT_PLANS.write().unwrap_or_else(|e| e.into_inner()).clear();
 
         let first = copyable_footprints_cached(&host.device, &desc, 4);
-        assert_eq!(FOOTPRINT_PLANS.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        assert_eq!(FOOTPRINT_PLANS.read().unwrap_or_else(|e| e.into_inner()).len(), 1);
         let second = copyable_footprints_cached(&host.device, &desc, 4);
         assert_eq!(first.2, second.2);
         assert_eq!(first.1, second.1);
 
         {
-            let mut cache = FOOTPRINT_PLANS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = FOOTPRINT_PLANS.write().unwrap_or_else(|e| e.into_inner());
             for i in 0..(FOOTPRINT_PLAN_CAP as u64) {
                 cache.insert(
                     (3, 1000 + i, 1, 1, 1, 28, 1, 0, 0),
                     CachedFootprintPlan {
-                        footprints: Vec::new(),
-                        rows: Vec::new(),
+                        footprints: Arc::from([]),
+                        rows: Arc::from([]),
                         total: 0,
                     },
                 );
@@ -2313,7 +2434,7 @@ mod host_written_tests {
         desc2.Width = 128;
         let _ = copyable_footprints_cached(&host.device, &desc2, 4);
         assert!(
-            FOOTPRINT_PLANS.lock().unwrap_or_else(|e| e.into_inner()).len() <= FOOTPRINT_PLAN_CAP
+            FOOTPRINT_PLANS.read().unwrap_or_else(|e| e.into_inner()).len() <= FOOTPRINT_PLAN_CAP
         );
     }
 

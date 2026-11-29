@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(all(windows, feature = "diagnostics"))]
+use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -60,6 +62,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    full_hash: [u8; 32],
     container: Vec<u8>,
     /// It is left out: it animates or draws hair strands ([`hair_strands`]),
     /// or serves rays that do not run ([`idle_without_rays`]).
@@ -161,7 +164,40 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+#[derive(Default, Clone, Copy)]
+struct BuildHashKey;
+
+struct DigestHasher(u64);
+
+impl std::hash::BuildHasher for BuildHashKey {
+    type Hasher = DigestHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        DigestHasher(0)
+    }
+}
+
+impl std::hash::Hasher for DigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = self.0.rotate_left(13) ^ u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+static SHADERS: LazyLock<RwLock<HashMap<[u8; 32], Arc<Shader>, BuildHashKey>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_hasher(BuildHashKey)));
 
 /// `VICTORY_SHADER_SWAP=<folder>`: a container whose hash (16 digits, as
 /// logged) names a file `<hash>.dxbc` there is replaced by that file's
@@ -169,44 +205,46 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// shortcut: for the distant trees' wind variants (`VS_Octa*Wind*`), whose
 /// wind volumes nothing fills yet, so that they threw the trees' quads
 /// across the screen; their variants without wind stand in for them.
-fn swapped(hash: &str) -> Option<&'static [u8]> {
+fn swaps() -> &'static HashMap<String, Vec<u8>> {
     static SWAPS: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
-    SWAPS
-        .get_or_init(|| {
-            let mut swaps = HashMap::new();
-            let Some(folder) = std::env::var_os("VICTORY_SHADER_SWAP") else { return swaps };
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "dxbc")
-                    && let (Some(name), Ok(bytes)) = (path.file_stem().and_then(|n| n.to_str()), std::fs::read(&path))
-                {
-                    swaps.insert(name.to_owned(), bytes);
-                }
+    SWAPS.get_or_init(|| {
+        let mut swaps = HashMap::new();
+        let Some(folder) = std::env::var_os("VICTORY_SHADER_SWAP") else { return swaps };
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "dxbc")
+                && let (Some(name), Ok(bytes)) = (path.file_stem().and_then(|n| n.to_str()), std::fs::read(&path))
+            {
+                swaps.insert(name.to_owned(), bytes);
             }
-            tracing::info!(count = swaps.len(), "shader containers replaced");
-            swaps
-        })
-        .get(hash)
-        .map(Vec::as_slice)
+        }
+        tracing::info!(count = swaps.len(), "shader containers replaced");
+        swaps
+    })
 }
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let (bytes, full) = match swapped(&full.to_hex()[..16]) {
-        Some(other) => (other, blake3::hash(other)),
-        None => (bytes, full),
+    let swap_map = swaps();
+    let (bytes, full) = if !swap_map.is_empty()
+        && let Some(other) = swap_map.get(&full.to_hex()[..16])
+    {
+        (other.as_slice(), blake3::hash(other))
+    } else {
+        (bytes, full)
     };
     let key = *full.as_bytes();
     {
-        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = shaders.as_ref().and_then(|map| map.get(&key)) {
+        let shaders = SHADERS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = shaders.get(&key) {
             return existing.clone();
         }
     }
     let candidate = Arc::new(Shader {
         stage,
         hash: full.to_hex()[..16].to_owned(),
+        full_hash: key,
         container: bytes.to_vec(),
         #[cfg(windows)]
         hair: hair_strands(bytes) || idle_without_rays(bytes),
@@ -215,9 +253,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         #[cfg(windows)]
         translated: OnceLock::new(),
     });
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
     shaders
-        .get_or_insert_with(HashMap::new)
         .entry(key)
         .or_insert(candidate)
         .clone()
@@ -423,6 +460,7 @@ impl Shader {
         Arc::new(Shader {
             stage: source.stage,
             hash: source.hash.clone(),
+            full_hash: source.full_hash,
             container: source.container.clone(),
             hair: source.hair,
             ambient: source.ambient,
@@ -439,16 +477,13 @@ pub(crate) fn translate_linked(
     ms: &Shader,
     ps: Option<&Shader>,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
-    static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
-    let key: LinkedKey = (
-        *blake3::hash(&ms.container).as_bytes(),
-        ps.map(|p| *blake3::hash(&p.container).as_bytes()),
-    );
+    static LINKED: LazyLock<RwLock<HashMap<LinkedKey, Option<LinkedPair>, BuildHashKey>>> =
+        LazyLock::new(|| RwLock::new(HashMap::with_hasher(BuildHashKey)));
+    let key: LinkedKey = (ms.full_hash, ps.map(|p| p.full_hash));
     if let Some(hit) = LINKED
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&key))
+        .get(&key)
     {
         return hit
             .as_ref()
@@ -527,9 +562,8 @@ pub(crate) fn translate_linked(
         .as_ref()
         .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     LINKED
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
         .insert(key, result);
     out
 }
@@ -778,6 +812,12 @@ pub(crate) extern "system" fn create_graphics(
     )
 }
 
+#[cfg(windows)]
+fn accc_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_ACCC").is_some_and(|v| v == "0"))
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_compute(
     _: This,
@@ -794,10 +834,10 @@ pub(crate) extern "system" fn create_compute(
     // VI's upscaler passes) does not run here: the title is told, and does
     // without (`VICTORY_ACCC=1` takes them, their dispatches are dropped).
     #[cfg(windows)]
-    if let Some(s) = &shader
+    if accc_disabled()
+        && let Some(s) = &shader
         && victory_shader::Container::parse(&s.container)
             .is_ok_and(|c| c.part(victory_shader::FourCC::DXIL).is_none())
-        && std::env::var("VICTORY_ACCC").as_deref() == Ok("0")
     {
         tracing::warn!(hash = %s.hash, "a compute pipeline without DXIL is not made");
         if !out.is_null() {

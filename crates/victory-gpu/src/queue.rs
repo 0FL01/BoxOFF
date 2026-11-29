@@ -144,6 +144,14 @@ impl crate::timeline::Lists for Submission {
             .collect();
         Box::new(move || host.execute_title(runs))
     }
+    fn run(&mut self, n: usize) {
+        let runs: Vec<_> = self
+            .runs
+            .drain(..n)
+            .map(crate::list::Submitted::into_shared)
+            .collect();
+        self.host.execute_title(runs);
+    }
     fn waits(&self) -> String {
         self.runs.iter().map(|l| l.script()).collect::<Vec<_>>().join(" || ")
     }

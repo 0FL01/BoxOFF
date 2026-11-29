@@ -89,6 +89,7 @@ impl Task {
 struct Port {
     mode: Mode,
     tasks: Mutex<VecDeque<Task>>,
+    pending: AtomicUsize,
     ready: Condvar,
 }
 
@@ -97,6 +98,7 @@ impl Port {
         let port = Arc::new(Port {
             mode,
             tasks: Mutex::default(),
+            pending: AtomicUsize::new(0),
             ready: Condvar::new(),
         });
         if mode == Mode::Serialized {
@@ -121,7 +123,11 @@ impl Port {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(task);
+                {
+                    let mut tasks = lock(&self.tasks);
+                    tasks.push_back(task);
+                    self.pending.fetch_add(1, Ordering::Release);
+                }
                 self.ready.notify_one();
             }
         }
@@ -129,6 +135,16 @@ impl Port {
 
     /// The next queued task, waiting up to `timeout_ms`.
     fn take(&self, timeout_ms: u32) -> Option<Task> {
+        if timeout_ms == 0 && self.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if timeout_ms == 0 {
+            let task = lock(&self.tasks).pop_front();
+            if task.is_some() {
+                self.pending.fetch_sub(1, Ordering::Relaxed);
+            }
+            return task;
+        }
         let tasks = lock(&self.tasks);
         let mut tasks = if timeout_ms == INFINITE {
             self.ready
@@ -141,7 +157,11 @@ impl Port {
                 .unwrap_or_else(|e| e.into_inner())
                 .0
         };
-        tasks.pop_front()
+        let task = tasks.pop_front();
+        if task.is_some() {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+        task
     }
 }
 
@@ -164,8 +184,10 @@ impl Pool {
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
+            drop(state);
             std::thread::spawn(move || self.work());
         } else {
+            drop(state);
             self.ready.notify_one();
         }
     }
@@ -193,6 +215,7 @@ impl Pool {
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitor_count: AtomicUsize,
     terminated: AtomicBool,
 }
 
@@ -201,6 +224,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            monitor_count: AtomicUsize::new(0),
             terminated: AtomicBool::new(false),
         })
     }
@@ -226,12 +250,36 @@ impl Queue {
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
         self.ports[port as usize].submit(task);
+        if self.monitor_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
-        for (_, context, callback) in monitors {
-            // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
-            let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
-            callback(context as *mut c_void, Arc::as_ptr(self), port);
+        let mut inline = [(0usize, 0usize); 8];
+        let mut count = 0usize;
+        let overflow = {
+            let monitors = lock(&self.monitors);
+            if monitors.len() <= inline.len() {
+                for &(_, context, callback) in monitors.iter() {
+                    inline[count] = (context, callback);
+                    count += 1;
+                }
+                Vec::new()
+            } else {
+                monitors.clone()
+            }
+        };
+        if overflow.is_empty() {
+            for &(context, callback) in &inline[..count] {
+                // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
+                let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
+                callback(context as *mut c_void, Arc::as_ptr(self), port);
+            }
+        } else {
+            for (_, context, callback) in overflow {
+                // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
+                let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
+                callback(context as *mut c_void, Arc::as_ptr(self), port);
+            }
         }
     }
 }
@@ -334,8 +382,16 @@ pub fn XTaskQueueCloseHandle(handle: *const Queue) {
 
 /// Runs one queued callback of a manual port; false if none came in time.
 pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> bool {
-    let Some(queue) = queue(handle) else {
-        return false;
+    let owned;
+    let queue: &Queue = if handle.is_null() {
+        let Some(pq) = process_queue() else {
+            return false;
+        };
+        owned = pq;
+        &owned
+    } else {
+        // SAFETY: a handle we returned, which the title has not closed.
+        unsafe { &*handle }
     };
     let Some(port) = queue.ports.get(port as usize) else {
         return false;
@@ -378,7 +434,11 @@ pub fn XTaskQueueTerminate(
     };
     queue.terminated.store(true, Ordering::Release);
     for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
+        let pending: Vec<Task> = {
+            let mut tasks = lock(&port.tasks);
+            port.pending.store(0, Ordering::Release);
+            tasks.drain(..).collect()
+        };
         for task in pending {
             task.run(true);
         }
@@ -404,7 +464,11 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    {
+        let mut monitors = lock(&queue.monitors);
+        monitors.push((id, context as usize, callback as usize));
+        queue.monitor_count.store(monitors.len(), Ordering::Release);
+    }
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -412,7 +476,9 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut monitors = lock(&queue.monitors);
+        monitors.retain(|m| m.0 != token);
+        queue.monitor_count.store(monitors.len(), Ordering::Release);
     }
 }
 
@@ -524,20 +590,29 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    if block.is_null() || call(block).is_some() {
+    if block.is_null() {
         return E_INVALIDARG;
     }
-    let (status, size) = words(block);
-    status.store(E_PENDING as u32 as usize, Ordering::Release);
-    size.store(0, Ordering::Release);
-    let call = Arc::new(Call {
-        provider,
-        context: context as usize,
-        identity: identity as usize,
-        done: Mutex::new(false),
-        finished: Condvar::new(),
-    });
-    lock(&CALLS).insert(block as usize, call.clone());
+    let call = {
+        let mut calls = lock(&CALLS);
+        match calls.entry(block as usize) {
+            std::collections::hash_map::Entry::Occupied(_) => return E_INVALIDARG,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let (status, size) = words(block);
+                status.store(E_PENDING as u32 as usize, Ordering::Release);
+                size.store(0, Ordering::Release);
+                let call = Arc::new(Call {
+                    provider,
+                    context: context as usize,
+                    identity: identity as usize,
+                    done: Mutex::new(false),
+                    finished: Condvar::new(),
+                });
+                slot.insert(call.clone());
+                call
+            }
+        }
+    };
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {

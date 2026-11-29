@@ -110,28 +110,44 @@ pub extern "system" fn XMemVirtualAlloc(
         0 => PAGE_NOACCESS,
         p => p,
     };
-    if !cfg!(test) {
-        if !base.is_null() {
-            if let Some(done) = try_slab_commit(base, size, kind, protect, raw_protect) {
-                return done;
-            }
-        } else if let Some(at) = try_slab_virtual_alloc(size, kind, flags, protect, raw_protect) {
-            tracing::debug!(
-                size,
-                kind = format_args!("{kind:#x}"),
-                flags = format_args!("{flags:#x}"),
-                at = format_args!("{at:p}"),
-                "XMemVirtualAlloc (slab)"
-            );
-            return at;
-        }
-    }
     // A reservation of 64 KiB pages takes physical pages later
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
     // shortcut: committing part of such a reservation later would fail
     // (Grand Theft Auto VI's 23 calls never do); replace that part of the
     // placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    if !cfg!(test) {
+        if !base.is_null() {
+            if let Some(done) = try_slab_commit(base, size, kind, protect, raw_protect) {
+                return done;
+            }
+        } else if !placeholder {
+            if let Some(at) = try_slab_virtual_alloc(size, kind, flags, protect, raw_protect) {
+                tracing::debug!(
+                    size,
+                    kind = format_args!("{kind:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    at = format_args!("{at:p}"),
+                    "XMemVirtualAlloc (slab)"
+                );
+                return at;
+            }
+            if (WATCHED_FROM..=SLAB_64_MAX_BLOCK).contains(&size) {
+                static MISSED_SLAB: AtomicU32 = AtomicU32::new(0);
+                if MISSED_SLAB.load(Ordering::Relaxed) < 5
+                    && MISSED_SLAB.fetch_add(1, Ordering::Relaxed) < 5
+                {
+                    tracing::info!(
+                        size,
+                        kind = format_args!("{kind:#x}"),
+                        flags = format_args!("{flags:#x}"),
+                        raw_protect = format_args!("{raw_protect:#x}"),
+                        "XMemVirtualAlloc bypassed slab"
+                    );
+                }
+            }
+        }
+    }
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
@@ -442,8 +458,11 @@ fn slab_alloc_aligned(
         }
     };
     if recycled {
-        // SAFETY: `addr..addr + aligned_size` is uniquely owned and committed RW.
-        unsafe { std::ptr::write_bytes(addr as *mut u8, 0, aligned_size) };
+        // SAFETY: ensure RW protection is restored if `VirtualProtect` modified sub-pages, then zero.
+        unsafe {
+            let _ = VirtualAlloc(addr as *const c_void, aligned_size, MEM_COMMIT, PAGE_READWRITE);
+            std::ptr::write_bytes(addr as *mut u8, 0, aligned_size);
+        }
         victory_gpu::ask_once_wrote(addr, aligned_size);
     }
     Some((addr, aligned_size))
@@ -469,23 +488,36 @@ fn try_slab_virtual_alloc(
     host_protect: u32,
     raw_protect: u32,
 ) -> Option<*mut c_void> {
-    if size < WATCHED_FROM || host_protect != PAGE_READWRITE {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    if size < WATCHED_FROM {
         return None;
     }
-    let clean_kind = kind & !(PAGES_2M | PAGES_64K_BIT);
-    if clean_kind != (MEM_RESERVE | MEM_COMMIT) {
+    if kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0 {
+        return None;
+    }
+    let clean_kind = kind & !(PAGES_2M | PAGES_64K_BIT | MEM_TOP_DOWN);
+    let reserve_and_commit =
+        (clean_kind | MEM_RESERVE) == (MEM_RESERVE | MEM_COMMIT) && host_protect == PAGE_READWRITE;
+    let reserve_only =
+        clean_kind == MEM_RESERVE && (host_protect == PAGE_NOACCESS || host_protect == PAGE_READWRITE);
+    if !reserve_and_commit && !reserve_only {
         return None;
     }
     let pages_2m = (kind & (PAGES_2M | PAGES_64K_BIT)) == PAGES_2M;
     let align = if pages_2m { 2 * MIB } else { WATCHED_FROM };
     let aligned_size = size.checked_next_multiple_of(align)?;
+    let recorded_protect = if reserve_only && host_protect == PAGE_NOACCESS {
+        PAGE_READWRITE
+    } else {
+        raw_protect
+    };
     if flags & ADDRESS_32BIT == 0 {
         if aligned_size > SLAB_64_MAX_BLOCK {
             return None;
         }
         let (addr, actual) =
             slab_alloc_aligned(&SLABS_64, size, align, GRAPHICS, SLAB_64_SIZE, 2 * MIB)?;
-        victory_gpu::title_memory_protection(addr, actual, raw_protect);
+        victory_gpu::title_memory_protection(addr, actual, recorded_protect);
         Some(addr as *mut c_void)
     } else {
         if pages_2m || aligned_size > SLAB_32_MAX_BLOCK {
@@ -499,7 +531,7 @@ fn try_slab_virtual_alloc(
             SLAB_32_SIZE,
             WATCHED_FROM,
         )?;
-        victory_gpu::title_memory_protection(addr, actual, raw_protect);
+        victory_gpu::title_memory_protection(addr, actual, recorded_protect);
         Some(addr as *mut c_void)
     }
 }
@@ -537,14 +569,28 @@ fn try_slab_commit(
             .next_back()
             .is_some_and(|(&loff, &llen)| size > 0 && off.saturating_add(size) <= loff + llen)
     };
-    let clean_kind = kind & !(PAGES_2M | PAGES_64K_BIT);
-    if !in_live || clean_kind != MEM_COMMIT || host_protect != PAGE_READWRITE {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    const MEM_RESET: u32 = 0x8_0000;
+    const MEM_RESET_UNDO: u32 = 0x100_0000;
+    let clean_kind = kind & !(PAGES_2M | PAGES_64K_BIT | MEM_TOP_DOWN);
+    if in_live && (clean_kind == MEM_RESET || clean_kind == MEM_RESET_UNDO) {
+        return Some(base);
+    }
+    if !in_live || (clean_kind | MEM_RESERVE) != (MEM_RESERVE | MEM_COMMIT) {
         // SAFETY: thread-local Win32 error code.
         unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
         return Some(std::ptr::null_mut());
     }
     let lo = addr & !0xfff;
     let hi = addr.saturating_add(size).next_multiple_of(4096);
+    if host_protect != PAGE_READWRITE {
+        // SAFETY: `[lo, hi)` is inside a live slab sub-allocation.
+        if unsafe { VirtualAlloc(lo as *const c_void, hi - lo, MEM_COMMIT, host_protect) }.is_null()
+        {
+            return Some(std::ptr::null_mut());
+        }
+    }
+    victory_gpu::title_memory_committed(lo, hi - lo);
     victory_gpu::title_memory_protection(lo, hi - lo, raw_protect);
     victory_gpu::ask_once_wrote(lo, hi - lo);
     Some(base)

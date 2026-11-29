@@ -618,23 +618,26 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Drops no-op transitions and merges consecutive/duplicate transitions for the
 /// same `(resource, subresource)` within one `ResourceBarrier` batch when no
 /// aliasing or UAV barrier separates them.
-fn coalesce_barriers(barriers: Vec<Barrier>) -> Vec<Barrier> {
+fn coalesce_barriers_in_place(barriers: &mut [Barrier]) -> usize {
     if barriers.is_empty() {
-        return barriers;
+        return 0;
     }
     if barriers.len() == 1 {
         let b = &barriers[0];
         if b.kind != 0 || (b.second >> 32) as u32 != b.last as u32 {
-            return barriers;
+            return 1;
         }
-        return Vec::new();
+        return 0;
     }
-    let mut out: Vec<Barrier> = Vec::with_capacity(barriers.len());
-    let mut active: Vec<((usize, u32), usize)> = Vec::new();
-    for b in barriers {
+    let mut out_len = 0usize;
+    let mut active_stack = [((0usize, 0u32), 0usize); 16];
+    let mut active_len = 0usize;
+    for i in 0..barriers.len() {
+        let b = barriers[i];
         if b.kind != 0 {
-            active.clear();
-            out.push(b);
+            active_len = 0;
+            barriers[out_len] = b;
+            out_len += 1;
             continue;
         }
         let before = (b.second >> 32) as u32;
@@ -643,29 +646,65 @@ fn coalesce_barriers(barriers: Vec<Barrier>) -> Vec<Barrier> {
             continue;
         }
         let key = (b.first as usize, b.second as u32);
-        if let Some(pos) = active.iter().rposition(|&(k, _)| k == key) {
-            let idx = active[pos].1;
-            let prev = &mut out[idx];
+        let prev_pos = active_stack[..active_len]
+            .iter()
+            .rposition(|&(k, _)| k == key)
+            .map(|p| (Some(p), active_stack[p].1))
+            .or_else(|| {
+                (active_len == active_stack.len())
+                    .then(|| {
+                        barriers[..out_len]
+                            .iter()
+                            .rposition(|p| {
+                                p.kind == 0 && (p.first as usize, p.second as u32) == key
+                            })
+                            .filter(|&idx| !barriers[idx + 1..out_len].iter().any(|p| p.kind != 0))
+                    })?
+                    .map(|idx| (None, idx))
+            });
+        if let Some((pos, idx)) = prev_pos {
+            let prev = &mut barriers[idx];
             let prev_before = (prev.second >> 32) as u32;
             let prev_after = prev.last as u32;
             if prev_after == before {
                 prev.last = u64::from(after);
                 if prev_before == after {
-                    active.swap_remove(pos);
+                    if let Some(p) = pos {
+                        active_len -= 1;
+                        active_stack.swap(p, active_len);
+                    }
                 }
                 continue;
             }
             if prev_before == before && prev_after == after {
                 continue;
             }
-            active[pos].1 = out.len();
-        } else {
-            active.push((key, out.len()));
+            if let Some(p) = pos {
+                active_stack[p].1 = out_len;
+            }
+        } else if active_len < active_stack.len() {
+            active_stack[active_len] = (key, out_len);
+            active_len += 1;
         }
-        out.push(b);
+        barriers[out_len] = b;
+        out_len += 1;
     }
-    out.retain(|b| b.kind != 0 || (b.second >> 32) as u32 != b.last as u32);
-    out
+    let mut kept = 0usize;
+    for i in 0..out_len {
+        let b = barriers[i];
+        if b.kind != 0 || (b.second >> 32) as u32 != b.last as u32 {
+            barriers[kept] = b;
+            kept += 1;
+        }
+    }
+    kept
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn coalesce_barriers(mut barriers: Vec<Barrier>) -> Vec<Barrier> {
+    let len = coalesce_barriers_in_place(&mut barriers);
+    barriers.truncate(len);
+    barriers
 }
 
 pub(crate) static UAV_BARRIERS: [std::sync::atomic::AtomicU64; 2] =
@@ -680,33 +719,69 @@ pub(crate) fn uav_elide() -> bool {
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if !barriers.is_null() && count > 0 {
-        with_state(this, |list, state| {
-            list.flush_barriers();
+        with_state_held(this, |list, state| {
             // SAFETY: the title passes `count` barriers.
             let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-            let mut host: Vec<Barrier> = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b))
-                .collect();
+            let mut stack_host = [UAV_BARRIER; 16];
+            let mut heap_host: Vec<Barrier> = Vec::new();
+            let mut host_len = 0usize;
+            let mut push_host = |b: Barrier| {
+                if heap_host.is_empty() && host_len < stack_host.len() {
+                    stack_host[host_len] = b;
+                    host_len += 1;
+                } else {
+                    if heap_host.is_empty() {
+                        heap_host.reserve(barriers.len() + 1);
+                        heap_host.extend_from_slice(&stack_host[..host_len]);
+                    }
+                    heap_host.push(b);
+                }
+            };
             // Buffers have host copies, not resources the barrier can name:
             // a barrier on one waits for shader writes when UAV state may be dirty.
             let elide = uav_elide();
-            let buf_uav = barriers.iter().any(|b| {
-                b.kind != 1
+            let mut buf_uav = false;
+            let mut null_uav = false;
+            let mut has_tex_uav = false;
+            for b in barriers {
+                if b.kind == 2 && b.first.is_null() {
+                    null_uav = true;
+                    push_host(*b);
+                    continue;
+                }
+                if let Some(hb) = host_barrier(list, b) {
+                    if hb.kind == 2 && !hb.first.is_null() {
+                        has_tex_uav = true;
+                    }
+                    push_host(hb);
+                    continue;
+                }
+                if !buf_uav
+                    && b.kind != 1
                     && !b.first.is_null()
                     && (!elide
                         || b.kind == 2
                         || (b.kind == 0 && ((b.second >> 32) as u32 & 0x8) != 0))
                     && crate::resource::buffer_bytes(b.first).is_some()
-            });
-            let null_uav = barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
-            if buf_uav {
-                host.push(UAV_BARRIER);
+                {
+                    buf_uav = true;
+                }
             }
-            let mut host = coalesce_barriers(host);
-            let has_uav = host.iter().any(|b| b.kind == 2);
+            if buf_uav {
+                push_host(UAV_BARRIER);
+            }
+            let mut coalesced_len = if heap_host.is_empty() {
+                coalesce_barriers_in_place(&mut stack_host[..host_len])
+            } else {
+                coalesce_barriers_in_place(&mut heap_host)
+            };
+            let slice = if heap_host.is_empty() {
+                &mut stack_host[..coalesced_len]
+            } else {
+                &mut heap_host[..coalesced_len]
+            };
+            let has_uav = buf_uav || null_uav || has_tex_uav || slice.iter().any(|b| b.kind == 2);
             if has_uav {
-                let has_tex_uav = host.iter().any(|b| b.kind == 2 && !b.first.is_null());
                 let has_global_uav = buf_uav || null_uav;
                 list.close_runs_on_sync(has_global_uav);
                 state.synced();
@@ -717,36 +792,47 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 } else {
                     list.take_uav_dirty_tex_only()
                 };
+                let mut out = 0usize;
+                let mut seen_global = false;
+                for i in 0..coalesced_len {
+                    let b = slice[i];
+                    let keep = if b.kind != 2 {
+                        true
+                    } else if !dirty {
+                        false
+                    } else if has_global_uav {
+                        if b.first.is_null() && !seen_global {
+                            seen_global = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if keep {
+                        slice[out] = b;
+                        out += 1;
+                    }
+                }
+                coalesced_len = out;
                 if !dirty {
-                    host.retain(|b| b.kind != 2);
                     UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    let mut seen_global = false;
-                    host.retain(|b| {
-                        if b.kind != 2 {
-                            return true;
-                        }
-                        if has_global_uav {
-                            if b.first.is_null() && !seen_global {
-                                seen_global = true;
-                                return true;
-                            }
-                            return false;
-                        }
-                        true
-                    });
                     UAV_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            if !host.is_empty() {
+            if coalesced_len > 0 {
+                list.title_call();
+                list.flush_barriers();
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
                 const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
                 // SAFETY: the same layout; borrowed resource pointers, never
                 // released through this slice.
                 let host = unsafe {
                     std::slice::from_raw_parts(
-                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                        host.len(),
+                        slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        coalesced_len,
                     )
                 };
                 // SAFETY: an open list and live resources.
@@ -2187,7 +2273,11 @@ extern "system" fn execute_indirect(
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let counter = if count.is_null() {
+        None
+    } else {
+        crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+    };
     let mut ran = false;
     #[cfg(windows)]
     if indirect_on()

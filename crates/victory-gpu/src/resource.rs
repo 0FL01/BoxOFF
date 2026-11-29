@@ -870,8 +870,70 @@ pub(crate) struct HostTexture {
 /// Grand Theft Auto VI writes its HDR images as 32-bit integers and reads
 /// them as shared-exponent colors.
 #[cfg(windows)]
-static TARGETS: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[derive(Default, Clone, Copy)]
+struct BuildFastHasher;
+
+#[cfg(windows)]
+struct FastHasher(u64);
+
+#[cfg(windows)]
+impl std::hash::BuildHasher for BuildFastHasher {
+    type Hasher = FastHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0x517c_c1b7_2722_0a95)
+    }
+}
+
+#[cfg(windows)]
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^ (h >> 27)
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, rest) = bytes.split_at(8);
+            self.write_u64(u64::from_ne_bytes(head.try_into().unwrap()));
+            bytes = rest;
+        }
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+#[cfg(windows)]
+static TARGETS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<u64, Vec<usize>, BuildFastHasher>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(std::collections::HashMap::with_hasher(BuildFastHasher))
+});
 
 /// Shared-exponent colors (R9G9B9E5), which 32-bit textures that shaders
 /// write may be read as.
@@ -881,7 +943,7 @@ pub(crate) const SHARED_EXPONENT: u32 = 67;
 /// last written of several.
 #[cfg(windows)]
 fn target_at(address: u64, d: &ResourceDesc) -> Option<This> {
-    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS.read().unwrap_or_else(|e| e.into_inner());
     targets
         .get(&address)?
         .iter()
@@ -904,7 +966,7 @@ fn target_at(address: u64, d: &ResourceDesc) -> Option<This> {
 /// Every texture the host GPU writes, by title address (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn targets_text() -> String {
-    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS.read().unwrap_or_else(|e| e.into_inner());
     let mut text = String::new();
     for (at, list) in targets.iter() {
         for &r in list {
@@ -1254,6 +1316,7 @@ fn host_texture(
     Option<crate::texpool::Slot>,
     u32,
     bool,
+    Option<u64>,
 )> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -1341,8 +1404,8 @@ fn host_texture(
         d.flags,
         crate::host::texture_state(state),
     ) as i32);
-    if let Some((texture, slot)) = crate::texpool::place(&host.device, &desc, first) {
-        return Some((texture, Some(slot), skip, false));
+    if let Some((texture, slot, bytes)) = crate::texpool::place(&host.device, &desc, first) {
+        return Some((texture, Some(slot), skip, false, Some(bytes)));
     }
     if (39..=43).contains(&d.format)
         && d.flags & UNORDERED != 0
@@ -1355,7 +1418,7 @@ fn host_texture(
                 .map(|v| std::ptr::from_ref(v).cast()),
         )
     {
-        return Some((texture, None, skip, true));
+        return Some((texture, None, skip, true, None));
     }
     let mut made = create(&d, &mut texture);
     // Not every host GPU offers every use of every format (NVIDIA: no
@@ -1389,7 +1452,7 @@ fn host_texture(
             )
         });
     }
-    texture.map(|t| (t, None, skip, false))
+    texture.map(|t| (t, None, skip, false, None))
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -1464,7 +1527,7 @@ fn hand_out_resource(
         heap_flags,
         backing,
         #[cfg(windows)]
-        host: host.map(|(texture, slot, skip, common)| {
+        host: host.map(|(texture, slot, skip, common, placed_bytes)| {
             // SAFETY: live D3D12 texture resource.
             let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
             let state = if common {
@@ -1472,7 +1535,7 @@ fn hand_out_resource(
             } else {
                 crate::host::legal_for(flags, crate::host::texture_state(state))
             };
-            let bytes = allocation_bytes(&texture);
+            let bytes = placed_bytes.unwrap_or_else(|| allocation_bytes(&texture));
             crate::memstat::add(&crate::memstat::HOST_TEXTURES, bytes);
             crate::memstat::add(&crate::memstat::HOST_TEXTURE_COUNT, 1);
             #[cfg(feature = "diagnostics")]
@@ -1497,7 +1560,7 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if desc.flags & 5 != 0 && resource.host.is_some() {
             let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-            let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut targets = TARGETS.write().unwrap_or_else(|e| e.into_inner());
             targets.entry(resource.data() as u64).or_default().push(at);
         }
     }
@@ -1511,7 +1574,7 @@ impl Drop for Resource {
             let at = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(at);
             if self.desc.flags & 5 != 0 && self.host.is_some() {
-                let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS.write().unwrap_or_else(|e| e.into_inner());
                 let start = self.data() as u64;
                 if let Some(list) = targets.get_mut(&start) {
                     list.retain(|&r| r != at);
@@ -1539,11 +1602,14 @@ impl Drop for Resource {
                 );
             }
         }
+        let had_host = self.host.is_some();
         // A running submission may still read the host copy.
         if let Some(host) = self.host.take() {
             crate::host::retire(host);
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if self.desc.dimension != BUFFER && had_host {
+            crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -1717,11 +1783,26 @@ pub(crate) extern "system" fn create_at_address(
 /// footprint ends, made the first time a draw reads one and evicted when
 /// [`crate::watch::title_memory_remapped`] unmaps or remaps the range.
 #[cfg(windows)]
-type PlacedTextureMap = std::collections::BTreeMap<(u64, [u32; 14]), (usize, u64)>;
+struct PlacedEntry {
+    desc: [u32; 14],
+    resource: usize,
+    end: u64,
+}
 
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<PlacedTextureMap> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+struct PlacedRegistry {
+    by_key: std::collections::HashMap<(u64, [u32; 14]), usize, BuildFastHasher>,
+    by_addr: std::collections::BTreeMap<u64, Vec<PlacedEntry>>,
+}
+
+#[cfg(windows)]
+static PLACED_TEXTURES: std::sync::LazyLock<std::sync::RwLock<PlacedRegistry>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::RwLock::new(PlacedRegistry {
+            by_key: std::collections::HashMap::with_hasher(BuildFastHasher),
+            by_addr: std::collections::BTreeMap::new(),
+        })
+    });
 
 /// Incremented whenever [`evict_placed_textures`] removes an entry so
 /// bindless heaps re-check placed texture slots.
@@ -1747,8 +1828,7 @@ impl Drop for HeldTexture {
 /// A reference to `texture` if it is a placed texture alive now.
 #[cfg(windows)]
 pub(crate) fn hold_placed(texture: This) -> Option<HeldTexture> {
-    let _map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let live = PLACED_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let live = PLACED_LIVE.read().unwrap_or_else(|e| e.into_inner());
     live.contains(&(texture as usize)).then(|| {
         object::add_ref(texture);
         HeldTexture(texture)
@@ -1758,21 +1838,24 @@ pub(crate) fn hold_placed(texture: This) -> Option<HeldTexture> {
 /// The placed textures alive now, and the longest there was. Locked after
 /// [`PLACED_TEXTURES`], changed with it.
 #[cfg(windows)]
-static PLACED_LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
-    std::sync::LazyLock::new(Default::default);
+static PLACED_LIVE: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<usize, BuildFastHasher>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(std::collections::HashSet::with_hasher(BuildFastHasher))
+});
 #[cfg(windows)]
 static PLACED_LONGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The placed textures alive now (resource objects).
 #[cfg(windows)]
 pub(crate) fn placed_live() -> std::collections::HashSet<usize> {
-    let mut live: std::collections::HashSet<usize> = PLACED_TEXTURES
-        .lock()
+    let mut live: std::collections::HashSet<usize> = PLACED_LIVE
+        .read()
         .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .map(|&(r, _)| r)
+        .iter()
+        .copied()
         .collect();
-    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS.read().unwrap_or_else(|e| e.into_inner());
     live.extend(targets.values().flatten());
     live
 }
@@ -1799,8 +1882,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14], largest: u32) -> Option
         return Some(target);
     }
     {
-        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(r, _)) = map.get(&(address, *desc)) {
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.by_key.get(&(address, *desc)) {
             return Some(r as This);
         }
     }
@@ -1834,16 +1917,27 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14], largest: u32) -> Option
         resource_release(out);
         return None;
     }
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(r, _)) = map.get(&(address, *desc)) {
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&r) = map.by_key.get(&(address, *desc)) {
         drop(map);
         resource_release(out);
         return Some(r as This);
     }
-    PLACED_LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(out as usize);
+    PLACED_LIVE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(out as usize);
     PLACED_LONGEST.fetch_max(end - address, std::sync::atomic::Ordering::AcqRel);
-    map.insert((address, *desc), (out as usize, end));
-    crate::memstat::PLACED_COUNT.store(map.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    map.by_key.insert((address, *desc), out as usize);
+    map.by_addr.entry(address).or_default().push(PlacedEntry {
+        desc: *desc,
+        resource: out as usize,
+        end,
+    });
+    crate::memstat::PLACED_COUNT.store(
+        map.by_key.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Some(out)
 }
 
@@ -1901,12 +1995,14 @@ pub(crate) fn textures_rewritten(start: u64, end: u64) {
         return;
     }
     let found: Vec<usize> = {
-        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let longest = PLACED_LONGEST.load(std::sync::atomic::Ordering::Acquire);
-        let from = (start.saturating_sub(longest), [0u32; 14]);
-        map.range(from..(end, [0u32; 14]))
-            .filter(|(_, (_, tex_end))| *tex_end > start)
-            .map(|(_, &(r, _))| r)
+        let from = start.saturating_sub(longest);
+        map.by_addr
+            .range(from..end)
+            .flat_map(|(_, entries)| entries.iter())
+            .filter(|entry| entry.end > start)
+            .map(|entry| entry.resource)
             .collect()
     };
     if found.is_empty() {
@@ -1932,20 +2028,39 @@ pub(crate) fn evict_placed_textures(start: u64, end: u64) {
     }
     let mut evicted = Vec::new();
     {
-        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let longest = PLACED_LONGEST.load(std::sync::atomic::Ordering::Acquire);
-        let from = (start.saturating_sub(longest), [0u32; 14]);
-        let over: Vec<_> = map
-            .range(from..(end, [0u32; 14]))
-            .filter(|(_, (_, tex_end))| *tex_end > start)
-            .map(|(k, _)| *k)
-            .collect();
-        let mut live = PLACED_LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        for key in over {
-            if let Some((res, _)) = map.remove(&key) {
-                live.remove(&res);
-                evicted.push(res);
+        let from = start.saturating_sub(longest);
+        let addrs: Vec<u64> = map.by_addr.range(from..end).map(|(&a, _)| a).collect();
+        let mut removed = Vec::new();
+        for addr in addrs {
+            if let Some(entries) = map.by_addr.get_mut(&addr) {
+                let mut i = 0;
+                while i < entries.len() {
+                    if entries[i].end > start {
+                        let e = entries.swap_remove(i);
+                        removed.push(((addr, e.desc), e.resource));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if entries.is_empty() {
+                    map.by_addr.remove(&addr);
+                }
             }
+        }
+        if !removed.is_empty() {
+            let mut live = PLACED_LIVE.write().unwrap_or_else(|e| e.into_inner());
+            for (key, res) in removed {
+                if map.by_key.remove(&key).is_some() {
+                    live.remove(&res);
+                    evicted.push(res);
+                }
+            }
+            crate::memstat::PLACED_COUNT.store(
+                map.by_key.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
     EVICTED.fetch_add(evicted.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1960,8 +2075,9 @@ pub(crate) fn evict_placed_textures(start: u64, end: u64) {
 #[cfg(all(test, windows))]
 pub(crate) fn has_placed_texture(address: u64, desc: &[u32; 14]) -> bool {
     PLACED_TEXTURES
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
+        .by_key
         .contains_key(&(address, *desc))
 }
 
@@ -3011,8 +3127,9 @@ mod tests {
         assert!(texture_at(0x5_0000, &bad_words, 0).is_none());
         assert!(texture_at(0x5_0000, &bad_words, 0).is_none());
         assert!(!PLACED_TEXTURES
-            .lock()
+            .read()
             .unwrap()
+            .by_key
             .contains_key(&(0x5_0000, bad_words)));
     }
 

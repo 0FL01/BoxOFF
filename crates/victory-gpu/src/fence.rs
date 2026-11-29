@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -33,6 +33,7 @@ struct Fence {
     /// Highest value whose `Op::Signal` has already queued onto `host.queue`
     /// under `VICTORY_RELAY` (must stay last to preserve `gpu_address` layout).
     queued: AtomicU64,
+    has_waiters: AtomicBool,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -54,6 +55,7 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         queued: AtomicU64::new(initial),
+        has_waiters: AtomicBool::new(false),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -96,6 +98,7 @@ static WAITED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static WAITED_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static NULL_WAIT_LOCK: Mutex<()> = Mutex::new(());
 static NULL_WAIT_CV: std::sync::Condvar = std::sync::Condvar::new();
+static NULL_WAITERS: AtomicUsize = AtomicUsize::new(0);
 fn waited() -> std::sync::MutexGuard<'static, Vec<usize>> {
     WAITED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -103,7 +106,12 @@ fn waited() -> std::sync::MutexGuard<'static, Vec<usize>> {
 /// Sets the events of fences whose value was written in memory (by a list's
 /// bottom-of-pipe write, say).
 pub(crate) fn wake() {
-    NULL_WAIT_CV.notify_all();
+    if NULL_WAITERS.load(Ordering::SeqCst) > 0 {
+        {
+            let _guard = NULL_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        NULL_WAIT_CV.notify_all();
+    }
     if !WAITED_NONEMPTY.load(Ordering::Acquire) {
         return;
     }
@@ -113,7 +121,11 @@ pub(crate) fn wake() {
         let fence = unsafe { &*(f as *const Fence) };
         let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
         fence.set_reached(&mut waiters);
-        !waiters.is_empty()
+        let non_empty = !waiters.is_empty();
+        if !non_empty {
+            fence.has_waiters.store(false, Ordering::Release);
+        }
+        non_empty
     });
     WAITED_NONEMPTY.store(!all.is_empty(), Ordering::Release);
 }
@@ -187,7 +199,15 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             }
             std::hint::spin_loop();
         }
-        while fence.value.load(Ordering::Acquire) < value {
+        struct NullWaitGuard;
+        impl Drop for NullWaitGuard {
+            fn drop(&mut self) {
+                NULL_WAITERS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _null_wait = NullWaitGuard;
+        NULL_WAITERS.fetch_add(1, Ordering::SeqCst);
+        while fence.value.load(Ordering::SeqCst) < value {
             if !crate::timeline::active() {
                 // It may just have run.
                 if fence.value.load(Ordering::Acquire) >= value {
@@ -197,11 +217,15 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 return E_NOTIMPL;
             }
             let guard = NULL_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if fence.value.load(Ordering::SeqCst) >= value {
+                break;
+            }
             let _ = NULL_WAIT_CV.wait_timeout(guard, std::time::Duration::from_micros(500));
         }
         return S_OK;
     }
     waiters.push((value, event as usize));
+    fence.has_waiters.store(true, Ordering::SeqCst);
     drop(waiters);
     let mut all = waited();
     let at = &raw const *fence as usize;
@@ -211,19 +235,32 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     WAITED_NONEMPTY.store(true, Ordering::Release);
     drop(all);
     // The value may have been written since (nothing locks memory writes).
-    if fence.value.load(Ordering::Acquire) >= value {
+    if fence.value.load(Ordering::SeqCst) >= value {
         let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
         fence.set_reached(&mut waiters);
+        if waiters.is_empty() {
+            fence.has_waiters.store(false, Ordering::Release);
+        }
     }
     S_OK
 }
 fn set(this: This, value: u64) {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.queued.fetch_max(value, Ordering::Release);
-    fence.value.store(value, Ordering::Release);
-    fence.set_reached(&mut waiters);
-    NULL_WAIT_CV.notify_all();
+    fence.value.store(value, Ordering::SeqCst);
+    if fence.has_waiters.load(Ordering::SeqCst) {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        fence.set_reached(&mut waiters);
+        if waiters.is_empty() {
+            fence.has_waiters.store(false, Ordering::Release);
+        }
+    }
+    if NULL_WAITERS.load(Ordering::SeqCst) > 0 {
+        {
+            let _guard = NULL_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        NULL_WAIT_CV.notify_all();
+    }
 }
 /// The CPU's signal: queues may wait for it.
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
