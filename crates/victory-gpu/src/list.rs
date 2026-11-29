@@ -665,7 +665,7 @@ fn coalesce_barriers(barriers: Vec<Barrier>) -> Vec<Barrier> {
 pub(crate) static UAV_BARRIERS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn uav_elide() -> bool {
+pub(crate) fn uav_elide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_ELIDE").is_none_or(|v| v != "0"))
 }
@@ -2300,11 +2300,25 @@ fn enhanced_groups_need_uav(count: u32, groups: *const u8) -> (bool, bool) {
                 }
             }
             1 => {
-                if num == 1 {
-                    // SAFETY: single `D3D12_TEXTURE_BARRIER` entry; `AccessBefore` at +8.
-                    let access_before = unsafe { ptr.add(8).cast::<u32>().read_unaligned() };
-                    if access_before == 0 || (access_before & ACCESS_UAV_MASK) != 0 {
-                        needs_uav = true;
+                use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_BARRIER;
+                const STRIDE: usize = size_of::<D3D12_TEXTURE_BARRIER>();
+                let stride_ok = if num == 1 {
+                    true
+                } else {
+                    // Verify entry 1's `pResource` (+24) resolves to a live title resource.
+                    // SAFETY: `num >= 2`; reads `pResource` candidate at `ptr + STRIDE + 24`.
+                    let res1 = unsafe { ptr.add(STRIDE + 24).cast::<This>().read_unaligned() };
+                    !res1.is_null() && crate::resource::host_resource(res1).is_some()
+                };
+                if stride_ok {
+                    for i in 0..num as usize {
+                        // SAFETY: `num` `D3D12_TEXTURE_BARRIER` entries; `AccessBefore` at +8.
+                        let access_before =
+                            unsafe { ptr.add(i * STRIDE + 8).cast::<u32>().read_unaligned() };
+                        if access_before == 0 || (access_before & ACCESS_UAV_MASK) != 0 {
+                            needs_uav = true;
+                            break;
+                        }
                     }
                 } else {
                     needs_uav = true;

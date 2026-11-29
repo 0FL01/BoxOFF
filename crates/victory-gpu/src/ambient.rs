@@ -835,6 +835,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    let _ = list.take_uav_dirty();
     true
 }
 

@@ -1657,7 +1657,6 @@ impl State {
     /// `USE_THREAD_DIMENSIONS`).
     // shortcut: y and z stay groups; such dispatches are one-dimensional.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        list.gather_close();
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1740,11 +1739,11 @@ impl State {
                 at += MAX_GROUPS;
             }
         }
-        list.count_direct_dispatch();
+        list.count_direct_dispatch(p.writes_memory);
         list.count_work();
         if p.writes_memory {
             list.mark_uav_dirty();
-            list.gather_close();
+            list.gather_stop_prelude();
             self.buffers_written();
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);

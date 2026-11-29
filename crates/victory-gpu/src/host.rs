@@ -4437,12 +4437,14 @@ impl HostList {
         self.gather_close();
     }
 
-    /// Counts a plain (direct) title dispatch: it ends the dispatches' run
-    /// of clamped records unless `VICTORY_DISPATCH_RUNS=2`.
-    pub(crate) fn count_direct_dispatch(&self) {
-        self.count_dispatch();
-        if crate::indirect::dispatch_runs_mode() != 2 {
-            self.dispatch_runs_close();
+    /// Counts a plain (direct) title dispatch: if it may write memory, it ends
+    /// the dispatches' run of clamped records unless `VICTORY_DISPATCH_RUNS=2`.
+    pub(crate) fn count_direct_dispatch(&self, writes_memory: bool) {
+        if writes_memory {
+            self.count_dispatch();
+            if crate::indirect::dispatch_runs_mode() != 2 {
+                self.dispatch_runs_close();
+            }
         }
     }
 
@@ -4527,7 +4529,11 @@ impl HostList {
             D3D12_RESOURCE_STATE_COMMON
         };
         self.flush_indirect();
-        if !crate::indirect::record_run(&self.list, &set, before, budget) {
+        let emit_uav = !crate::list::uav_elide() || self.take_uav_dirty();
+        if !crate::indirect::record_run(&self.list, &set, before, budget, emit_uav) {
+            if emit_uav {
+                self.mark_uav_dirty();
+            }
             gather.run_spare.push((set.into_scratch(), readable));
             return None;
         }

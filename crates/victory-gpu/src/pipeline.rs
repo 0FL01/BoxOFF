@@ -373,7 +373,10 @@ fn writes_memory(program: &victory_shader::NativeProgram) -> bool {
             | Encoding::Mimg
             | Encoding::Flat
             | Encoding::Global => name.is_none_or(stores),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            Encoding::Sop1 => name.is_none_or(|n| {
+                n == "s_setpc_b64"
+                    || (n == "s_swappc_b64" && program.stage != victory_shader::HwStage::Vs)
+            }),
             _ => false,
         }
     })

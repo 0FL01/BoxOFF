@@ -313,9 +313,13 @@ fn clamp_into(
     spec: (u32, u32, u32),
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec);
+    let emit_uav = !crate::list::uav_elide() || list.take_uav_dirty();
+    let recorded =
+        record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, emit_uav);
     if recorded {
         list.indirect_readable(dst);
+    } else if emit_uav {
+        list.mark_uav_dirty();
     }
     recorded
 }
@@ -330,7 +334,16 @@ fn record_clamp(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> bool {
-    record_clamp_as(c, l, (dst, D3D12_RESOURCE_STATE_COMMON), budget, src, count, spec)
+    record_clamp_as(
+        c,
+        l,
+        (dst, D3D12_RESOURCE_STATE_COMMON),
+        budget,
+        src,
+        count,
+        spec,
+        true,
+    )
 }
 
 fn record_clamp_as(
@@ -341,6 +354,7 @@ fn record_clamp_as(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
+    emit_uav: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -391,11 +405,18 @@ fn record_clamp_as(
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
     // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`.
     unsafe {
-        // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        if emit_uav {
+            l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            l.ResourceBarrier(&[transition(
+                dst,
+                before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -740,6 +761,7 @@ pub(crate) fn record_run(
     set: &GatherSet,
     before: D3D12_RESOURCE_STATES,
     budget: u64,
+    emit_uav: bool,
 ) -> bool {
     let Some(c) = clamp() else {
         return false;
@@ -752,6 +774,7 @@ pub(crate) fn record_run(
         &set.src,
         set.table_gpu,
         (set.kind, set.stride, RUN_MOST),
+        emit_uav,
     )
 }
 
@@ -835,6 +858,7 @@ fn record_gather_as(
     src: &ID3D12Resource,
     table_gpu: u64,
     (kind, stride, records): (u32, u32, u32),
+    emit_uav: bool,
 ) -> bool {
     // SAFETY: live D3D12 buffer resources.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
@@ -848,10 +872,6 @@ fn record_gather_as(
         return false;
     }
     let constants = [kind, stride, records, 0u32, 4u32, 0u32];
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -860,7 +880,18 @@ fn record_gather_as(
     // SAFETY: an open list; our root signature and pipeline; live source,
     // table, scratch destination and budget buffers.
     unsafe {
-        l.ResourceBarrier(&first);
+        if emit_uav {
+            l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            l.ResourceBarrier(&[transition(
+                dst,
+                before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -1695,6 +1726,7 @@ void main() {
             &src_buf,
             table_gpu,
             (KIND_MESH, STRIDE, records.len() as u32),
+            true,
         ));
         // SAFETY: an open list; the scratch buffer, left in INDIRECT_ARGUMENT, is
         // transitioned for readback verification.

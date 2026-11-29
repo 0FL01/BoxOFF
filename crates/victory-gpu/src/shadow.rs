@@ -3789,7 +3789,7 @@ fn vram_tiles_limit_mb() -> u64 {
         std::env::var("VICTORY_VRAM_TILES_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(3328)
+            .unwrap_or(2816)
     })
 }
 
@@ -3806,7 +3806,7 @@ fn alloc_tile_heap(vram: bool) -> Option<(windows::Win32::Graphics::Direct3D12::
     let size = u64::from(POOL_TILES) * PAGE as u64;
     if vram {
         if let Some([local, _]) = crate::host::video_memory()
-            && local.0.saturating_add(768 << 20) > local.1
+            && local.0.saturating_add(1280 << 20) > local.1
         {
             return None;
         }
