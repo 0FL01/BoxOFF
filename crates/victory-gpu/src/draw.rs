@@ -491,8 +491,8 @@ fn dispatch_fits(x: u32, y: u32, z: u32) -> bool {
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
-fn dropped(pipeline: usize) {
-    crate::pipeline::note_drop(pipeline as This);
+fn dropped(pipeline: usize, formats: &crate::pipeline::host::TargetFormats) {
+    crate::pipeline::note_drop(pipeline as This, Some(formats));
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
@@ -2334,7 +2334,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, None);
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -2344,7 +2344,7 @@ impl State {
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, None);
             #[cfg(feature = "diagnostics")]
             self.note_dropped(x, y, z);
             return;
@@ -2578,7 +2578,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             list.missed_draw();
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, &self.target_formats);
         }
     }
 
@@ -3588,7 +3588,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             list.missed_draw();
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, &self.target_formats);
         }
     }
 
@@ -3688,7 +3688,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             list.missed_draw();
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, &self.target_formats);
         }
     }
 }
@@ -3876,7 +3876,7 @@ impl State {
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, None);
             return false;
         }
         const DRAW: u32 = 0;
@@ -3894,7 +3894,7 @@ impl State {
         };
         let Some(p) = p_opt else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, (kind != DISPATCH).then_some(&self.target_formats));
             return false;
         };
         let matches_kind = match kind {

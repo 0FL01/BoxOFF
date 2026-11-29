@@ -8898,7 +8898,8 @@ impl Meter {
             [0, 1].map(|i| BINDLESS_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         // Outside the submissions: in none of the times above.
-        let waited = crate::pipeline::take_waited_ms() / frames;
+        let waited_parts = crate::pipeline::take_waited_ms().map(|ms| ms / frames);
+        let waited: f64 = waited_parts.iter().sum();
         let indirect = crate::list::take_indirect() as f64 / frames;
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
@@ -9040,6 +9041,13 @@ impl Meter {
                     );
                 }
                 crate::indirect::merge::line(beside_frames);
+                let mut classes = std::collections::BTreeMap::<&str, u64>::new();
+                for (why, n) in &drops {
+                    *classes.entry(why.split_whitespace().next().unwrap_or("unknown")).or_default() += n;
+                }
+                tracing::info!(?classes, "pipeline drop classes before per-pipeline log truncation");
+                let [graphics_ms, screen_ms, compute_ms] = waited_parts;
+                tracing::info!(graphics_ms, screen_ms, compute_ms, "pipeline waits ms/frame by kind (existing budgets)");
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",

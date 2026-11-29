@@ -196,8 +196,9 @@ fn stuck(p: &Pending) -> bool {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None if stuck(p) => Some(format!("stuck {:?}", p.shaders)),
-        None => Some("being made".into()),
+        None if p.lost.load(Ordering::Relaxed) => Some(format!("compiler-worker-lost {:?}", p.shaders)),
+        None if stuck(p) => Some(format!("compiler-stuck {:?}", p.shaders)),
+        None => Some(format!("pending-compilation {:?}", p.shaders)),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -206,12 +207,35 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
+                format!("pipeline-creation-failed {:?}", p.shaders)
             } else {
-                failed.join(" + ")
+                format!("unsupported-translation {}", failed.join(" + "))
             })
         }
     }
+}
+
+/// Diagnose the same format variant the draw requested, without queueing it
+/// again or spending another wait budget just to obtain its drop reason.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn missing_for(p: &Pending, bound: Option<&TargetFormats>) -> Option<String> {
+    if let Some(bound) = bound
+        && variants_on() && p.graphics.is_some() && p.formats != *bound
+        && super::host::formats_differ(&p.formats, bound)
+    {
+        let formats = super::host::formats_for(&p.formats, bound);
+        let mut at = p;
+        for _ in 0..64 {
+            let Some(next) = at.variant.get() else {
+                return Some("pending-compilation unqueued format variant".into());
+            };
+            if next.formats == formats {
+                return missing(next);
+            }
+            at = next;
+        }
+    }
+    missing(p)
 }
 
 impl Pending {
@@ -455,9 +479,9 @@ static WAITS: [Waits; 3] = [Waits::new(), Waits::new(), Waits::new()];
 /// Milliseconds in which a recording thread waited for a pipeline since the
 /// last call (for the frame line): time the title's frame stood still that
 /// no submission's time holds, as the waits are outside the submissions.
-pub(crate) fn take_waited_ms() -> f64 {
+pub(crate) fn take_waited_ms() -> [f64; 3] {
     let now = Instant::now();
-    (WAITS[0].take(now) + WAITS[1].take(now) + WAITS[2].take(now)).as_secs_f64() * 1000.0
+    std::array::from_fn(|i| WAITS[i].take(now).as_secs_f64() * 1000.0)
 }
 
 /// Whether a pipeline is waited for in every frame that draws with it
@@ -662,6 +686,23 @@ mod tests {
         let p = Pending::new(Vec::new(), None);
         p.make_with(|| panic!("pipeline creation panicked"));
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn missing_distinguishes_pending_failure_and_lost_worker() {
+        let pending = Pending::new(Vec::new(), None);
+        assert!(missing(&pending).unwrap().starts_with("pending-compilation "));
+        pending.lost.store(true, Ordering::Relaxed);
+        assert!(missing(&pending).unwrap().starts_with("compiler-worker-lost "));
+        let failed = Pending::new(Vec::new(), None);
+        failed.make_with(|| None);
+        assert!(missing(&failed).unwrap().starts_with("pipeline-creation-failed "));
+        let shader = super::super::shader("compute", b"unsupported test container");
+        shader.translated.set(None).ok().unwrap();
+        let unsupported = Pending::new(vec![shader], None);
+        unsupported.make_with(|| None);
+        assert!(missing(&unsupported).unwrap().starts_with("unsupported-translation "));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
