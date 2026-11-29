@@ -336,3 +336,182 @@ Compared BrayanOfficiel/VIctory-linux `16ebc914fa83`, patches 24/27 and
 - Original RT remains separate: `VICTORY_RAYS`/builder and console intersection
   lowering have their own format/coherency requirements. No pass disabling,
   experimental hardware-RT transplant or xmem stack swap is called a fix here.
+
+## Scene profiling and wineserver-only A/B (P0)
+
+The guarded scene is recognizable but still unplayable. The next user request
+prioritizes measured profiling, then separate geometry/skinning and resource
+pressure investigations; no further ambient tuning is part of this experiment.
+
+`perf` capabilities were explicitly granted by the user (PERFMON, SYS_PTRACE,
+SYSLOG); SELinux stays Enforcing and global kernel limits were not changed.
+The baseline `profile-scene-20261130-003642` ends at its 300 s timeout (124).
+
+| Sample | Direct result |
+|---|---|
+| wineserver only, 35 s | 5,358 CPU-clock samples, 0 lost; `is_valid_view_addr` **55.39%**, `req_unmap_view` **41.56%** of server CPU |
+| game + wineserver, 35 s | 10,474 samples, 0 lost; those two functions **51.32% of all sampled CPU**, request-handler call chains confirm map/unmap |
+| short late memory series, 36 s | game RSS 10,219,948 → 10,257,472 KiB, peak 10,427,184; Linux VMA count 36,987–37,796 and nonmonotonic |
+
+The CPU bottleneck is established; a memory leak is **not** established or
+excluded by that short series. High total RAM/VRAM from the HUD is not the
+process's private footprint, and Linux VMA counts are not Wine view counts.
+The original game-only perf recording timed out while reading the main
+thread's maps; use the later combined recording, which sets
+`--proc-map-timeout 30000 -m 16`. The first automatic server discovery also
+missed it because Wine omits WINEPREFIX from its server environment; matching
+the prefix's device/inode server directory fixes this without sampling another
+prefix. Kernel/user samples and interval fault/counter data remain external.
+
+For the isolated B test, a separate **reflink copy of the installed Proton
+11.0-2e** replaces only `files/bin/wineserver`. A full tree diff before smoke
+checks confirms no other runtime file changed (besides a provenance marker).
+The stock install remains untouched. The existing prefix, DLL overrides,
+matched vkd3d pair, Mesa, Boxon executable, input, lighting and caches remain.
+
+- Official Proton tag `proton-11.0-2e` names Wine submodule
+  `e60892cc2398b0a83c332a2078c7b85e47bdb42b`; **that exact source** is built.
+- Applied the four-server-file view-tree patch from BrayanOfficiel/VIctory-linux
+  `16ebc914fa83e6557b828c0156cf424e01c4206e`, attributed there to ajsem1337 /
+  upstream VIctory issue #340, LGPL-2.1-or-later. Compared CaullenOmdahl's
+  `96eb4b02266c` `wineserver-views-rbtree-r23.patch`: same ordered-view lookup
+  objective, different tree ownership (global process/base vs per-process).
+  Do not stack both patches. The existing zero-size/overflow checks are retained.
+- Proton's generated request headers are regenerated as its build does. `cmd`
+  protocol smoke, Boxon `config`, and the supported loader suite (**31 passed /
+  1 ignored**) work with this client/server pair before any B game launch.
+- Stock server SHA-256:
+  `ae2550cd7c6c675128cffe938764f2f797eb7163ca6ca9bddf0014d7fb984b4b`.
+- View-tree server SHA-256:
+  `2212854d03a67768496bc03c5264c9c85e33e19256c580d2b4a58f2fec067043`.
+- Autoconf/Perl build prerequisites were prepared in external local directories;
+  no system package installation or broader root shell was needed.
+
+The B run `profile-viewtree-20261130-004855` finished at its 300 s timeout (124),
+with profiler/recorder exit 0. Its 45 s combined profile has 13K samples, 0 lost:
+wineserver's CPU share falls **52.76% → 4.21%**; both former map hot spots are
+below 0.5% each. `/proc` confirms the cloned server actually ran. The scene
+advances into a night cutscene and one frame summary reaches 283 ms; it is
+still unplayable and visually imperfect. This is not a controlled same-scene
+FPS ratio: the faster process advances the cinematic and caches evolve.
+The ignored local launcher now selects the clone, retaining an explicit stock
+rollback path. P1/P2 source changes were not in B. The latest instruction forbids
+any further game launch until all justified transfers and offline checks finish.
+
+## Post-P0 correctness/resource transfer batch
+
+Donors are source references, not runtime presets. All changes below precede
+any next game launch; synthetic Proton tests do not execute title code.
+
+| Mechanism | Decision and evidence |
+|---|---|
+| COMPUTE_WAIT | Already present: Wine has a separate 10,000 ms/frame budget and priority lane for compute, including one-shot producer passes. Keep it; no duplicate switch. |
+| TABLE_SLOT_WORDS | Already covered by `heap_slot` (including tables/heap indices/phi) and `set_slot_meta` in the dynamic/listed descriptor paths. Reuse this metadata. |
+| RAW_TYPED_LOADS | Adapted from weaselrock **2e9b3aaeb29b** in `e813381`: opt-in raw-twin d16 integer UAV loads for compute with stores and group barriers. Keep FLOAT/other widths typed. A new D16 format bit avoids conflating R16G16 with equally sized R8G8B8A8. Flag participates in the translation identity. |
+| PUBLISH_SAFE | Adapted from the same donor in `6a9c514`: tag all host textures with the begun-submission generation; stage shared texture SRV/UAV slots until older submissions have finished. Reuse the existing non-shader-visible staging heap, latest-write cancellation and retire ownership. Retry on submission for **all bound heaps**, including table-only shaders. Dynamic/list-owned descriptors stay immediate. Wine default on, Windows default unchanged; explicit `VICTORY_PUBLISH_SAFE=0` disables. No neutral texture or ambient fallback. |
+| Drop/wait diagnostics | `3f8f7ec`: separate pending compilation, unsupported translation, failed PSO creation, intentional RT/hair/user omissions, stuck and lost workers. Diagnose the actual format variant without another queue/wait. Log class totals before per-pipeline truncation and graphics/screen/compute wait time separately. |
+| Oversized staging | Adapt EpicCrash05 **31393ec65975** run-126 retention in `23e884d`, but only where Boxon lacked reuse: scratch upload **>512 KiB**, readback **>4 MiB**. Power-of-two classes through 32 MiB, **64 MiB total free-byte cap**, exact fallback beyond that. Return at reset after the existing fence wait; never share mappings between active lists; use existing retirement if dropped without reset. Do not duplicate SCRATCH_FREE or normal readback chunks. |
+
+### Producer/consumer boundary
+
+Both direct and indirect compute go through pipeline readiness before dispatch;
+a pending/failed producer can otherwise be omitted while later consumers and
+title queue signals still proceed. More waiting only helps **pending** work:
+the 35 observed SGPR-address translation failures cannot become ready by waiting,
+and are not all relabelled intentional RT omissions. Existing UAV/group barriers
+still order dispatched work. The raw d16 regression exchanges data across the
+halves of a 64-thread group after a group barrier, through dynamic table slots,
+for UINT/SINT/FLOAT, with raw mode both on and off. All six cases pass under
+Proton (two tests). This is evidence for that producer/consumer mechanism, not
+proof that every live skinning dependency is now correct. The new drop classes
+and wait counters need a later bounded scene observation.
+
+### Memory pressure, not a leak verdict
+
+The completed P0 B log already contains 55 resource samples over about 288 s:
+
+| Metric | Peak | Last sample |
+|---|---:|---:|
+| Host textures | 9,308 MiB / 82,429 objects* | 6,724 MiB / 48,524 |
+| Upload buffers | 2,031 MiB | 1,295 MiB |
+| Texture staging | 379 MiB | 261 MiB |
+| Readback buffers | 16 MiB | 16 MiB |
+| Command lists | 657 | 657 |
+| Driver local usage | 11,927 MiB | 11,083 / 12,081 MiB budget |
+| Driver system usage | 5,074 MiB | 4,994 MiB |
+| Buffer copies / tile heaps | 3,772 / 4,288 MiB | 3,772 / 4,288 MiB |
+
+\* Byte/count maxima are separate samples, not one simultaneous snapshot.
+Texture and upload totals fall materially; memory pressure and tile-heap
+retention are real, but this is **not proof of an unreleased-object leak**.
+The old short RSS/VMA series likewise cannot settle a long-session leak.
+New cumulative buffer create/free counters distinguish churn from live bytes;
+the resource log also includes outstanding/finished submissions, in-flight and
+retired-object backlogs, oversized-pool reuse/free bytes and held/shown texture
+publication. The external sampler now collects PSS/SwapPss, host memory pressure,
+global VRAM/GTT and deduplicated process DRM fdinfo where exported. It is prepared
+and smoke-checked without a game, not yet a post-transfer memory measurement.
+
+Source-guided decisions for the remaining donor mechanisms:
+
+- **Residency:** EpicCrash05's `residency.rs` controls speculative texture
+  admission from **host RAM/commit**, not VRAM residency. It relies on that fork's
+  prefetch queue retry and pressure-driven pool trimming. No observed allocation
+  refusal/critical available-commit series here justifies delaying additional
+  textures during correctness bring-up. Do not transplant its thresholds or
+  bypass Boxon's existing texture retry path. Revisit only with correlated
+  available-commit/staging/backlog evidence.
+- **Texture budgets/placed memory:** already have 50 ms DXGI budget sampling,
+  streamed-texture mip caps, texpool shared texture/staging slabs, eviction on
+  title-memory invalidation and frame/submission-based retirement. Card buffers
+  already reject new placement above 88% of local budget and have an explicit
+  total cap. No new xmem/placed layer or blanket texture-quality preset.
+- **ASK_QUIET:** Legendary **778f49bef290**, `watch.rs`, explicitly permits a
+  CPU write after the first query of a frame to remain invisible to a later
+  submission until the next frame. Reject for this correctness-first baseline;
+  do not trade fresh one-shot skinning/geometry input for fewer memory queries.
+  Boxon's existing ASK_ONCE remains submission-scoped and `ask_once_wrote`
+  journals its own mid-submission writes. Donor FPS numbers are not ours.
+- **Command allocators/lazy lists:** new HostLists eagerly create their main
+  and prelude allocators; reset reuses them, it does not create allocators every
+  frame. The B count grows 626→657, unlike a per-frame unbounded list leak.
+  No measured allocator-creation hot path supports adding a second lazy-list
+  lifecycle now. The confirmed oversized upload/readback allocation hole is
+  covered separately above.
+- **CARD_STEPS_LEARN:** applies to the donor relay's late-write snapshots.
+  Boxon relay mode defaults to 0 and was never enabled in these launches; the
+  baseline uses the existing submission refresh/copy-back/fence ownership.
+  Do not enable relay or import its learning scheme just to exercise this knob.
+
+### Isolated next-run arms and cache preservation
+
+Ignored local configurations retain the same Proton, prefix, title settings,
+input/replay and MangoHud. Baseline explicitly selects RAW_TYPED_LOADS=1,
+PUBLISH_SAFE=1 and WRITE_MARKS=1. `.env.boxon-input.marks-off` changes only
+WRITE_MARKS to 0 and its cache root; `.env.boxon-input.card1024` changes only
+CARD_BUFFERS_MB to 1024. The budget arm shares baseline's identical translation
+and PSO namespace: a memory cap does not change shader bytes. It can have no
+effect unless actual card-buffer placement is used (B reported zero card-backed
+copies, so check applicability rather than claiming an automatic VRAM saving).
+
+Baseline/marks-off use new dedicated cache roots so the normal two-namespace
+pipeline pruning cannot remove **any existing pre-transfer caches**. Only
+declarative `used-pipelines.bin` recipes are revalidated into new namespaces;
+no opaque host library/early-pipeline cache is renamed or copied. Native and
+Wine keys, target waves/native16/views and WRITE_MARKS/RAW flags must match.
+
+### Offline validation checkpoint
+
+- Native shader library: **268 passed / 6 ignored**, formats **40 / 5 ignored**.
+- RAW typed/table tests: **2 passed**; exact integer-format metadata: **1 passed**.
+- Drop classification: **1 passed**; oversized pool isolation/bounds/reuse:
+  **3 passed**, existing exact oversized fallback **1 passed**.
+- Publication completion/retry and latest-slot/dynamic-slot tests: **2 passed**.
+- Full Windows diagnostics GPU suite: **287 passed / 14 failed / 5 ignored**.
+  A separate clean checkout at pre-transfer **414ef60**, same Proton, produces
+  **281 passed / the identical 14 failures / 5 ignored**. No new failure names.
+  Failures include old global-state/descriptor-table expectations, Wine atomic
+  rename sharing, query/queue timing and guard/write-watch assumptions. Do not
+  call this a clean full-suite pass or weaken these tests to make it one.
+- Release/diagnostics builds and final variant preparation are still running
+  at this checkpoint; a game launch is not yet an allowed next action.

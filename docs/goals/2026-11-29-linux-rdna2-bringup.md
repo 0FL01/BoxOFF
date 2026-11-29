@@ -110,6 +110,104 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Evidence: movie module and resolver hook removed, ignored local env clears
     former movie switches; Windows loader test binary rebuilt, 31 passed / 1
     ignored under the retained Proton prefix. Input/replay is untouched.
+- R9: Profile the unplayable scene and identify the dominant bottleneck before
+  choosing a scoped performance fix.
+  - Source: user follow-up "там 0 фпс и не играбельно, профилируй ... какой то
+    ботлнек" and subsequent grant of perf capabilities ("готовой, действуй").
+  - Acceptance: scene-specific CPU/kernel evidence, separate compiler/render/
+    Wine costs, then an evidence-supported correction and bounded comparison
+    where feasible; do not pass a clearer image off as playable performance.
+  - Primary evidence: perf samples/counters correlated with runtime frame logs.
+  - Status: verified
+  - Evidence: user granted perf capabilities; 35 s wineserver profile: 55.39%
+    is_valid_view_addr + 41.56% req_unmap_view (5,358 samples, 0 lost). Combined
+    scene profile: these two consume 51.32% of all sampled game/server CPU
+    (10,474 samples, 0 lost). Matching Proton 11.0-2e Wine commit e60892cc2398
+    server built with donor view-tree patch. Protocol/config/loader smokes pass
+    (31/0/1 ignored). B profile has game+server, 13K samples, 0 lost:
+    wineserver CPU share 4.21% vs A 52.76%; both map hot spots below 0.5% each
+    vs A 51.32% combined. B progresses into night cutscene at ~0.3 s/frame in
+    one sample, still not playable/correct. Scene progression/caches differ;
+    no controlled same-scene FPS ratio claimed. B ended at 300 s (124).
+- R10 (latest P1): Audit missing Linux/RADV correctness mechanisms and dropped
+  producer work, prioritizing geometry/skinning over more ambient fallback.
+  - Source: user RECON P1; weaselrock/Victory-RDNA3-LINUX docs/proton.md.
+  - Acceptance: compare COMPUTE_WAIT, TABLE_SLOT_WORDS, RAW_TYPED_LOADS and
+    PUBLISH_SAFE with current semantics; distinguish pending compilation,
+    unsupported translation, intentional RT skips and failed PSO creation;
+    trace producer/consumer dependencies before choosing a scoped fix.
+  - Primary evidence: donor/source comparison, existing diagnostics and isolated
+    regression or separately measured game experiment for any applied fix.
+  - Status: verified
+  - Evidence: donor pinned at weaselrock 2e9b3aaeb29b784b6c1f312c76ed06bfe2230361.
+    Boxon already has Wine compute budget (VICTORY_COMPUTE_WAIT_MS=10000),
+    heap_slot supports tables/phi and dynamic descriptor paths set_slot_meta;
+    COMPUTE_WAIT/TABLE_SLOT_WORDS not duplicated. e813381 RAW d16 table loads
+    pass typed/raw cross-wave UINT/SINT/FLOAT regression; 3f8f7ec adds drop/wait
+    classification; 6a9c514 adapts PUBLISH_SAFE to existing staging/submissions
+    with two passing publication/replacement regressions. Producer omissions
+    still reach later consumers; unsupported translations need translation,
+    not another wait. Post-transfer live correctness is not yet demonstrated.
+- R11 (latest P2): Investigate memory pressure/streaming without assuming leak
+  from high VRAM use; port only evidence-supported compatible mechanisms.
+  - Source: user RECON P2 and leak hypothesis; EpicCrash05 residency.rs /
+    texture/ahead.rs and maakiopus/Legendary docs/20fps.md.
+  - Acceptance: correlate live resources, VRAM/GTT, outstanding submissions,
+    staging pools/deferred releases and memory trends; assess residency,
+    budgets, ASK_QUIET and placed memory without whole xmem integration.
+  - Primary evidence: existing diagnostics plus scoped resource/memory series
+    correlated with scene/perf observations, then isolated checks if changed.
+  - Status: in_progress
+  - Evidence: 55 existing B resource samples show real pressure: local usage
+    peak 11927 MiB, system 5074 MiB; textures 9308→6724 MiB and upload
+    2031→1295 MiB peak-to-last, so high usage is not proof of leak. Added
+    cumulative create/free and in-flight/retire/publication/pool counters,
+    external VRAM/GTT/PSS/fdinfo sampler. Residency host-commit admission lacks
+    pressure evidence/retry equivalence; ASK_QUIET intentionally stales writes
+    within a frame and is rejected for correctness. Existing budget/placed
+    mechanisms retained. Need post-transfer correlated observation after gate.
+- R12 (A1): Prepare WRITE_MARKS=0 correctness comparison in its own matching
+  shader/pipeline namespace; compare geometry/light, copy-back and frametime.
+  - Source: user's additional EpicCrash05 31393ec65975 RECON, docs/run-amd-6700xt.md
+    lines 847–867. Boxon defaults marks on; donor's different implementation
+    is off after measured darkening/copy regressions.
+  - Acceptance: isolated on/off preparation and later comparison, not copying
+    the donor's default or renaming stale shader/host cache blobs.
+  - Primary evidence: cache settings/translation checks, then captured comparison.
+  - Status: pending
+- R13 (A2): Investigate GPU allocation churn and adapt missing pooling/lazy-list
+  mechanisms only if the actual allocation/lifetime path confirms churn.
+  - Source: user's donor runs 122–126 / docs/run-amd-6700xt.md lines 473–489.
+  - Acceptance: trace scratch_one_off >512 KiB, large readbacks, command allocator
+    lifetimes, deferred release and new-buffer rates. Reuse SCRATCH_FREE and
+    existing scratch/readback pools; no duplicate allocator subsystem.
+  - Primary evidence: source path + existing diagnostics or minimal allocation
+    counters, then offline fence/reset/reuse regression for any changed lifetime.
+  - Status: verified
+  - Evidence: 23e884d covers only the confirmed missing >512 KiB upload and
+    >4 MiB readback reuse: classes through 32 MiB, process free bound 64 MiB,
+    fence-safe reset and existing retire fallback. Three pool checks plus
+    exact oversized fallback pass. Allocators already reuse on reset; list
+    count 626→657 in B gives no per-frame creation leak/lazy-list justification.
+    Creation/free counters added; runtime overhead benefit is still unmeasured.
+- R14 (A3): Prepare CARD_BUFFERS_MB=1024 as a separate 12 GB-GPU experiment.
+  - Source: latest user A3.
+  - Acceptance: variant preserves other settings, later observes VRAM/GTT,
+    eviction, staging and copy volume; do not apply whole Windows presets.
+  - Primary evidence: configuration semantics and isolated runtime metrics.
+  - Status: pending
+- R15 (A4): Check submission correctness if relay is actually used: late title
+  writes, outstanding submissions, and donor CARD_STEPS_LEARN applicability.
+  - Source: latest user A4 / EpicCrash05 host/card_steps.rs.
+  - Acceptance: trace actual relay/write ownership and producer/consumer path;
+    adapt compatible missing semantics only, or document non-applicability.
+  - Primary evidence: current source + submission diagnostics and scoped
+    regression for any changed fence/write lifetime.
+  - Status: verified
+  - Evidence: relay_mode=0 by default and not enabled in any local launch.
+    CARD_STEPS_LEARN is donor-relay-specific; not imported or enabled in this
+    non-relay baseline. Existing refresh/copy-back/fences retained; new backlog
+    counters will expose outstanding submissions in the post-transfer run.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -120,9 +218,18 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   atomic subsystem commits and pushes. No game-file edits or tracked assets,
   private paths, dumps, screenshots or proprietary binaries.
 - Priority: compatibility → correctness → startup latency → sustained performance.
+- Latest RECON execution order: finish wineserver A/B, reassess graphics, then
+  P1/P2 independently. Never combine all directions into one experimental run.
+- Latest user instruction supersedes intermediate game experiments: implement
+  all justified donor transfers and complete offline validation/preparation
+  BEFORE ANY NEW GAME LAUNCH. The already-running P0 B run has now ended.
+  Later WRITE_MARKS/budget variants remain separate controlled configurations.
+- A5: COMPUTE_WAIT already exists; measure real waits and classify dropped work
+  under R10, do not add a second wait switch. Correct image before overhead.
 
 ### Non-goals
-- Whole xmem integration; architecture/performance R&D before bring-up.
+- Whole xmem integration; unrelated architectural/performance R&D. Measured
+  profiling of the observed scene is now explicitly authorized under R9.
 - Inferring gameplay progress from Present/FPS/loading screens.
 - Session-wide skipping of story movies; inventing game phase/address hooks.
 
@@ -131,22 +238,36 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   narrowly supported RDNA2/lighting fixes, runtime CLI/preparation scripts/docs.
 - Donor sources and diagnostic/proprietary artifacts stay in external cache;
   personal game/profile/runtime paths stay in ignored configuration.
-- Runtime stack experiments use synthetic programs or offline recipes only;
-  preserve DLL backups and never replace the whole Wine/driver stack at once.
+- Matching-commit wineserver-only A/B is explicitly authorized by latest P0;
+  preserve stock binaries/backups and never replace the whole Wine/driver stack.
+- Latest donor links: CaullenOmdahl/boxon-radv-runtime patches/wine-cachyos/
+  wineserver-views-rbtree-r23.patch; BrayanOfficiel/VIctory-linux scripts/
+  proton-viewtree.sh; weaselrock/Victory-RDNA3-LINUX docs/proton.md;
+  EpicCrash05/victory-amd-6700xt crates/victory-gpu/src/{residency.rs,texture/ahead.rs};
+  maakiopus/Legendary docs/20fps.md. Pin inspected revisions in evidence.
 
 ## Current Checkpoint
-- R8 closed; follow-up mask-SCC and complementary alpha/history fixes are built.
-  Source-key-correct shader translation and declarative-recipe revalidation
-  under R4/R6 finished; continue R7 using the user's latest ongoing authorization.
-- Next game observation: one 300 s guarded release
-  run, skin fill off; require per-role runtime logs and comparable game-only
-  captures. No driver-wave preset or broader graphics-stack swap.
+- P0/R9 verified. No game is running and NO NEW LAUNCH until the full justified
+  transfer batch is implemented and offline-checked (latest user directive).
+- R10 source transfers and R13/R15 audits are complete. R11 source audit and
+  observability are prepared. Finish release/diagnostics builds, native/Wine
+  identity checks and both isolated WRITE_MARKS cache preparations. Then finish
+  the offline gate before any new bounded game observation.
+- Reuse existing diagnostics/capture/replay/caches. Keep atomic subsystem commits
+  with donor provenance and push; no subagents, game-file edits or preset dump.
 
 ## Current State
 - Pinned vkd3d pair/Wine/RADV, prefix, saves, input/replay and MangoHud retained.
   Approved run timed out at 300 s, exit 124; game/recorder/debugger processes ended.
   Game-only video is intact. 3D characters/vehicle appear through extreme white
   and purple contamination; no valid/controllable world frame confirmed.
+- Guarded run compat-guards-20261130-002954 ended at its 300 s limit (124).
+  Resolve/Alpha/History/Miss/Radiance/Air all logged actual activity. Scene is
+  recognizable (character/yard/fences), but still visually defective and
+  unplayable: late frame times 3.5–7.6 s against GPU intervals about 115–203 ms.
+  Camera input recorded, but captured frame was stale relative to injection;
+  movement attempt correctly refused after focus loss. Control not verified.
+  No process swap (VmSwap=0 at snapshot); game-only video intact, 270 frames.
 - Intro module/import hook removed; loader 31 passed / 1 ignored. Release and
   diag rebuilt and pass config. GPU ambient selection/HLSL/PSO checks: 8 passed.
 - Mask-SCC regression passes natively/under Proton. Windows wave filter 25/1:
@@ -160,6 +281,52 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   All matched; 1,565 built / 122 loaded / 35 unsupported, library 300,536 bytes.
   Native full translate: 25,735 successful, 215 hits / 25,520 misses, same 250
   unsupported. Both follow-up preparation commands completed successfully.
+- Baseline profile-scene-20261130-003642 ended at timeout (124), recorder and
+  profiler completed. First profiler missed main maps due perf's default map
+  timeout and missed wineserver because its environment omits WINEPREFIX;
+  follow-up combined profile fixed both (30 s map timeout, small mmap ring,
+  server matched by prefix device/inode directory). Use the combined data.
+- Short memory series (36 s): RSS 10,219,948→10,257,472 KiB, peak 10,427,184;
+  maps 36,987–37,796, nonmonotonic. Does not prove a leak or rule one out.
+  Larger RSS/PSS/VRAM/GTT/resource lifecycle investigation belongs to P2.
+- P0 B artifacts: profile-viewtree-20261130-004855. Exact loaded server path
+  verified in /proc; reflink clone differs only server+marker before smokes.
+  Server SHA 2212854d03a67768496bc03c5264c9c85e33e19256c580d2b4a58f2fec067043.
+  Stock SHA ae2550cd7c6c675128cffe938764f2f797eb7163ca6ca9bddf0014d7fb984b4b.
+  Stock Proton remains untouched. Ignored env now selects the validated clone
+  and preserves BOXON_PROTON_STOCK for rollback; no new game has been started.
+- R10 implementation checkpoint: e813381 adds opt-in RAW_TYPED_LOADS and cache
+  identity. Native shader units pass; typed/raw UINT/SINT/FLOAT round trips pass
+  under Proton, including a 64-thread cross-wave barrier exchange. A new D16
+  metadata flag prevents confusing equal-sized R16G16 and R8G8B8A8 views.
+  Existing table slot metadata is reused, not ported again. Local env sets
+  RAW_TYPED_LOADS=1 for BOTH native translate and Wine (Windows default stays off).
+- 3f8f7ec adds diagnostic drop classes (pending/unsupported/failed/intentional
+  RT/hair/user/stuck/lost), actual format-variant diagnosis, class totals before
+  log truncation, and separate graphics/screen/compute wait times. Does not alter
+  the existing 10 s Wine compute budget. Diagnostics regression passes.
+- R10 PUBLISH_SAFE closed by 6a9c514: tag all host texture births, delay shared
+  SRV/UAV slot publication in existing staging until older submissions finish,
+  retry for all bound heaps (table-only included). No waits under submit/heap
+  locks, dynamic-slot delay, neutral fallback or donor pool subsystem. Tests
+  check completion/retry, latest-write cancellation and immediate dynamic slots.
+- R13 source evidence: >512 KiB scratch_one_off and >4 MiB readback_space allocate
+  a new committed buffer every call; small SCRATCH_FREE/readback chunks already
+  reuse. New allocator/list creation is eager, but reset already reuses allocators.
+  23e884d adds only missing oversized-buffer reuse and create/release/backlog
+  counters. Pool + fallback regressions pass; no runtime/FPS gain claimed.
+- R15 applicability evidence: relay_mode defaults to 0; local launches never set
+  VICTORY_RELAY and show no relay-frame counters. Do not import CARD_STEPS_LEARN
+  into this non-relay baseline; outstanding async submissions still belong to P2.
+- Final full GPU diagnostics: current 287/14 failed/5 ignored, clean pre-transfer
+  414ef60 checkout 281/14 failed/5 ignored, exact same failure-name set. New
+  regressions pass. Native shader 268/0/6 ignored; formats 40/0/5 ignored.
+- Ignored baseline/marks-off/card1024 configs prepared. Baseline and marks-off
+  have dedicated new cache roots, preserving all old caches from two-namespace
+  pruning. Card1024 changes only memory budget and shares baseline identity.
+  External offline-only preparation script checks native/Wine keys and seeds
+  only declarative recipes, never old opaque pipeline/early blobs. Pending build
+  completion and actual preparation results; NO GAME LAUNCH YET.
 
 ## R&D Handoff
 - Confirmed: latest null-write offsets/bytes are the deliberate watchdog.
@@ -202,6 +369,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - 2026-11-30: user explicitly removed the repeated-approval boundary:
   "игру потом запускай, и апрув больше не спрашивать, доступ yolo granted".
   Continue scoped bounded game experiments after cache preparation.
+- 2026-11-30: guarded run reaches recognizable but broken 3D; all helper roles
+  confirmed, no playable/control claim. User prioritizes profiling the 0 fps
+  bottleneck and grants perf capabilities; R9 active on a separate bounded run.
+- 2026-11-30: P0 matching-commit server-only A/B removes the dominant mapped-view
+  CPU hot spot; performance/correctness objective remains open. User adds
+  P1/P2 then A1–A5 and explicitly requests full justified source transfer and
+  offline validation before any additional game run; R10–R15 are the next batch.
 
 ## Completion
 - Prelaunch increments committed/pushed; artifact paths and validation in
