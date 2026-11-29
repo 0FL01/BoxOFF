@@ -37,7 +37,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     coverage distinguishes intro/story and default-off behavior; replay reused
     rather than a second input mechanism for optional Continue.
   - Primary evidence: loader tests and Windows build.
-  - Status: pending
+  - Status: verified
+  - Evidence: startup-only end adapter, exact ordered once-only external path
+    list, default off, unknown opens cancel, close removes handles. Windows
+    loader 34 passed / 1 ignored; native new policy tests pass (three existing
+    ELF-as-PE prepare failures). docs/linux-rdna2.md describes safe mode and
+    existing replay reuse. Actual startup filenames still require an approved
+    observation; no speculative default list or timing speedup claimed.
 - R4 (P3): Prepare available shaders and recorded pipelines offline, preserving
   persistent caches and explaining invalidation/reuse and missing recipes.
   - Acceptance: commands/artifacts and cold/warm limitations documented; no
@@ -108,6 +114,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   inspection. Latest user instruction revokes automatic further game launches.
 - 2026-11-29: R2 verified; BC7 reads all 32 words after widths for every entry.
   Existing BC layout/decoder checks pass; no game textures required.
+- 2026-11-29: R3 adapter validated with synthetic Bink headers/fake exports on
+  Windows; no session-wide skip. No confirmed startup names in captured evidence:
+  next approved observation must supply the external allowlist before enabling.
 
 ## Completion
 - Not complete; gameplay approval boundary remains in force.
