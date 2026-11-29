@@ -1,15 +1,15 @@
-# Goal: Linux/RDNA2 compatibility and Quick Boot
+# Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
 Status: active
 Source: user work packages P0–P5, “Boxon — Linux/RDNA2 compatibility, Quick Boot & donor integration”
 Last updated: 2026-11-30
 
 ## Objective
-Prepare donor-based compatibility/correctness increments, optional startup-only
-Quick Boot, persistent shader/pipeline preparation and release/diag runtimes for
-the next approved GTA VI Linux/RDNA2 gameplay experiment. A controllable world
-remains the ultimate objective; this phase stops before game execution for
-approval and must not claim that objective from offline tests.
+Reach a correctly rendered, controllable GTA VI world under Boxon/Linux/RDNA2
+using scoped donor-based fixes and persistent preparation. A bounded run has
+reached damaged 3D, not that objective. The user removed the failed intro-skip
+experiment. The latest user instruction authorizes further game checks without
+repeated approval prompts; keep experiments bounded and evidence-driven.
 
 ## Execution Directive
 Complete the frozen Required Outcomes using the listed Change Envelope and Primary Evidence. Work on the smallest unresolved outcome. Do not add requirements from reviews, tests, tools, speculative risks, or optional source text. Finish when every required outcome is resolved and affected constraints remain satisfied. Stop substantive work at a proven external blocker, an approved budget boundary, or when no remaining in-scope action has a falsifiable expected result; record the exact evidence and smallest unlock.
@@ -72,6 +72,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     descriptors and list-local dedup, not donor's unsafe shared ring/frame stamp.
     Ambient checks 7/7 including array/volume PSO creation. No Windows preset
     imported; original rays and existing reflection/NaN guards preserved.
+    Follow-up after the damaged 3D run found missing alpha/history guards in
+    donor patch 24: ported as opt-ins, confirmed local container bindings and
+    direct/indirect post-dispatch coverage; ambient checks now 8 passed. Also
+    reproduced/fixed host-wave64 mask-SCC dropping lanes 32–63; regression fails
+    before/passes after, full native shader suite 268/0/6 ignored plus 3/0/1
+    integration checks. These are not claims of proven in-game visual recovery.
 - R6: Test changed packages, build release and diagnostics, prepare unchanged
   persistent local profile for approval, commit/push increments to origin.
   - Acceptance: build artifacts, test report, Quick Boot parameters, remaining
@@ -87,14 +93,15 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   in a separately approved game run; do not substitute offline success.
   - Source: user's Objective and explicit game-launch approval boundary.
   - Acceptance: direct world/control/visual observations, distinct startup
-    milestones, cold/warm provenance and real Rockstar-logo end behavior.
+    milestones and cold/warm provenance. Intro skipping superseded by R8.
   - Primary evidence: approved runtime log, input recording and game-only captures.
   - Status: in_progress
   - Evidence: approved release run completed at its 300 s limit (exit 124),
     without the old crash. Opening 3D scene/characters rendered, but severe white
     overexposure and purple lighting remain; control not verified. Live thread
     snapshot finds RADV compute/NIR compilation. User supplied matching images
-    and requested investigation; no further game approval granted yet.
+    and requested investigation. User subsequently authorized further launches
+    without repeated approval prompts ("игру потом запускай ... yolo granted").
 - R8: Remove nonworking intro skipping from source and local launch settings.
   - Source: user follow-up "скип интро убери, он не сработал".
   - Acceptance: no movie module/redirection or skip flags, Bink unchanged.
@@ -105,7 +112,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     ignored under the retained Proton prefix. Input/replay is untouched.
 
 ### Constraints
-- One agent, no subagents. New game launch requires fresh explicit approval.
+- One agent, no subagents. Latest user instruction authorizes further game
+  launches without repeated prompts; preserve bounded diagnostic runs.
 - Preserve commit 73365cc keyboard/mouse, record/replay, diagnostics, local
   Proton prefix, saves, settings, MangoHud configuration and persistent caches.
 - Boxon stays the runtime; isolate graphics-stack changes, donor attribution,
@@ -127,39 +135,49 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   preserve DLL backups and never replace the whole Wine/driver stack at once.
 
 ## Current Checkpoint
-- Close R8 (remove intro); investigate the observed white/purple world under
-  R7/P5, comparing actual fallback dispatch paths and RDNA2 wave assumptions.
-- No new game launch without approval. Prefer source/offline reproductions;
-  do not apply unrelated performance presets or claim a visual fix from PSO creation.
+- R8 closed; follow-up mask-SCC and complementary alpha/history fixes are built.
+  Source-key-correct shader translation and declarative-recipe revalidation
+  under R4/R6 finished; continue R7 using the user's latest ongoing authorization.
+- Next game observation: one 300 s guarded release
+  run, skin fill off; require per-role runtime logs and comparable game-only
+  captures. No driver-wave preset or broader graphics-stack swap.
 
 ## Current State
-- Starting HEAD b4ac64b, clean main tracking origin/main; input is committed.
-- Local docs lag the final previous experiment: vkd3d 3.2 passed the former
-  Vulkan crash site; latest captured crash is title null-write at +0x23cf683
-  (exit 5), not the prior Unix-call exception (exit 3).
-- Previous interrupted pinned-runtime HLE check was incomplete (Wine init only).
-  That result is superseded by the completed follow-up suites below; no surviving
-  runtime/test process. Both older pairs/backups remain external.
-- Follow-up verification completed: supported Windows HLE/loader and affected
-  GPU checks pass with the prepared pair, release/diag artifacts built. Prefix,
-  saves, settings, input/replay and MangoHud config retained.
-- Full offline preparation performed without title code execution. 841 recipes
-  reuse host pipelines on repeat; 32 fail existing BVH addressing translation.
-  No valid/controllable world frame has been observed in this work.
+- Pinned vkd3d pair/Wine/RADV, prefix, saves, input/replay and MangoHud retained.
+  Approved run timed out at 300 s, exit 124; game/recorder/debugger processes ended.
+  Game-only video is intact. 3D characters/vehicle appear through extreme white
+  and purple contamination; no valid/controllable world frame confirmed.
+- Intro module/import hook removed; loader 31 passed / 1 ignored. Release and
+  diag rebuilt and pass config. GPU ambient selection/HLSL/PSO checks: 8 passed.
+- Mask-SCC regression passes natively/under Proton. Windows wave filter 25/1:
+  one unchanged legacy uniform-wave64 PSV expectation conflicts with the
+  existing force-wave64 default. It passes alone with the legacy auto-wave
+  override, which instead breaks another default-sensitive test in that group.
+- Live run had 35 unsupported compute-address translations; previous offline
+  recipe set had 32 failures. These are not warmable pipelines or fixed RT.
+- Follow-up namespace 64b704f754fe7910: revalidated the 1,722 declarative recipes
+  now recorded after the first game run, with no old host/early blob copied.
+  All matched; 1,565 built / 122 loaded / 35 unsupported, library 300,536 bytes.
+  Native full translate: 25,735 successful, 215 hits / 25,520 misses, same 250
+  unsupported. Both follow-up preparation commands completed successfully.
 
 ## R&D Handoff
 - Confirmed: latest null-write offsets/bytes are the deliberate watchdog.
   Existing hook can suppress timeout, not an actual deadlock. Both mesh-only
   offline reproductions pass; prepared dxil-spirv includes #371 and recipe
   compilation finishes without pipeline-worker stack overflow.
-- Cause unknown: the historical linked-pipeline Unix-call fault is not
-  reproduced by its mesh container alone; #371 causality is not established.
-  Underlying title long stall/controllable world still unverified.
-- Run next: approved bounded release smoke-test, current checkpoint. No
-  speculative memory/GPU edits or additional automatic game reruns. Unsupported
-  BVH shader translation is reported separately, not counted as prewarmed.
-- Check result at: docs/linux-rdna2.md and external boxon-compat-recon logs;
-  next approved run must distinguish logo/menu/loading/world/control milestones.
+- Confirmed follow-up: host-mask SCC lost the high ballot half; alpha/history
+  resource bindings exist in locally recorded containers and lacked the donor
+  guards. Missing indirect-role coverage is fixed without removing RayMiss.
+- Cause unknown: contribution of each fix to the full white/purple frame is not
+  measured. The NIR thread snapshot is not a deadlock proof; late frame logs
+  also show large upload/texture/copy-back time. Historical #371 fault attribution
+  remains unproven. No playable-world/performance claim from these checks.
+- Run next: current checkpoint, then one authorized bounded game observation.
+  Logs must show actual Resolve/Alpha/History activity, not merely recipe presence;
+  compare visible surfaces/air/history with prior captures and confirm control.
+- Check result at: docs/linux-rdna2.md; external compat-approved run artifacts
+  and boxon-light-wave / light-wave-* logs. All proprietary artifacts stay external.
 
 ## Checkpoint History
 - 2026-11-29: contract frozen after named local docs/config and latest experiment
@@ -178,9 +196,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - 2026-11-30: R5/R6 verified: optional skin fill and descriptor-kind fix, targeted
   GPU/lifecycle checks, Windows HLE/loader, release/diag build/config. Stop at R7.
 - 2026-11-30: user approved the prepared 300 s game run ("запускай"); R7 active.
+- 2026-11-30: run ended at timeout (124); reached damaged 3D, not valid world.
+  User requested removing failed intro skipping and investigating white/purple
+  imagery. R8 verified in e219fe1; mask-SCC fix bd72584; donor guards 807303c.
+- 2026-11-30: user explicitly removed the repeated-approval boundary:
+  "игру потом запускай, и апрув больше не спрашивать, доступ yolo granted".
+  Continue scoped bounded game experiments after cache preparation.
 
 ## Completion
 - Prelaunch increments committed/pushed; artifact paths and validation in
   docs/linux-rdna2.md. R1–R6 verified for preparation, not gameplay.
-- R7 approved and in progress. No controllable frame, visual fix or Quick Boot
-  timing gain claimed without direct observation.
+- R8 verified; first R7 run completed without satisfying world/control.
+  Follow-up game experiments authorized; no full visual recovery or startup
+  speedup claimed before direct evidence.

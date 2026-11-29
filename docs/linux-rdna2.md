@@ -2,7 +2,7 @@
 
 Boxon remains the runtime. Local machine paths belong in ignored configuration;
 game data, translated shaders, crash dumps and runtime DLLs stay outside the
-repository. **No new game launch is authorized by these preparation commands.**
+repository. **The preparation commands themselves do not execute title code.**
 
 ## Intro skipping removed
 
@@ -22,7 +22,8 @@ history, not as an available feature. Existing input record/replay is unchanged.
 - After intro removal, loader tests under Proton on the Windows target:
   **31 passed / 1 ignored**, including the existing PE/TLS tests. The three
   adapter-specific tests were removed with the adapter, not disabled.
-- Native `cargo test -p victory-loader`: 9 passed / 3 failed. Existing prepare
+- Before adapter removal, native `cargo test -p victory-loader`: 9 passed / 3
+  failed. Existing prepare
   tests try to parse their own Linux ELF test binary as a PE (`Unknown file magic`);
   they pass on Windows. These test assumptions predate the movie adapter.
 
@@ -105,6 +106,15 @@ wave32:** Boxon's current translator handles/declares wave requirements; the
 donor itself excludes wave-splitting builds from that preset. No new RADV wave
 flag, memory-placement flag, relay switch or driver install is enabled here.
 
+Follow-up found a real hole in that wave handling: `Lower::mask_any`, used for
+SCC of scalar mask writes, read only ballot.x for a console-wave32 program even
+under `MaskData::Host`. On a host wave64 with only lanes 32–63 set it reported
+false, while the other host-mask comparisons already used both halves. It now
+ORs both halves for host masks. The extended existing regression fails before
+the fix and passes after it natively and under Proton. This fixes a concrete
+translation defect without forcing stage wave sizes; it does **not** by itself
+prove the cause of every damaged pixel in the game.
+
 ## Shader and pipeline preparation
 
 Use the same configuration and translation switches as the intended run. On
@@ -161,17 +171,64 @@ Persistence/invalidation already provided by Boxon:
   driver binaries. Current `warm --used` reads its translation namespace only;
   a translator change needs fresh/revalidated recipes, not renaming old blobs.
 
-## Next approved game observation
+The mask-SCC fix changes the translator namespace to `64b704f754fe7910`.
+Only declarative `used-pipelines.bin` records were carried forward for offline
+revalidation: `warm_used` resolves their container hashes/graphics state and
+recomputes host keys, ignoring their stored old key. **No old host library or
+early-pipeline blob was copied.** The first approved run had grown that input
+set to 1,722 recipes. Revalidation matches all of them: **1,565 built / 122
+loaded / 0 missing shaders**, 35 unsupported translations (the live-run count).
+The newly generated host library is 300,536 bytes. Earlier namespaces/caches
+remain intact.
+Full native preparation for this namespace completes with **25,735 successful
+translations, 215 cache hits / 25,520 misses** (concurrent recipe warming also
+populated some entries); the same 250 unsupported programs remain.
 
-No game has been started during this work. The stable local prefix, saves,
-settings and MangoHud config remain intact; input code/recording is unchanged.
-Keep optional skin fill **off** for the first compatibility baseline, then test
-it independently on the same captured scene if the world becomes reachable.
+## First approved run: damaged 3D, not a controllable-world pass
 
-After explicit approval only, use an external run directory and bounded launch:
+The separately approved release run completed at its **300 s limit, exit 124**
+(timeout), not the old exit-3/5 fault. It loaded the 148,088-byte host pipeline
+library and applied both watchdog hooks. The existing profile, Raw Input,
+MangoHud and input recording worked; onboarding did not repeat. Only menu
+confirmation and an F9 recording bookmark were injected, not movement/fire or
+story skipping. No owned game/recorder/debugger process remained afterwards.
+
+| Milestone | Observation, relative to process start |
+|---|---|
+| Player selection observed / confirmed | about 46 s / 46.4 s |
+| Loading illustration captured | about 70 s |
+| Captured damaged 3D transition (sky/fence) | about 155 s; not a valid world |
+| Characters and vehicle clearly visible | by about 269 s; almost white image, purple contamination |
+| First valid world / first controllable frame | **unreached / unverified** |
+| Rockstar logo `end` | never selected; adapter subsequently removed at user's request |
+
+The external game-window recording is intact (260 frames at 1 fps, 260 s).
+A debugger thread snapshot paused the process for about 1.65 s, so these are
+observation bounds, **not clean startup benchmarks**. Two pipeline workers were
+in RADV compute/NIR optimization in that snapshot; one sample does not prove
+an endless compile or deadlock. The scene kept changing afterwards.
+
+The last frame summaries show roughly 0.2–1 fps, about 148–172 ms GPU time in
+three late samples, large CPU upload/texture preparation/copy-back costs, and
+565–903 dropped work items without host pipelines. The live log has 35 distinct
+compute translation failures, all unsupported SGPR addresses without root
+parameters (the offline recorded recipe set had 32). This is not explained away
+as pure shader warmup, nor is the damaged cutscene evidence of playable gameplay.
+
+## Authorized follow-up game observation
+
+No second game launch has yet been made. Prefix, saves, settings, MangoHud and
+input/replay remain intact. The follow-up fixes below are built, but their
+effect on the game image still needs observation. The user has now authorized
+further game checks without repeated approval prompts. Keep each run bounded and
+optional skin fill **off** to avoid adding another visual variable.
+
+Use an external run directory and bounded launch:
 
 ```sh
 source .env.boxon-input
+# Optional complementary donor guards for this follow-up, not original RT.
+export VICTORY_AMBIENT_ALPHA=4 VICTORY_REFLECT_MOST=0.5 VICTORY_SKIN_FILL=0
 run_dir="$BOXON_INPUT_DIR/compat-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$run_dir"
 printf 'process_start=%s\n' "$(date --iso-8601=ns)" > "$run_dir/milestones.log"
@@ -183,7 +240,7 @@ VICTORY_INPUT_RECORD="$run_dir/input.jsonl" \
 
 Record separately: process start, logo/intro complete, menu ready, save loading,
 first **valid** world frame, first **controllable** frame. Correlate timestamped
-movie/input/runtime logs with game-only captures/manual observations. Mark an
+input/runtime logs with game-only captures/manual observations. Mark an
 unreached milestone as unreached, not inferred from Present count. This prepared
 baseline has warm caches; any cold/warm comparison must use named separate cache
 directories and the same profile/save/scene, not delete the user's caches/saves.
@@ -195,16 +252,29 @@ Pinned Rust 1.98.1 / cargo-xwin 0.24.2; both Windows runtime profiles built:
 - `target/x86_64-pc-windows-msvc/release/victory.exe`
 - `target/x86_64-pc-windows-msvc/diag/victory.exe` (diagnostics feature)
 
-Both pass `config` under the prepared prefix. The final Windows HLE suite passes
-149 / 0 failed / 1 physical-controller test ignored; loader 34 / 0 failed / 1
-benchmark ignored; affected ambient GPU checks 7 / 0 failed, plus list-reset
-regression 1 / 0 failed. The targeted raw-container CLI regression also passes
-natively. Mesh draw and wave32/wave64 pipeline creation checks pass on RADV.
+Both rebuilt follow-up artifacts pass `config` under the prepared prefix.
+Windows loader: **31 passed / 1 ignored** after removing the movie adapter;
+affected ambient GPU checks: **8 passed**, including guard selection/settings
+and helper HLSL/PSO creation. The unchanged HLE and list-reset results from the
+prelaunch check remain 149 passed / 1 ignored and 1 passed respectively.
+The targeted raw-container CLI, mesh draw and wave32/wave64 pipeline checks
+also passed in preparation.
 
-Native full HLE still has the two previously reproduced kernel/path failures
-(64 pass / 2 fail); native full loader has the three existing ELF-as-PE test
-assumptions (9 pass / 3 fail). These are not hidden as a passing native suite;
-the Windows-target suites above cover their supported runtime behavior.
+The full native shader suite after the mask-SCC fix passes **268 / 0 failed /
+6 ignored**, plus 3 integration checks passed / 1 ignored. Its extended host-mask
+regression passes under Proton too. A wider Windows `wave` filter gives
+**25 passed / 1 failed**: the untouched
+`scalars_read_after_a_divergent_loop_ask_for_the_console_wave_size` expects
+unconstrained PSV for a uniform wave64 compute shader, whereas the existing
+default `force_wave64` intentionally declares 64. That test passes in isolation
+with `VICTORY_FORCE_WAVE64=0`; applying that override to the whole filter instead
+breaks a different test that explicitly expects the current default. No runtime
+default or unrelated test was changed to conceal those conflicting assumptions.
+
+Previous native full HLE had two kernel/path failures (64 pass / 2 fail), and
+native loader had three ELF-as-PE test assumptions (9 pass / 3 fail before
+adapter removal). Those broad native suites were not rerun for this follow-up;
+the supported Windows loader suite above covers the changed import resolver.
 `cargo xtask policy` still reports the same three unchanged baseline violations:
 oversized `emit/lower.rs` and the existing placed-layer `.c` / `.json.in` types.
 No allowlist was weakened. New standalone modules pass rustfmt; diff whitespace
@@ -215,7 +285,8 @@ Reproduction/build/test logs live under the external session temp root in
 external runtime directory named by the local environment. The existing
 MangoHud config checksum is unchanged. No screenshots/assets/dumps or vendor
 DLLs were added to the repository. Independent subsystem commits are pushed to
-origin; **the controllable-world objective is still approval-blocked, not passed**.
+origin; **the controllable-world objective remains unmet**. Further game checks
+are authorized, but offline validation is not visual success.
 
 ## Lighting: fallback is not original RT
 
@@ -225,8 +296,27 @@ Compared BrayanOfficiel/VIctory-linux `16ebc914fa83`, patches 24/27 and
 - **Already present / retained:** Boxon's finite-value guards on radiance,
   room mean, air, diffuse light and reflection output; magenta/blue rejection;
   depth-based local estimate and `CS_RayMiss`-specific reflection replacement.
-  The donor's late reflection clamp is not substituted for this more specialized
-  miss/screen-space-resolve path. No extra global luminance clamp is enabled.
+  The first audit incorrectly treated that as sufficient coverage of donor patch
+  24: a miss replacement is not a guard on alpha lighting or accumulated history.
+- **Follow-up port, complementary opt-ins:** patch 24's alpha-light-volume cap
+  (`VICTORY_AMBIENT_ALPHA`, donor experiment 4) and packed reflection-history cap
+  (`VICTORY_REFLECT_MOST`, donor experiment 0.5). Both default **off**. History
+  desaturates extreme channel outliers and caps luminance relative to the room;
+  alpha reuses the existing finite-safe air-volume pass with its own multiple.
+  Neither replaces `CS_RayMiss`, skin fill, original RT or the final compositor;
+  there is no global final-image brightness clamp.
+- Offline inspection of the local recorded shader containers confirms
+  `CS_SpatialFilterAlpha_08e7839f` UAV `(1,24)` and
+  `CS_UpdateHistory_e877ef6e` UAV `(1,40)`. Their SGD5 namespaces are **outside**
+  the container: runtime matching uses basenames plus eight hex digits, not the
+  archive's namespace prefix. The format/dimension/descriptor-kind checks remain.
+  Their presence in recipes is not a per-run invocation count or visual proof.
+- Previously only `Role::Miss` had an indirect post-dispatch hook. All recognized
+  roles now follow direct **and** indirect dispatches, restoring compute state
+  afterwards; helper-bearing indirect work cannot join a held/merged run.
+  Role logging is once per role, not the first five calls (which hid later roles).
+  The donor history constant is adapted to an unused role-specific use of `level`,
+  preserving Boxon's existing `once` root constant and one-bounce behavior.
 - **Ported, opt-in:** patch 27's probe-atlas/layer fill for named skin materials
   that read both confirmed SRV bindings. `VICTORY_SKIN_FILL=1` fills otherwise
   untraced probe inputs from the existing ambient constant or room mean.
