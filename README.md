@@ -9,7 +9,7 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 ---
 
 <!-- BOXON:BENCH:START -->
-<!-- boxon_best_fps=21.8 best_label=L263 -->
+<!-- boxon_best_fps=23.4 best_label=L271 -->
 ## Status at a Glance (`2026-11-29`)
 
 **Reference rig:** CachyOS Linux (`7.3.4`) · Custom Wine + `vkd3d-proton` + Mesa RADV · AMD Radeon RX 6800 16 GB (RDNA2) · Ryzen 9 5900X · 62 GiB RAM · Series X profile
@@ -17,7 +17,7 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 | Metric | Current Verified Result (RX 6800 on Linux) |
 |--------|--------------------------------------------|
 | **Boot & menus** | **60 fps** settled |
-| **In-world peak** | **21.8 fps** (`45.9 ms/f`) outdoors on **L263** (`0` GPUVM faults) — **3.25×** over `6.7 fps` release baseline |
+| **In-world peak** | **23.4 fps** (`42.8 ms/f`) outdoors on **L271** (`0` GPUVM faults) — **3.49×** over `6.7 fps` release baseline |
 | **Next milestone** | **25.0 fps** (`40.0 ms/f`) · Playable target **30.0 fps** (`33.3 ms/f`) |
 | **Indoors peak** | Up to **22.9 fps** (`43.6 ms/frame`) |
 | **Cutscenes** | Up to **14.6 fps** |
@@ -28,12 +28,12 @@ Boxon implements console OS shims, D3D12.X GPU memory & command translation, and
 
 | Loop | Peak FPS | Frame Time | CPU Prep | Proton / Sync | GPU (RADV) | Faults |
 |------|----------|------------|----------|---------------|------------|--------|
+| **L271 ★** | **23.4 fps** | `42.8 ms` | `18.3 ms` | `22.9 ms` | `0.0 ms` | `0` |
+| **L266** | **20.0 fps** | `50.1 ms` | `23.0 ms` | `25.8 ms` | `0.0 ms` | `0` |
+| **L265** | **17.3 fps** | `57.9 ms` | `26.4 ms` | `29.8 ms` | `0.0 ms` | `0` |
 | **L264** | **6.1 fps** | `165.1 ms` | `64.1 ms` | `23.2 ms` | `76.2 ms` | `0` |
-| **L263 ★** | **21.8 fps** | `45.9 ms` | `19.6 ms` | `24.8 ms` | `0.0 ms` | `0` |
+| **L263** | **21.8 fps** | `45.9 ms` | `19.6 ms` | `24.8 ms` | `0.0 ms` | `0` |
 | **L262** | **19.4 fps** | `51.6 ms` | `23.2 ms` | `27.1 ms` | `0.0 ms` | `0` |
-| **L261** | **20.7 fps** | `48.3 ms` | `18.5 ms` | `28.3 ms` | `0.0 ms` | `0` |
-| **L260** | **19.3 fps** | `51.9 ms` | `21.5 ms` | `28.9 ms` | `0.0 ms` | `0` |
-| **L259** | **20.7 fps** | `48.4 ms` | `23.1 ms` | `23.7 ms` | `0.0 ms` | `0` |
 <!-- BOXON:BENCH:END -->
 
 ---
