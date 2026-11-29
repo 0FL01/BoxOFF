@@ -550,18 +550,44 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer ABI is flat, not a nested ResourceDesc followed by a region:
+/// the first region word occupies the plain description's tail padding.
+/// Adapted from weaselrock ddbe09896aa0 (GPL-3.0-or-later).
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, flags) == 48);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+
+impl ResourceDesc1 {
+    fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension, alignment: self.alignment, width: self.width,
+            height: self.height, depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels, format: self.format,
+            sample_count: self.sample_count, sample_quality: self.sample_quality,
+            layout: self.layout, flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -587,7 +613,7 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let total = place(descs.iter().map(ResourceDesc1::plain), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -600,8 +626,8 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -609,7 +635,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -2351,6 +2377,51 @@ mod tests {
             layout: 1,
             flags: 0,
         }
+    }
+
+    #[test]
+    fn resource_desc1_array_uses_64_byte_abi_stride() {
+        use std::mem::offset_of;
+        assert_eq!(size_of::<ResourceDesc1>(), 64);
+        assert_eq!(offset_of!(ResourceDesc1, flags), 48);
+        assert_eq!(offset_of!(ResourceDesc1, mip_region), 52);
+        #[cfg(windows)]
+        {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+            assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
+            assert_eq!(offset_of!(ResourceDesc1, flags), offset_of!(D3D12_RESOURCE_DESC1, Flags));
+            assert_eq!(offset_of!(ResourceDesc1, mip_region),
+                offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion));
+        }
+        // Encode the external ABI, not a Rust ResourceDesc1 array which would
+        // accidentally reproduce the implementation's incorrect stride.
+        #[repr(C, align(8))]
+        struct Descs([u8; 3 * 64]);
+        let mut bytes = Descs([0; 3 * 64]);
+        for (i, (width, alignment)) in [(17u64, 0u64), (70_000, MIB_4), (196_609, 0)]
+            .into_iter().enumerate()
+        {
+            let d = &mut bytes.0[i * 64..(i + 1) * 64];
+            for (offset, word) in [(0, BUFFER), (24, 1), (36, 1), (44, 1),
+                                   (48, 4), (52, 17 + i as u32), (56, 23), (60, 31)] {
+                d[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            d[8..16].copy_from_slice(&alignment.to_le_bytes());
+            d[16..24].copy_from_slice(&width.to_le_bytes());
+            d[28..30].copy_from_slice(&1u16.to_le_bytes());
+            d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        }
+        let mut total = AllocationInfo { size: u64::MAX, alignment: 0 };
+        let mut each = std::array::from_fn::<_, 3, _>(|_| AllocationInfo1 {
+            offset: u64::MAX, alignment: 0, size: u64::MAX,
+        });
+        let returned = allocation_info2(&mut total, std::ptr::null(), 0, 3,
+            bytes.0.as_ptr().cast(), each.as_mut_ptr());
+        assert_eq!(returned, std::ptr::from_mut(&mut total));
+        assert_eq!(total, AllocationInfo { size: 70 * KIB_64, alignment: MIB_4 });
+        let got = each.map(|i| (i.offset, i.alignment, i.size));
+        assert_eq!(got, [(0, KIB_64, KIB_64), (MIB_4, MIB_4, 2 * KIB_64),
+            (MIB_4 + 2 * KIB_64, KIB_64, 4 * KIB_64)]);
     }
 
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
