@@ -118,33 +118,43 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        bool settled = false;
-        [allow_uav_condition]
-        for (uint tries = 0; tries < 256 && before < BUDGET; tries++) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
-                }
-            }
-            if (next == before) { settled = true; break; }
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) { settled = true; break; }
-            before = prev;
+        uint group_or = 0u;
+        for (uint q = 0u; q < n; q++) {
+            group_or |= costs[q];
         }
-        uint at = before;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (settled && at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+        if (group_or == 0u) {
+            for (uint k = 0u; k < n; k++) {
+                fits[k] = 1u;
             }
-            fits[k] = fit;
+        } else {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            bool settled = false;
+            [allow_uav_condition]
+            for (uint tries = 0; tries < 256 && before < BUDGET; tries++) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) { settled = true; break; }
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) { settled = true; break; }
+                before = prev;
+            }
+            uint at = before;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (settled && at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                }
+                fits[k] = fit;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -550,7 +560,7 @@ pub(crate) fn bound_before(
         // Mode 7: one clamp after another, so that the budget is charged in
         // the order of the draws as it is when each clamp precedes its draw.
         if hoist_mode() == 7 {
-            l.ResourceBarrier(&[uav_barrier()]);
+            cs_uav_barrier(l);
         }
     }
     Some((dst, at))
@@ -630,7 +640,12 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let emit_uav = if crate::list::uav_elide() {
+        list.take_uav_dirty_for_global(true, false) != 0
+    } else {
+        true
+    };
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, emit_uav);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -1260,6 +1275,30 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
                 pResource: std::mem::ManuallyDrop::new(None),
             }),
         },
+    }
+}
+
+fn cs_uav_barrier(list: &ID3D12GraphicsCommandList) {
+    use windows::core::Interface;
+    if let Ok(l7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &global,
+            },
+        };
+        // SAFETY: `l7` is open and `group` points to a live stack `D3D12_GLOBAL_BARRIER`.
+        unsafe { l7.Barrier(&[group]) };
+    } else {
+        // SAFETY: an open list; the barrier names no resource.
+        unsafe { list.ResourceBarrier(&[uav_barrier()]) };
     }
 }
 

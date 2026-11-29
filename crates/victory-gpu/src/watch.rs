@@ -788,9 +788,24 @@ fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
 
 fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usize, usize)> {
     let mut clips: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(byte_spans.len());
+    let mut last_ww: Option<(usize, usize)> = None;
     for &(start, end) in byte_spans {
-        if start < end && !is_known_view_span(start, end) {
+        if start >= end {
+            continue;
+        }
+        if let Some((alo, ahi)) = last_ww
+            && start >= alo
+            && end <= ahi
+        {
+            clips.push((alo, ahi, start, end));
+            continue;
+        }
+        if !is_known_view_span(start, end) {
+            let before = clips.len();
             resolve_private_clips(start, end, &mut clips);
+            if clips.len() == before + 1 && clips[before].2 == start && clips[before].3 == end {
+                last_ww = Some((clips[before].0, clips[before].1));
+            }
         }
     }
     if clips.is_empty() {
@@ -1086,6 +1101,17 @@ fn writes_marked_inner(
 /// mapped views).
 pub(crate) fn writes_guarded(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_guarded_marked(start, end, None)
+}
+
+/// Lock-free check that `[start, end)` is completely published clean under
+/// `GUARDS` and its region epoch still matches `expected_epoch`.
+pub(crate) fn is_clean_guarded(start: usize, end: usize, expected_epoch: u64) -> bool {
+    if start >= end || !light_refresh() {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
+    PUBLISHED.all(bfirst, blast) && region_epoch(start, end) == expected_epoch
 }
 
 /// [`writes_guarded`] with optional `marks` collection for `VICTORY_COLD_SKIP`.
@@ -2751,9 +2777,8 @@ fn remapped_locked(g: &mut Guards, at: usize, end: usize, protect_blocks: bool) 
         }
     }
     g.remap_epoch = g.remap_epoch.wrapping_add(1);
-    if changed {
-        bump_region_epochs(at, end);
-    }
+    let _ = changed;
+    bump_region_epochs(at, end);
 }
 
 fn remapped_notify(at: usize, end: usize) {

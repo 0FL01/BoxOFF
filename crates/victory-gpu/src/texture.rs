@@ -305,6 +305,7 @@ struct Last {
     hash: Option<TexHash>,
     gen_digest: Option<u64>,
     asked: u64,
+    clean_epoch: Option<u64>,
     hot_until: u64,
     /// How often in a row it had not changed, and the frame to look at it
     /// next in.
@@ -581,40 +582,75 @@ impl Staging {
         (self.memory as usize, self.layout.reach(self.skip) as usize)
     }
 
+    pub(crate) fn is_not_watched(&self) -> bool {
+        self.not_watched.load(Ordering::Relaxed)
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all). Returns `true` when the
     /// staging buffer received new contents that must be copied to the host
     /// texture (including initial upload).
     pub(crate) fn refresh(&self) -> bool {
+        self.refresh_with(false)
+    }
+
+    /// Submission-thread variant that participates in `watch::ask_once`.
+    pub(crate) fn refresh_in_submit(&self) -> bool {
+        self.refresh_with(true)
+    }
+
+    fn refresh_with(&self, use_ahead: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let (read, dirty) = self.refresh_now();
+        let (read, dirty) = self.refresh_now_with(use_ahead);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
         dirty
     }
 
-    /// Returns `(bytes_read, dirty)`.
+    #[cfg(test)]
     fn refresh_now(&self) -> (usize, bool) {
+        self.refresh_now_with(false)
+    }
+
+    /// Returns `(bytes_read, dirty)`.
+    fn refresh_now_with(&self, use_ahead: bool) -> (usize, bool) {
         // The larger mips' memory may be another texture's.
         let size = self.layout.reach(self.skip) as usize;
         let start = self.memory as usize;
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let last = &mut *last;
         if !self.not_watched.load(Ordering::Relaxed) {
-            if let Some((now, written)) = crate::watch::writes_direct(start, start + size) {
+            if use_ahead
+                && last.asked != 0
+                && let Some(clean_ep) = last.clean_epoch
+                && crate::watch::ahead_covers(start, start + size).is_some()
+                && crate::watch::region_epoch(start, start + size) == clean_ep
+            {
+                return (0, false);
+            }
+            let res = if use_ahead {
+                crate::watch::writes(start, start + size, false)
+            } else {
+                crate::watch::writes_direct(start, start + size)
+            };
+            if let Some((now, written)) = res {
                 if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                    last.clean_epoch = Some(crate::watch::region_epoch(start, start + size));
                     return (0, false);
                 }
                 if last.asked == 0 {
+                    let ep = crate::watch::region_epoch(start, start + size);
                     if !with_tiled_copy(self.memory, size, |tiled| self.detile(tiled)) {
                         last.asked = 0;
+                        last.clean_epoch = None;
                         last.hash = None;
                         last.gen_digest = None;
                         return (size, false);
                     }
                     last.asked = now;
+                    last.clean_epoch = Some(ep);
                     last.dirty.clear();
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -623,6 +659,7 @@ impl Staging {
                 let changed = changed_byte_ranges(start, size, &written, last.asked);
                 if changed.is_empty() {
                     last.asked = now;
+                    last.clean_epoch = Some(crate::watch::region_epoch(start, start + size));
                     return (0, false);
                 }
                 let mut subs = Vec::new();
@@ -647,8 +684,10 @@ impl Staging {
                 }
                 if subs.is_empty() {
                     last.asked = now;
+                    last.clean_epoch = Some(crate::watch::region_epoch(start, start + size));
                     return (0, false);
                 }
+                let ep = crate::watch::region_epoch(start, start + size);
                 let (read, ok) = if full_read {
                     let ok = with_tiled_copy(self.memory, size, |tiled| self.detile(tiled));
                     if ok {
@@ -668,16 +707,19 @@ impl Staging {
                 };
                 if !ok {
                     last.asked = 0;
+                    last.clean_epoch = None;
                     last.hash = None;
                     last.gen_digest = None;
                     return (read, false);
                 }
                 last.asked = now;
+                last.clean_epoch = Some(ep);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexWatched, read as u64);
                 return (read, true);
             }
             self.not_watched.store(true, Ordering::Relaxed);
+            last.clean_epoch = None;
         }
         // Check backoff BEFORE probing `committed` (which touches every page):
         // static textures skip both page probing and BLAKE3 hashing in O(1),
@@ -696,24 +738,36 @@ impl Staging {
         let guard_on = !cfg!(test) && texture_guard_enabled() && mode != crate::resource::Textures::Always;
         let mut blind = false;
         let guarded = if guard_on {
-            if let Some((now, written)) = crate::watch::writes(start, start + size, true) {
-                const HASH_EVERY: u64 = 8;
+            const HASH_EVERY: u64 = 8;
+            if last.hot_until == 0 {
+                last.hot_until = frame + HOT_FRAMES;
+            }
+            let turn = frame
+                .wrapping_add((start >> 16) as u64)
+                .is_multiple_of(HASH_EVERY);
+            let hot = frame < last.hot_until;
+            if !rewritten
+                && last.asked != 0
+                && let Some(clean_ep) = last.clean_epoch
+                && crate::watch::is_clean_guarded(start, start + size, clean_ep)
+            {
+                if !turn && !hot {
+                    return (0, false);
+                }
+                blind = true;
+                true
+            } else if let Some((now, written)) = crate::watch::writes(start, start + size, true) {
                 let unwritten =
                     !rewritten && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
                 last.asked = now;
-                if last.hot_until == 0 {
-                    last.hot_until = frame + HOT_FRAMES;
-                }
-                let turn = frame
-                    .wrapping_add((start >> 16) as u64)
-                    .is_multiple_of(HASH_EVERY);
-                let hot = frame < last.hot_until;
+                last.clean_epoch = Some(crate::watch::region_epoch(start, start + size));
                 if unwritten && !turn && !hot {
                     return (0, false);
                 }
                 blind = unwritten;
                 true
             } else {
+                last.clean_epoch = None;
                 false
             }
         } else {
@@ -810,6 +864,7 @@ impl Staging {
             if !self.detile(tiled) {
                 last.hash = None;
                 last.asked = 0;
+                last.clean_epoch = None;
                 last.gen_digest = None;
                 return (size, false);
             }
@@ -1428,7 +1483,7 @@ pub(crate) fn create_staging(
             (buffer, data, Some(slot))
         }
         None => {
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer_host(total)?;
             (buffer, data, None)
         }
     };

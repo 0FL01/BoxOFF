@@ -2062,9 +2062,12 @@ impl Shadow {
         if let Some(root) = self.sparse.as_ref().and_then(|s| s.of.as_ref()) {
             return root.update_spans(spans, lazy);
         }
+        let mode = self.watched.load(Ordering::Relaxed);
+        let guarded_epochs =
+            mode == WATCHED_GUARDED && sparse_epochs_enabled() && !self.page_epochs.is_empty();
         if spans.len() <= 1
             || self.direct.is_some()
-            || self.watched.load(Ordering::Relaxed) != 1
+            || (mode != 1 && !guarded_epochs)
         {
             return spans
                 .iter()
@@ -2117,36 +2120,51 @@ impl Shadow {
                 .map(|&(from, to)| self.update_lazily(from, to - from, lazy))
                 .sum();
         }
-        if !self.page_epochs.is_empty()
-            && clamped
-                .iter()
-                .all(|&(from, to)| {
+        if !self.page_epochs.is_empty() {
+            let base = start / PAGE;
+            let max_p = base + self.page_epochs.len();
+            let all_clean = crate::watch::with_ahead_pages(|page_in_ahead| {
+                clamped.iter().all(|&(from, to)| {
                     let p0 = from / PAGE;
                     let p1 = (to - 1) / PAGE;
-                    crate::watch::ahead_covers(from, to).is_some()
-                        && (from >= (p0 * PAGE).max(start) && to <= ((p1 + 1) * PAGE).min(end))
-                        && p1 < self.page_epochs.len() + start / PAGE
+                    from >= (p0 * PAGE).max(start)
+                        && to <= ((p1 + 1) * PAGE).min(end)
+                        && p1 < max_p
                         && (p0..=p1).all(|p| {
-                            let ep = self.page_epochs[p - start / PAGE].load(Ordering::Acquire);
-                            (ep & PAGE_FLAG_WW) != 0
-                                && (ep & PAGE_EPOCH_MASK) != 0
-                                && (ep & PAGE_EPOCH_MASK)
-                                    == (crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK)
+                            let ep = self.page_epochs[p - base].load(Ordering::Acquire);
+                            let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
+                            if (ep & PAGE_FLAG_WW) != 0 {
+                                (ep & PAGE_EPOCH_MASK) != 0
+                                    && (ep & PAGE_EPOCH_MASK) == live
+                                    && page_in_ahead(p)
+                            } else if guarded_epochs {
+                                ep != 0 && ep == live
+                            } else {
+                                false
+                            }
                         })
                 })
-        {
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                for &(from, to) in &clamped {
-                    let n = (to - from) as u64;
-                    add(C::Checked, n);
-                    add(C::Unchanged, n);
-                    add(C::Skipped, 1);
-                    add(C::SkippedBytes, n);
+            });
+            if all_clean {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    for &(from, to) in &clamped {
+                        let n = (to - from) as u64;
+                        add(C::Checked, n);
+                        add(C::Unchanged, n);
+                        add(C::Skipped, 1);
+                        add(C::SkippedBytes, n);
+                    }
                 }
+                return 0;
             }
-            return 0;
+        }
+        if guarded_epochs {
+            return clamped
+                .iter()
+                .map(|&(from, to)| self.update_free(from, to, lazy))
+                .sum();
         }
         let mut copied = 0usize;
         let mut i = 0;
@@ -2432,15 +2450,27 @@ impl Shadow {
             return;
         }
         if let Some((root, _)) = self.sparse_root() {
-            if root.is_guarded_known() {
-                return;
-            }
             let Some(end) = address.checked_add(len) else {
                 return;
             };
             let (rstart, rend) = (root.start as usize, (root.start + root.len) as usize);
             let (from, to) = (address.max(rstart), end.min(rend));
             if from < to && !crate::watch::is_known_view_span(from, to) {
+                if root.is_guarded_known() {
+                    if !sparse_epochs_enabled() || root.page_epochs.is_empty() {
+                        return;
+                    }
+                    let base = rstart / PAGE;
+                    let (p0, p1) = (from / PAGE, (to - 1) / PAGE);
+                    if p1 < base + root.page_epochs.len()
+                        && (p0..=p1).all(|p| {
+                            let ep = root.page_epochs[p - base].load(Ordering::Relaxed);
+                            ep != 0 && (ep & PAGE_FLAG_WW) == 0
+                        })
+                    {
+                        return;
+                    }
+                }
                 out.push((root.root_key(), from, to));
             }
             return;
@@ -4753,8 +4783,10 @@ impl Shadow {
                 map_tiles(&alias.buffer, &shifted);
             }
         }
-        let fence = crate::host::in_flight_fence().saturating_add(2);
-        drop(RetiredTiles {
+        let fence = crate::host::in_flight_fence()
+            .max(crate::host::finished_fence())
+            .saturating_add(4);
+        crate::host::retire(RetiredTiles {
             fence,
             tiles: retired,
         });
