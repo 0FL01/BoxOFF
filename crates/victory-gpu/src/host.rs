@@ -201,6 +201,7 @@ struct RelayFetch {
 // SAFETY: free-threaded D3D12 objects + event owned solely by `relay_worker`.
 unsafe impl Send for RelayFetch {}
 
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter()
         .position(|f| f.is_some_and(|f| f > completed))
@@ -418,17 +419,18 @@ fn relay_worker() {
                 LINE_LANDED.notify_all();
                 continue;
             };
-            let fences: Vec<Option<u64>> = line
-                .line
-                .iter()
-                .map(|l| match l {
-                    Late::Run(f) => Some(f.fence),
-                    _ => None,
-                })
-                .collect();
-            let n = landable(&fences, completed);
+            let mut n = 0usize;
+            let mut target = 0u64;
+            for l in &line.line {
+                if let Late::Run(f) = l
+                    && f.fence > completed
+                {
+                    target = f.fence;
+                    break;
+                }
+                n += 1;
+            }
             if n == 0 {
-                let target = fences.iter().flatten().copied().next().unwrap_or(0);
                 drop(line);
                 if target != 0 {
                     let spin_until =
@@ -522,9 +524,11 @@ pub(crate) struct Host {
     in_flight: Mutex<std::collections::VecDeque<InFlight>>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
+    rtv_start: usize,
     rtv_size: u32,
     /// A ring of depth views, used as `rtvs`.
     dsvs: ID3D12DescriptorHeap,
+    dsv_start: usize,
     dsv_size: u32,
     next_dsv: AtomicU32,
     /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
@@ -931,6 +935,8 @@ impl Host {
                     ..Default::default()
                 })?;
             let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+            let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
+            let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
             Ok(Host {
                 device,
                 depth_bounds_supported,
@@ -941,8 +947,10 @@ impl Host {
                 in_flight: Mutex::new(std::collections::VecDeque::new()),
                 event,
                 rtvs,
+                rtv_start,
                 rtv_size,
                 dsvs,
+                dsv_start,
                 dsv_size,
                 next_dsv: AtomicU32::new(0),
                 messages,
@@ -1330,6 +1338,7 @@ mod tests {
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    list_cmd: Option<ID3D12CommandList>,
     pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
@@ -1351,6 +1360,7 @@ pub(crate) struct HostList {
     pending_barriers: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    prelude_cmd: Option<ID3D12CommandList>,
     prelude2: Option<ID3D12GraphicsCommandList2>,
     /// What the title's list held for this recording, if the title reset or
     /// released it while a submission of it was still to run.
@@ -1403,8 +1413,11 @@ pub(crate) struct HostList {
     gather: Mutex<Gather>,
     /// Lock-free mirror of `gather.closed` (1), `!gather.runs.is_empty()` (2), `gather.buf_written` (4).
     gather_state: std::sync::atomic::AtomicU8,
+    has_gather_sets: std::sync::atomic::AtomicBool,
     /// Lock-free mirror of `deferred.budget_zeroed`.
     budget_zeroed: std::sync::atomic::AtomicBool,
+    /// Raw pointer of the `indirect_args` scratch buffer currently in `INDIRECT_ARGUMENT` (`0` when `COMMON`).
+    indirect_readable: std::sync::atomic::AtomicUsize,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -1506,7 +1519,7 @@ fn card_budget() -> bool {
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = std::collections::HashMap<
+type States = crate::fx::Map<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
 >;
@@ -1828,9 +1841,9 @@ struct Deferred {
     wait_marks: Vec<usize>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
-    /// Raw pointer of the `indirect_args` scratch buffer currently left in
-    /// `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT` (`0` when `COMMON`).
-    indirect_readable: usize,
+    /// Ranges already passed to `shadow::declare` since the last reset/copy/`FILLED_GEN` bump.
+    declared: crate::fx::Set<(u64, u64)>,
+    declared_gen: u64,
 }
 
 impl Deferred {
@@ -1854,10 +1867,11 @@ impl Deferred {
         self.waits.clear();
         self.marks.clear();
         self.wait_marks.clear();
+        self.declared.clear();
+        self.declared_gen = 0;
         self.prefilled = 0;
         self.early = 0;
         self.budget_zeroed = false;
-        self.indirect_readable = 0;
         if self.copies.capacity() > 16_384 {
             self.copies.shrink_to(4096);
         }
@@ -1878,6 +1892,9 @@ impl Deferred {
         }
         if self.kept_ptrs.capacity() > 8_192 {
             self.kept_ptrs.shrink_to(1024);
+        }
+        if self.declared.capacity() > 8_192 {
+            self.declared.shrink_to(1024);
         }
     }
 }
@@ -2040,6 +2057,7 @@ impl Host {
                 list6: list.cast().ok(),
                 list7: list.cast().ok(),
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
+                list_cmd: list.cast().ok(),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -2047,6 +2065,7 @@ impl Host {
                 states: Mutex::default(),
                 pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 prelude2: prelude.cast().ok(),
+                prelude_cmd: prelude.cast().ok(),
                 prelude: (prelude_allocator, prelude),
                 kept: Mutex::default(),
                 work: std::sync::atomic::AtomicUsize::new(0),
@@ -2055,7 +2074,9 @@ impl Host {
                 clamp_chunks: Mutex::default(),
                 gather: Mutex::default(),
                 gather_state: std::sync::atomic::AtomicU8::new(0),
+                has_gather_sets: std::sync::atomic::AtomicBool::new(false),
                 budget_zeroed: std::sync::atomic::AtomicBool::new(false),
+                indirect_readable: std::sync::atomic::AtomicUsize::new(0),
                 pipelines: Mutex::default(),
                 queries: Mutex::default(),
                 budget: OnceLock::new(),
@@ -2203,6 +2224,9 @@ impl Host {
     /// Whether a submission is still to be waited for and finished.
     fn has_in_flight(&self) -> bool {
         if relay() {
+            if !LINE_ACTIVE.load(Ordering::Acquire) {
+                return false;
+            }
             let l = LINE.lock().unwrap_or_else(|e| e.into_inner());
             return !l.line.is_empty() || l.settling;
         }
@@ -2713,7 +2737,8 @@ impl Host {
             if !allow_multi {
                 self.drain_in_flight_locked(&mut submitted);
             } else {
-                let has_written = !LINE.lock().unwrap_or_else(|e| e.into_inner()).written.is_empty();
+                let has_written = LINE_ACTIVE.load(Ordering::Acquire)
+                    && !LINE.lock().unwrap_or_else(|e| e.into_inner()).written.is_empty();
                 if has_written {
                     let read_checks = collect_read_checks(runs);
                     if !read_checks.is_empty()
@@ -2726,7 +2751,9 @@ impl Host {
                         }
                     }
                 }
-                relay_wait(WHY_MOST, |l| l.lists < late_most());
+                if LINE_ACTIVE.load(Ordering::Acquire) {
+                    relay_wait(WHY_MOST, |l| l.lists < late_most());
+                }
                 if crate::card::any_active()
                     && self.card_engine().is_some_and(|e| {
                         e.lock().unwrap_or_else(|e| e.into_inner()).results_low()
@@ -3025,7 +3052,7 @@ impl Host {
                     ));
                 }
             }
-            lists.push(list.list.cast().ok());
+            lists.push(list.list_cmd.clone());
         }
         for (at, prelude) in record_preludes(&later) {
             lists[at] = prelude;
@@ -3795,10 +3822,11 @@ impl Host {
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.rtv_start + (slot * self.rtv_size) as usize,
+        };
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.rtv_size) as usize;
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
             handle
@@ -3812,10 +3840,11 @@ impl Host {
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.dsv_start + (slot * self.dsv_size) as usize,
+        };
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
@@ -4167,7 +4196,9 @@ impl HostList {
             }
         }
         self.gather_state.store(0, Ordering::Release);
+        self.has_gather_sets.store(false, Ordering::Relaxed);
         self.budget_zeroed.store(false, Ordering::Release);
+        self.indirect_readable.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
@@ -4449,12 +4480,15 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32, u32)> {
         let texture = crate::resource::host_resource(resource)?;
-        let copy = crate::resource::host_copy(resource)?;
-        let wanted = legal_for(copy.flags, wanted);
+        let host_tex = crate::resource::host_tex(resource)?;
+        let wanted = legal_for(host_tex.flags, wanted);
+        let key = std::ptr::from_ref(host_tex) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.map.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.map.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                if let Some(copy) = crate::resource::host_copy(resource) {
+                    v.insert((wanted, wanted, copy));
+                }
                 self.changed_something();
                 None
             }
@@ -4544,9 +4578,12 @@ impl HostList {
                 })
             })
             .collect();
-        let gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        let gathered = gather.sets.iter().any(|s| s.records() > 0);
-        drop(gather);
+        let gathered = if self.has_gather_sets.load(Ordering::Acquire) {
+            let gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+            gather.sets.iter().any(|s| s.records() > 0)
+        } else {
+            false
+        };
         let card_budget = match self.budget.get().and_then(|o| o.as_ref()) {
             Some(Budget::Card(b)) if budget_zeroed => Some(b.clone()),
             _ => None,
@@ -4642,7 +4679,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        self.prelude_cmd.clone()
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -4768,9 +4805,21 @@ impl HostList {
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
         deferred.filled.clear();
+        deferred.declared.clear();
         drop(deferred);
         self.changed_table_state();
         self.copy_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// Marks `(address, len)` as already processed by `shadow::declare` on this
+    /// list, invalidating when `filled_gen` changes.
+    pub(crate) fn mark_declared(&self, address: u64, len: u64, filled_gen: u64) -> bool {
+        let mut deferred = self.deferred();
+        if deferred.declared_gen != filled_gen {
+            deferred.declared.clear();
+            deferred.declared_gen = filled_gen;
+        }
+        deferred.declared.insert((address, len))
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -4786,13 +4835,18 @@ impl HostList {
     /// until a title copy intervenes.
     pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
         let key = (src as usize, len as usize);
-        let known = self.deferred().filled.get(&key).copied();
-        if known.is_some() {
-            return known;
+        if let Some(&known) = self.deferred().filled.get(&key) {
+            return Some(known);
         }
         let (gpu, to) = self.scratch(len)?;
-        self.defer_fill(to, src, len as usize);
-        self.deferred().filled.insert(key, gpu);
+        let mut deferred = self.deferred();
+        if let Some(&known) = deferred.filled.get(&key) {
+            return Some(known);
+        }
+        deferred
+            .copies
+            .push(Step::Fill(to as usize, src as usize, len as usize));
+        deferred.filled.insert(key, gpu);
         Some(gpu)
     }
 
@@ -4904,6 +4958,21 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.writes.push((dst as usize, what, bytes));
         deferred.marks.push(work);
+    }
+
+    /// Appends a batch of bottom-of-pipe writes under a single `deferred` lock.
+    pub(crate) fn defer_writes(&self, writes: &[(usize, crate::queue::Written, usize)]) {
+        if writes.is_empty() {
+            return;
+        }
+        let work = self.work.load(Ordering::Relaxed);
+        let mut deferred = self.deferred();
+        deferred.writes.reserve(writes.len());
+        deferred.marks.reserve(writes.len());
+        for &(dst, what, bytes) in writes {
+            deferred.writes.push((dst, what, bytes));
+            deferred.marks.push(work);
+        }
     }
 
     /// The list's memory waits and writes in order, with how many draws and
@@ -5203,6 +5272,7 @@ impl HostList {
         let dst_at = set.slot(src, src_id, offset, (kind, stride))?;
         let out_scratch = set.scratch.clone();
         gather.sets.push(set);
+        self.has_gather_sets.store(true, Ordering::Release);
         Some((out_scratch, u64::from(dst_at), false))
     }
 
@@ -5591,12 +5661,13 @@ impl HostList {
     /// there was one per indirect execution), and the list ends as it
     /// begins however it is submitted.
     fn indirect_common(&self, scratch: &ID3D12Resource) {
+        let raw = scratch.as_raw() as usize;
+        if self
+            .indirect_readable
+            .compare_exchange(raw, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
         {
-            let mut deferred = self.deferred();
-            if deferred.indirect_readable != scratch.as_raw() as usize {
-                return;
-            }
-            deferred.indirect_readable = 0;
+            return;
         }
         let barrier = transition(
             scratch,
@@ -5614,7 +5685,7 @@ impl HostList {
     /// common: the state a buffer is made in, and the one a recording
     /// leaves it in when it closes or replaces it ([`HostList::indirect_common`]).
     pub(crate) fn indirect_state(&self, scratch: &ID3D12Resource) -> D3D12_RESOURCE_STATES {
-        if self.deferred().indirect_readable == scratch.as_raw() as usize {
+        if self.indirect_readable.load(Ordering::Relaxed) == scratch.as_raw() as usize {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
         } else {
             D3D12_RESOURCE_STATE_COMMON
@@ -5625,7 +5696,8 @@ impl HostList {
     /// arguments. It stays so for every execution that reads it, until the
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
-        self.deferred().indirect_readable = scratch.as_raw() as usize;
+        self.indirect_readable
+            .store(scratch.as_raw() as usize, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -6540,6 +6612,17 @@ impl Batch {
     /// the copy-back.
     fn gpu_write(&mut self, at: usize, len: usize) {
         if let Some(end) = at.checked_add(len).filter(|&e| e > at) {
+            if let Some(last) = self.gpu_writes.last_mut()
+                && at <= last.1
+                && last.0 <= end
+            {
+                last.0 = last.0.min(at);
+                last.1 = last.1.max(end);
+                return;
+            }
+            if self.gpu_writes.iter().any(|&(a, b)| a <= at && end <= b) {
+                return;
+            }
             self.gpu_writes.push((at, end));
         }
     }
@@ -7317,26 +7400,6 @@ fn wide_pool() -> &'static Pool {
     WIDE_POOL.get_or_init(|| spawn_pool("victory-wide", wide_threads()))
 }
 
-thread_local! {
-    static IN_WIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-fn in_wide_job() -> bool {
-    IN_WIDE.with(|n| n.get() > 0)
-}
-
-fn in_wide<R>(f: impl FnOnce() -> R) -> R {
-    struct Unmark;
-    impl Drop for Unmark {
-        fn drop(&mut self) {
-            IN_WIDE.with(|n| n.set(n.get().saturating_sub(1)));
-        }
-    }
-    IN_WIDE.with(|n| n.set(n.get() + 1));
-    let _unmark = Unmark;
-    f()
-}
-
 fn push_split_jobs(
     jobs: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     shadow: std::sync::Arc<crate::shadow::Shadow>,
@@ -7482,6 +7545,24 @@ pub(crate) fn copy_mapped_wc(dst: *mut u8, src: *const u8, len: usize) {
     copy_mapped_inner(dst, src, len, false, true);
 }
 
+/// Like [`copy_mapped_wc`], omitting the trailing `sfence` when user-mode WC
+/// succeeds so callers copying many tiles can issue a single [`fence_wc`] at
+/// the end of the batch.
+pub(crate) fn copy_mapped_wc_nofence(dst: *mut u8, src: *const u8, len: usize) {
+    if !try_user_copy_wc_nofence(dst, src, len) {
+        copy_mapped_inner(dst, src, len, false, true);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fence_wc() {
+    // SAFETY: drains non-temporal WC stores emitted by `copy_mapped_wc_nofence`.
+    unsafe { core::arch::x86_64::_mm_sfence() };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn fence_wc() {}
+
 fn copy_mapped_inner(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, wc: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -7503,7 +7584,7 @@ fn copy_mapped_inner(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, 
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     let private_holes = crate::watch::private_holes_enabled();
-    let wide = !title_dst && len >= WIDE_READ_MIN && wide_available() && !in_wide_job();
+    let wide = !title_dst && len >= WIDE_READ_MIN && wide_available();
     let whole = if wide {
         read_wide_inner(src, dst, len, wc)
     } else {
@@ -7598,11 +7679,26 @@ fn read_sparse_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) {
 }
 
 fn read_pieces_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+    };
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
         if !read_inner(at as *const u8, to, n, wc) {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let sz = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            if sz == size_of_val(&info)
+                && (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS)
+                && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at + n
+            {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                // SAFETY: inside the destination, which is mapped.
+                unsafe { to.write_bytes(0, n) };
+                return;
+            }
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
                 if !read_inner(at as *const u8, to, n, wc) {
@@ -7622,10 +7718,18 @@ core::arch::global_asm!(
     ".globl victory_safe_copy_start",
     ".globl victory_safe_copy_end",
     ".globl victory_safe_copy_fault",
+    ".globl victory_safe_copy_avx2",
+    ".globl victory_safe_copy_avx2_start",
+    ".globl victory_safe_copy_avx2_end",
+    ".globl victory_safe_copy_avx2_fault",
     ".globl victory_safe_copy_wc",
     ".globl victory_safe_copy_wc_start",
     ".globl victory_safe_copy_wc_end",
     ".globl victory_safe_copy_wc_fault",
+    ".globl victory_safe_copy_wc_nofence",
+    ".globl victory_safe_copy_wc_nofence_start",
+    ".globl victory_safe_copy_wc_nofence_end",
+    ".globl victory_safe_copy_wc_nofence_fault",
     ".globl victory_safe_hash64",
     ".globl victory_safe_hash64_start",
     ".globl victory_safe_hash64_end",
@@ -7647,6 +7751,83 @@ core::arch::global_asm!(
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_avx2:",
+    "test r8, r8",
+    "jz 29f",
+    "cmp r8, 32",
+    "jae 24f",
+    "victory_safe_copy_avx2_start:",
+    "cmp r8, 8",
+    "jb 22f",
+    "21:",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "cmp r8, 8",
+    "jae 21b",
+    "22:",
+    "cmp r8, 4",
+    "jb 23f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "23:",
+    "test r8, r8",
+    "jz 29f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 23b",
+    "jmp 29f",
+    "24:",
+    "cmp r8, 128",
+    "jb 26f",
+    "25:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 25b",
+    "26:",
+    "cmp r8, 32",
+    "jb 28f",
+    "27:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 27b",
+    "28:",
+    "test r8, r8",
+    "jz 280f",
+    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm0",
+    "victory_safe_copy_avx2_end:",
+    "280:",
+    "vzeroupper",
+    "29:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_copy_avx2_fault:",
+    "vzeroupper",
+    "xor eax, eax",
     "ret",
     "victory_safe_copy_wc:",
     "mov r10, rsi",
@@ -7726,6 +7907,83 @@ core::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    "victory_safe_copy_wc_nofence:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "cmp r8, 64",
+    "jae 31f",
+    "cmp r8, 32",
+    "jb 30f",
+    "victory_safe_copy_wc_nofence_start:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
+    "jmp 36f",
+    "30:",
+    "test r8, r8",
+    "jz 36f",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "rep movsb",
+    "jmp 36f",
+    "31:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and eax, 31",
+    "mov r9d, 32",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    "cmp r8, 128",
+    "jb 33f",
+    "32:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 32b",
+    "33:",
+    "cmp r8, 32",
+    "jb 35f",
+    "34:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 34b",
+    "35:",
+    "test r8, r8",
+    "jz 36f",
+    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm0",
+    "36:",
+    "victory_safe_copy_wc_nofence_end:",
+    "vzeroupper",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_wc_nofence_fault:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
     "victory_safe_hash64:",
     "test rdx, rdx",
     "jz 3f",
@@ -7768,10 +8026,18 @@ unsafe extern "C" {
     static victory_safe_copy_start: u8;
     static victory_safe_copy_end: u8;
     static victory_safe_copy_fault: u8;
+    fn victory_safe_copy_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static victory_safe_copy_avx2_start: u8;
+    static victory_safe_copy_avx2_end: u8;
+    static victory_safe_copy_avx2_fault: u8;
     fn victory_safe_copy_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
     static victory_safe_copy_wc_start: u8;
     static victory_safe_copy_wc_end: u8;
     static victory_safe_copy_wc_fault: u8;
+    fn victory_safe_copy_wc_nofence(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static victory_safe_copy_wc_nofence_start: u8;
+    static victory_safe_copy_wc_nofence_end: u8;
+    static victory_safe_copy_wc_nofence_fault: u8;
     fn victory_safe_hash64(src: *const u8, blocks64: usize, state: *mut u64) -> u32;
     static victory_safe_hash64_start: u8;
     static victory_safe_hash64_end: u8;
@@ -7803,7 +8069,11 @@ fn ensure_safe_copy_veh() {
         let rip = ctx.Rip as usize;
         let start = (&raw const victory_safe_copy_start) as usize;
         let end = (&raw const victory_safe_copy_end) as usize;
-        if rip >= start && rip < end {
+        let a_start = (&raw const victory_safe_copy_avx2_start) as usize;
+        let a_end = (&raw const victory_safe_copy_avx2_end) as usize;
+        let in_plain = rip >= start && rip < end;
+        let in_avx2 = rip >= a_start && rip < a_end;
+        if in_plain || in_avx2 {
             const WRITE: usize = 1;
             if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                 && r.NumberParameters >= 2
@@ -7812,13 +8082,23 @@ fn ensure_safe_copy_veh() {
             {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            ctx.Rip = (&raw const victory_safe_copy_fault) as u64;
+            ctx.Rip = if in_avx2 {
+                (&raw const victory_safe_copy_avx2_fault) as u64
+            } else {
+                (&raw const victory_safe_copy_fault) as u64
+            };
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         let wc_start = (&raw const victory_safe_copy_wc_start) as usize;
         let wc_end = (&raw const victory_safe_copy_wc_end) as usize;
         if rip >= wc_start && rip < wc_end {
             ctx.Rip = (&raw const victory_safe_copy_wc_fault) as u64;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        let wcn_start = (&raw const victory_safe_copy_wc_nofence_start) as usize;
+        let wcn_end = (&raw const victory_safe_copy_wc_nofence_end) as usize;
+        if rip >= wcn_start && rip < wcn_end {
+            ctx.Rip = (&raw const victory_safe_copy_wc_nofence_fault) as u64;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         let h_start = (&raw const victory_safe_hash64_start) as usize;
@@ -7877,6 +8157,35 @@ fn try_user_copy(dst: *mut u8, src: *const u8, len: usize) -> Option<bool> {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn try_user_copy_wc_nofence(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if kernel_copy() || !has_avx2_wc() {
+        return false;
+    }
+    let (d, s) = (dst as usize, src as usize);
+    if len == 0 {
+        return true;
+    }
+    if d < 0x10000 || s < 0x10000 {
+        return false;
+    }
+    let (Some(d_end), Some(s_end)) = (d.checked_add(len), s.checked_add(len)) else {
+        return false;
+    };
+    if d < s_end && s < d_end {
+        return false;
+    }
+    ensure_safe_copy_veh();
+    // SAFETY: leaf assembly uses only volatile registers, aligns `dst` to 32 bytes
+    // before `vmovntdq`, executes `vzeroupper`, and recovers via VEH; caller issues `fence_wc()`.
+    unsafe { victory_safe_copy_wc_nofence(dst, src, len) != 0 }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn try_user_copy_wc_nofence(_dst: *mut u8, _src: *const u8, _len: usize) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn try_user_copy_inner(dst: *mut u8, src: *const u8, len: usize, wc: bool) -> Option<bool> {
     if kernel_copy() {
         return None;
@@ -7897,10 +8206,15 @@ fn try_user_copy_inner(dst: *mut u8, src: *const u8, len: usize, wc: bool) -> Op
         return None;
     }
     ensure_safe_copy_veh();
-    if wc && has_avx2_wc() {
-        // SAFETY: leaf assembly uses only volatile registers, aligns `dst` to 32 bytes
-        // before `vmovntdq`, executes `sfence` + `vzeroupper`, and recovers via VEH.
-        return Some(unsafe { victory_safe_copy_wc(dst, src, len) != 0 });
+    if has_avx2_wc() {
+        if wc {
+            // SAFETY: leaf assembly uses only volatile registers, aligns `dst` to 32 bytes
+            // before `vmovntdq`, executes `sfence` + `vzeroupper`, and recovers via VEH.
+            return Some(unsafe { victory_safe_copy_wc(dst, src, len) != 0 });
+        }
+        // SAFETY: leaf assembly uses only volatile registers, 256-bit `vmovdqu` / scalar tail,
+        // and recovers via VEH (including `try_open_guarded` write recovery).
+        return Some(unsafe { victory_safe_copy_avx2(dst, src, len) != 0 });
     }
     // SAFETY: leaf assembly uses only volatile registers and recovers via VEH
     // if `src` or `dst` hits an unmapped page.
@@ -7977,16 +8291,14 @@ fn read_wide_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) -> bool {
         // `[src + from..to)` and `[dst + from..to)` are disjoint slices of the caller's range.
         unsafe {
             let ctx = &*ctx.cast::<Ctx>();
-            in_wide(|| {
-                if !read_inner(
-                    (ctx.src as *const u8).add(from),
-                    (ctx.dst as *mut u8).add(from),
-                    to - from,
-                    ctx.wc,
-                ) {
-                    ctx.whole.store(false, Ordering::Relaxed);
-                }
-            });
+            if !read_inner(
+                (ctx.src as *const u8).add(from),
+                (ctx.dst as *mut u8).add(from),
+                to - from,
+                ctx.wc,
+            ) {
+                ctx.whole.store(false, Ordering::Relaxed);
+            }
         }
     }
     let ctx = Ctx {
@@ -8052,8 +8364,19 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     if len == 0 || write(dst as usize, len) {
         return;
     }
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+    };
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let sz = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            if sz == size_of_val(&info)
+                && (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS)
+                && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at + n
+            {
+                return;
+            }
             for_pieces(at, n, 4 << 10, |at, n| {
                 write(at, n);
             });

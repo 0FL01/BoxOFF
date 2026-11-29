@@ -123,10 +123,16 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = match self.desc.kind {
+            0 => 5u32,
+            1 => 4,
+            2 | 3 => 7,
+            _ => return None,
+        };
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -390,6 +396,9 @@ impl View {
     fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
+            View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] != 1 => {
+                false
+            }
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()
             }
@@ -673,6 +682,96 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize> Drop
 type ShapeArena = ShapeArenaCore<11, 2048, 2048>;
 const _: () = assert!(ShapeArena::CAPACITY == SHAPES);
 
+type GenSlab<const SLAB_LEN: usize> = [std::sync::atomic::AtomicU32; SLAB_LEN];
+
+fn alloc_gen_slab<const SLAB_LEN: usize>() -> *mut GenSlab<SLAB_LEN> {
+    let mut vec = Vec::with_capacity(SLAB_LEN);
+    vec.resize_with(SLAB_LEN, || std::sync::atomic::AtomicU32::new(0));
+    let boxed: Box<GenSlab<SLAB_LEN>> = vec
+        .into_boxed_slice()
+        .try_into()
+        .expect("gen slab length matches SLAB_LEN");
+    Box::into_raw(boxed)
+}
+
+/// Wait-free segmented generation table mirroring live [`Views::current`] entries (`0` = unallocated/freed).
+struct GenArenaCore<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize> {
+    published: CacheAlignedU32,
+    slabs: [std::sync::atomic::AtomicPtr<GenSlab<SLAB_LEN>>; MAX_SLABS],
+}
+
+impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
+    GenArenaCore<SLAB_BITS, SLAB_LEN, MAX_SLABS>
+{
+    const CAPACITY: usize = SLAB_LEN * MAX_SLABS;
+    const SLAB_MASK: usize = SLAB_LEN - 1;
+
+    const fn new() -> Self {
+        Self {
+            published: CacheAlignedU32(std::sync::atomic::AtomicU32::new(0)),
+            slabs: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_SLABS],
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: u32) -> u32 {
+        let published = self.published.0.load(std::sync::atomic::Ordering::Acquire);
+        if idx >= published {
+            return 0;
+        }
+        let slab_idx = (idx as usize) >> SLAB_BITS;
+        let slot_idx = (idx as usize) & Self::SLAB_MASK;
+        let ptr = self.slabs[slab_idx].load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `idx < published` (`Acquire`) guarantees `slabs[slab_idx]` is live.
+        unsafe { (*ptr)[slot_idx].load(std::sync::atomic::Ordering::Acquire) }
+    }
+
+    /// SAFETY: Caller holds exclusive `ViewRegistryCore::state` write lock.
+    unsafe fn set_exclusive(&self, idx: u32, generation: u32) {
+        if (idx as usize) >= Self::CAPACITY {
+            return;
+        }
+        let slab_idx = (idx as usize) >> SLAB_BITS;
+        let slot_idx = (idx as usize) & Self::SLAB_MASK;
+        let mut ptr = self.slabs[slab_idx].load(std::sync::atomic::Ordering::Relaxed);
+        if ptr.is_null() {
+            ptr = alloc_gen_slab::<SLAB_LEN>();
+            self.slabs[slab_idx].store(ptr, std::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: exclusive writer + `slot_idx < SLAB_LEN`.
+        unsafe { (*ptr)[slot_idx].store(generation, std::sync::atomic::Ordering::Release) };
+        let pub_now = self.published.0.load(std::sync::atomic::Ordering::Relaxed);
+        if idx >= pub_now {
+            self.published
+                .0
+                .store(idx + 1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize> Drop
+    for GenArenaCore<SLAB_BITS, SLAB_LEN, MAX_SLABS>
+{
+    fn drop(&mut self) {
+        for slab in &mut self.slabs {
+            let ptr = *slab.get_mut();
+            if !ptr.is_null() {
+                // SAFETY: owned slab pointer from `alloc_gen_slab` and `&mut self`.
+                drop(unsafe { Box::from_raw(ptr) });
+            }
+        }
+    }
+}
+
+const VIEW_TLS_CAP: usize = 2048;
+thread_local! {
+    static VIEW_TLS: std::cell::RefCell<Box<[Option<(usize, u32, u32, View)>]>> =
+        std::cell::RefCell::new(vec![None; VIEW_TLS_CAP].into_boxed_slice());
+}
+
 struct Views {
     /// Each entry's view.
     list: Vec<View>,
@@ -726,6 +825,7 @@ impl Views {
 /// `state` exclusively.
 struct ViewRegistryCore<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize> {
     shapes: ShapeArenaCore<SLAB_BITS, SLAB_LEN, MAX_SLABS>,
+    gens: GenArenaCore<SLAB_BITS, SLAB_LEN, MAX_SLABS>,
     state: std::sync::RwLock<Views>,
 }
 
@@ -733,6 +833,7 @@ type ViewRegistry = ViewRegistryCore<11, 2048, 2048>;
 
 static VIEWS: ViewRegistry = ViewRegistry::new();
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG_VAL: u32 = VIEW_TAG;
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -842,19 +943,29 @@ impl Views {
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
-    fn entry(&mut self, view: View) -> [u32; 2] {
+    fn entry<const SB: u32, const SL: usize, const MS: usize>(
+        &mut self,
+        gens: &GenArenaCore<SB, SL, MS>,
+        view: View,
+    ) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize] = view.clone();
+                        let g = self.current[i as usize];
+                        // SAFETY: caller holds exclusive `state` write lock; stored after `list[i]`.
+                        unsafe { gens.set_exclusive(i, g) };
                         i
                     }
                     None => {
                         self.list.push(view.clone());
                         self.current.push(1);
-                        self.list.len() as u32 - 1
+                        let idx = self.list.len() as u32 - 1;
+                        // SAFETY: caller holds exclusive `state` write lock; stored after `list[idx]`.
+                        unsafe { gens.set_exclusive(idx, 1) };
+                        idx
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -874,6 +985,7 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
     const fn new() -> Self {
         Self {
             shapes: ShapeArenaCore::new(),
+            gens: GenArenaCore::new(),
             state: std::sync::RwLock::new(Views::new()),
         }
     }
@@ -939,11 +1051,36 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
     fn view_at(&self, i: u32, generation: u32) -> Option<View> {
         match generation >> KIND_SHIFT {
             0 => {
+                if generation == 0 || self.gens.get(i) != generation {
+                    return None;
+                }
+                let reg_id = std::ptr::from_ref(self) as usize;
+                let tls_slot = (i as usize) & (VIEW_TLS_CAP - 1);
+                let cached = VIEW_TLS.with(|cache| {
+                    let cache = cache.borrow();
+                    if let Some((r, ci, cgen, ref view)) = cache[tls_slot]
+                        && r == reg_id
+                        && ci == i
+                        && cgen == generation
+                    {
+                        Some(view.clone())
+                    } else {
+                        None
+                    }
+                });
+                if cached.is_some() {
+                    return cached;
+                }
                 let views = self.read_state();
                 if views.current.get(i as usize) != Some(&generation) {
                     return None;
                 }
-                views.list.get(i as usize).cloned()
+                let view = views.list.get(i as usize).cloned()?;
+                drop(views);
+                VIEW_TLS.with(|cache| {
+                    cache.borrow_mut()[tls_slot] = Some((reg_id, i, generation, view.clone()));
+                });
+                Some(view)
             }
             CONSTANT => Some(constant_of(i, generation)),
             PLACED => self.placed_of(i, generation),
@@ -955,7 +1092,7 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
     #[inline]
     fn is_live(&self, i: u32, generation: u32) -> bool {
         match generation >> KIND_SHIFT {
-            0 => self.read_state().current.get(i as usize) == Some(&generation),
+            0 => generation != 0 && self.gens.get(i) == generation,
             CONSTANT => true,
             PLACED => self
                 .shapes
@@ -1015,7 +1152,7 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
         if let Some(words) = self.read_state().entry_of(&view) {
             return words;
         }
-        self.write().entry(view)
+        self.write().entry(&self.gens, view)
     }
 
     fn forget_resource(&self, resource: usize) -> bool {
@@ -1034,6 +1171,8 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
             views.index.remove(&view);
             // (Below the bits that say a record is no table entry.)
             views.current[i as usize] = ((generation + 1) & GENERATIONS).max(1);
+            // SAFETY: holding exclusive write lock on `self.state`; `0` marks slot dead while in `free`.
+            unsafe { self.gens.set_exclusive(i, 0) };
             // The view's other resource (a counter) keeps a stale entry, which
             // `forget` of that resource skips.
             views.free.push(i);
@@ -1173,6 +1312,12 @@ pub(crate) fn is_constant_record(words: [u32; 3]) -> bool {
 #[inline]
 pub(crate) fn constant_from_words(words: [u32; 3]) -> View {
     constant_of(words[1], words[2])
+}
+
+/// Wait-free check whether raw descriptor words `[tag, i, generation]` name a live view.
+#[inline]
+pub(crate) fn is_live_words(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG && VIEWS.is_live(words[1], words[2])
 }
 
 /// Raw `[tag, i, generation]` words recorded at `handle`, if valid (`VIEW_TAG`).

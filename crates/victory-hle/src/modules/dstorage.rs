@@ -1295,8 +1295,7 @@ fn into_destination(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
-        drop(window);
-        super::xmem::physical_written(pages, offset, len);
+        window.finish_written();
         return filled;
     }
     if scratch_dest.len() < len {
@@ -1304,8 +1303,7 @@ fn into_destination(
     }
     let data = &mut scratch_dest[..len];
     let n = fill(data)?;
-    if super::xmem::write_physical(pages, offset, &data[..n]) {
-        super::xmem::physical_written(pages, offset, n);
+    if super::xmem::write_physical_and_notify(pages, offset, &data[..n]) {
         return Ok(());
     }
     // Every page known and still not written: the host refused a view of
@@ -1314,7 +1312,7 @@ fn into_destination(
     // before the request fails; unknown pages fail at once.
     if super::xmem::unknown_pages(pages) == 0
         && let Some(tries) = with_retries(HOST_RETRIES, std::thread::sleep, || {
-            super::xmem::write_physical(pages, offset, &data[..n])
+            super::xmem::write_physical_and_notify(pages, offset, &data[..n])
         })
     {
         let retried = HOST_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1325,7 +1323,6 @@ fn into_destination(
                 "dstorage: physical pages written after the host refused a view"
             );
         }
-        super::xmem::physical_written(pages, offset, n);
         return Ok(());
     }
     Err(E_INVALIDARG)

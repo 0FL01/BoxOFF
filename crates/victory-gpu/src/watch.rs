@@ -493,8 +493,12 @@ pub(crate) fn known_view(start: usize) -> bool {
 /// Returns `true` only when the *entire* `[start, end)` span is proven to lie
 /// inside mapped view memory (never skipping mixed `[MEM_MAPPED | MEM_PRIVATE]` spans).
 pub(crate) fn is_known_view_span(start: usize, end: usize) -> bool {
+    known_view_span_bounds(start, end).is_some()
+}
+
+fn known_view_span_bounds(start: usize, end: usize) -> Option<(usize, usize)> {
     if start >= end {
-        return true;
+        return Some((start, end));
     }
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask = *ASK.get_or_init(|| {
@@ -503,19 +507,20 @@ pub(crate) fn is_known_view_span(start: usize, end: usize) -> bool {
             .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
     });
     if ask {
-        return false;
+        return None;
     }
-    if light_refresh() && PUBLISHED.all(start / BLOCK, end.div_ceil(BLOCK)) {
-        return true;
+    let (bfirst, blast) = (start / BLOCK, end.div_ceil(BLOCK));
+    if light_refresh() && PUBLISHED.all(bfirst, blast) {
+        return Some((bfirst * BLOCK, blast * BLOCK));
     }
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = views.as_ref()
         && let Some((&vbase, &(vlen, _, _))) = v.by_addr.range(..=start).next_back()
         && end <= vbase.saturating_add(vlen)
     {
-        return true;
+        return Some((vbase, vbase.saturating_add(vlen)));
     }
-    false
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -825,8 +830,8 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
         {
             continue;
         }
-        if is_known_view_span(start, end) {
-            last_view = Some((start, end));
+        if let Some((vlo, vhi)) = known_view_span_bounds(start, end) {
+            last_view = Some((vlo, vhi));
             continue;
         }
         let before = clips.len();
@@ -850,9 +855,9 @@ fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usiz
         return Vec::new();
     }
     page_clips.sort_unstable_by_key(|&(alo, _, first, last)| (alo, first, last));
-    const AHEAD_GAP: usize = (64 << 20) / PAGE;
+    const AHEAD_GAP: usize = (512 << 10) / PAGE;
     const AHEAD_MAX: usize = (1 << 30) / PAGE;
-    const WHOLE_ALLOC_MAX: usize = 64 << 20;
+    const WHOLE_ALLOC_MAX: usize = 2 << 20;
     let mut covered: Vec<(usize, usize)> = Vec::with_capacity(page_clips.len());
     let mut retry_spans: Vec<(usize, usize)> = Vec::new();
     let mut g_start = 0;

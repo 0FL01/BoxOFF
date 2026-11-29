@@ -896,20 +896,7 @@ extern "system" fn copy_buffer_region(
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
-    {
-        let mut has_list = false;
-        with_state(this, |list, state| {
-            has_list = true;
-            list.count_write();
-            list.count_work();
-            state.copied();
-        });
-        if !has_list {
-            return;
-        }
-        let Some(list) = host_list_held(this) else {
-            return;
-        };
+    with_state(this, |list, state| {
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -918,11 +905,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::resource::skipped_mips(dst) + crate::resource::skipped_mips(src) > 0 {
                 return;
             }
+            list.count_work();
             if crate::texture::title_written(from) {
-                crate::texture::upload(&list, src, from);
+                crate::texture::upload(list, src, from);
             }
-            ensure_state(&list, dst, COPY_DEST);
-            ensure_state(&list, src, COPY_SOURCE);
+            ensure_state(list, dst, COPY_DEST);
+            ensure_state(list, src, COPY_SOURCE);
             list.flush_barriers();
             crate::texture::host_written(dst);
             #[cfg(feature = "diagnostics")]
@@ -933,9 +921,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
+            list.count_write();
+            list.count_work();
+            state.copied();
             list.defer_copy(to, from, a.min(b) as usize);
         }
-    }
+    });
     #[cfg(not(windows))]
     let _ = (this, dst, src);
 }
@@ -1784,6 +1775,7 @@ extern "system" fn resolve_queries(
     let measured = host_resolve(this, heap, kind, first, count, at, bytes);
     #[cfg(not(windows))]
     let (measured, _) = (Vec::<bool>::new(), (heap, first));
+    let mut pending = Vec::new();
     for i in 0..u64::from(count) {
         if measured.get(i as usize) == Some(&true) {
             continue;
@@ -1793,7 +1785,17 @@ extern "system" fn resolve_queries(
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { at.add((i * bytes + piece * 8) as usize) };
             let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
+            pending.push((at as usize, what, 8));
+        }
+    }
+    if !pending.is_empty() {
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.defer_writes(&pending);
+            return;
+        }
+        for &(dst, what, n) in &pending {
+            what.write(dst as *mut u8, n);
         }
     }
 }
@@ -1835,11 +1837,17 @@ fn host_resolve(this: This, heap: This, kind: u32, first: u32, count: u32, at: *
             // SAFETY: an open list, a live heap, `len` bytes inside `back` starting at `back_at`.
             unsafe { list.list.ResolveQueryData(&host.heap, host_kind, first + from, n, &back, back_at + u64::from(from) * 8) };
         }
-        for (i, _) in measured.iter().enumerate().filter(|(_, m)| **m) {
-            // SAFETY: both inside their buffers (`i < count`).
-            let (to, raw) = unsafe { (at.add(i * 8), data.add(i * 8)) };
-            list.defer_write(to, Written::HostTimestamp(raw as usize), 8);
-        }
+        let ts_writes: Vec<(usize, Written, usize)> = measured
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m)
+            .map(|(i, _)| {
+                // SAFETY: both inside their buffers (`i < count`).
+                let (to, raw) = unsafe { (at.add(i * 8), data.add(i * 8)) };
+                (to as usize, Written::HostTimestamp(raw as usize), 8)
+            })
+            .collect();
+        list.defer_writes(&ts_writes);
         return measured;
     }
     let address = at as u64;

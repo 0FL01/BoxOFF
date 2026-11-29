@@ -25,13 +25,7 @@ pub struct HleModule {
 
 impl HleModule {
     pub fn serves(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
-        self.dlls
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+        crate::host::allows_ascii_ci(self.dlls, dll)
     }
 }
 

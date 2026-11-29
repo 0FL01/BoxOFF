@@ -55,7 +55,7 @@ pub(crate) struct Shadow {
     /// title memory there is older than the copy, and how many there are,
     /// read without the lock (a world submission refreshes thousands of
     /// ranges, and most find none).
-    pending: Mutex<Vec<(usize, usize)>>,
+    pending: Mutex<crate::fx::Set<(usize, usize)>>,
     pending_len: std::sync::atomic::AtomicUsize,
     /// Per-flight reference count of declared write ranges (`VICTORY_RELAY`).
     flights: Mutex<Flights>,
@@ -400,20 +400,28 @@ impl Flights {
         }
     }
 
-    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let mut free = Vec::new();
+    fn done_into(&mut self, ranges: &[(usize, usize)], pending: &mut crate::fx::Set<(usize, usize)>) {
         for range in ranges {
             match self.0.get_mut(range) {
                 Some(f) if f.0 > 1 => f.0 -= 1,
                 Some(_) => {
                     self.0.remove(range);
-                    free.push(*range);
+                    pending.remove(range);
                 }
-                None => free.push(*range),
+                None => {
+                    pending.remove(range);
+                }
             }
         }
-        free.sort_unstable();
-        free
+    }
+
+    #[cfg(test)]
+    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut pending: crate::fx::Set<(usize, usize)> = self.0.keys().copied().collect();
+        self.done_into(ranges, &mut pending);
+        let mut v: Vec<(usize, usize)> = pending.into_iter().collect();
+        v.sort_unstable();
+        v
     }
 }
 
@@ -1107,7 +1115,7 @@ impl Shadow {
     pub(crate) fn finish_card_pending(&self, declared: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         for &(address, len) in declared {
-            pending.retain(|&r| r != (address, address + len));
+            pending.remove(&(address, address + len));
         }
         self.pending_len.store(pending.len(), Ordering::Relaxed);
     }
@@ -1235,12 +1243,8 @@ impl Shadow {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .declare(range, PREPARED.load(Ordering::Relaxed));
-                if !pending.contains(&range) {
-                    pending.push(range);
-                }
-            } else {
-                pending.push(range);
             }
+            pending.insert(range);
             self.pending_len.store(pending.len(), Ordering::Relaxed);
             return;
         }
@@ -1255,12 +1259,8 @@ impl Shadow {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .declare(range, PREPARED.load(Ordering::Relaxed));
-                if !pending.contains(&range) {
-                    pending.push(range);
-                }
-            } else {
-                pending.push(range);
             }
+            pending.insert(range);
             self.pending_len.store(pending.len(), Ordering::Relaxed);
         }
         let (from, to) = self.inside(address, len);
@@ -1343,14 +1343,14 @@ impl Shadow {
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if crate::host::relay() {
-            let free = self
-                .flights
+            self.flights
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .done(ranges);
-            pending.retain(|r| free.binary_search(r).is_err());
+                .done_into(ranges, &mut pending);
         } else {
-            pending.retain(|r| !ranges.contains(r));
+            for range in ranges {
+                pending.remove(range);
+            }
         }
         self.pending_len.store(pending.len(), Ordering::Relaxed);
         if !pending.is_empty() || self.card.is_some() {
@@ -1360,6 +1360,9 @@ impl Shadow {
         if let Some((_, s)) = self.sparse_root() {
             if !crate::marks::filter_copy_back() {
                 s.before_any.store(false, Ordering::Release);
+                for w in s.before_bits.iter() {
+                    w.store(0, Ordering::Release);
+                }
                 let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
                 give_back_tiles(before.drain().map(|(_, buf)| buf));
             }
@@ -1624,49 +1627,53 @@ impl Shadow {
                 .collect();
             if !work.is_empty() {
                 crate::host::in_parallel(&work, 8, |chunk| {
-                    let mut now_buf = pooled(PAGE);
-                    now_buf.resize(PAGE, 0);
-                    let mut title_buf = pooled(PAGE);
-                    title_buf.resize(PAGE, 0);
-                    let mut runs: Vec<(usize, usize)> = Vec::new();
-                    let mut local_synced = Vec::new();
-                    for &(at, data, n, old_ptr) in chunk {
-                        // SAFETY: live tile view & snapshot slice exclusively indexed per tile.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                data as *const u8,
-                                now_buf.as_mut_ptr(),
-                                n,
-                            );
-                        }
-                        let now_sub = &now_buf[..n];
-                        let held =
-                            unsafe { std::slice::from_raw_parts_mut(old_ptr as *mut u8, n) };
-                        if slices_equal(now_sub, held) {
-                            continue;
-                        }
-                        let title_slice = &mut title_buf[..n];
-                        if !crate::host::read_into(at as *const u8, title_slice) {
-                            continue;
-                        }
-                        if merge_piece_runs(at, now_sub, held, title_slice, &mut runs) {
-                            written.fetch_add(
-                                put_changed_runs_pre(at, title_slice, &mut runs, mode),
-                                Ordering::Relaxed,
-                            );
-                        }
-                        if n == PAGE && at % PAGE == 0 {
-                            local_synced.push(at / PAGE);
-                        }
+                    thread_local! {
+                        static RELAY_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
                     }
-                    if !local_synced.is_empty() {
-                        synced_pages
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .extend(local_synced);
-                    }
-                    give_back(now_buf);
-                    give_back(title_buf);
+                    RELAY_SCRATCH.with_borrow_mut(|(now_buf, title_buf)| {
+                        if now_buf.len() != PAGE {
+                            now_buf.resize(PAGE, 0);
+                            title_buf.resize(PAGE, 0);
+                        }
+                        let mut runs: Vec<(usize, usize)> = Vec::new();
+                        let mut local_synced = Vec::new();
+                        for &(at, data, n, old_ptr) in chunk {
+                            // SAFETY: live tile view & snapshot slice exclusively indexed per tile.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    data as *const u8,
+                                    now_buf.as_mut_ptr(),
+                                    n,
+                                );
+                            }
+                            let now_sub = &now_buf[..n];
+                            let held =
+                                unsafe { std::slice::from_raw_parts_mut(old_ptr as *mut u8, n) };
+                            if slices_equal(now_sub, held) {
+                                continue;
+                            }
+                            let title_slice = &mut title_buf[..n];
+                            if !crate::host::read_into(at as *const u8, title_slice) {
+                                continue;
+                            }
+                            if merge_piece_runs(at, now_sub, held, title_slice, &mut runs) {
+                                written.fetch_add(
+                                    put_changed_runs_pre(at, title_slice, &mut runs, mode),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            if n == PAGE && at % PAGE == 0 {
+                                local_synced.push(at / PAGE);
+                            }
+                        }
+                        if !local_synced.is_empty() {
+                            synced_pages
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(local_synced);
+                        }
+                    });
                 });
             }
         }
@@ -1677,13 +1684,14 @@ impl Shadow {
             synced.dedup();
             let mut i = 0;
             while i < synced.len() {
+                let run_start = i;
                 let r0 = synced[i];
                 let mut r1 = r0 + 1;
                 while i + 1 < synced.len() && synced[i + 1] == r1 {
                     i += 1;
                     r1 += 1;
                 }
-                self.stamp_synced_pages(&synced[..], r0, r1, true);
+                self.stamp_synced_pages(&synced[run_start..=i], r0, r1, true);
                 i += 1;
             }
         }
@@ -2328,12 +2336,6 @@ impl Shadow {
             let (from, to) = clamped[0];
             return self.update_free(from, to, lazy);
         }
-        if guarded_epochs {
-            return clamped
-                .iter()
-                .map(|&(from, to)| self.update_free(from, to, lazy))
-                .sum();
-        }
         if !self.page_epochs.is_empty() {
             let base = start / PAGE;
             let max_p = base + self.page_epochs.len();
@@ -2348,13 +2350,15 @@ impl Shadow {
                         && p1 < max_p
                         && (p0..=p1).all(|p| {
                             let ep = self.page_epochs[p - base].load(Ordering::Acquire);
+                            let masked = ep & PAGE_EPOCH_MASK;
+                            if masked == 0 {
+                                return false;
+                            }
                             let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
                             if (ep & PAGE_FLAG_WW) != 0 {
-                                (ep & PAGE_EPOCH_MASK) != 0
-                                    && (ep & PAGE_EPOCH_MASK) == live
-                                    && page_in_ahead(p)
+                                masked == live && page_in_ahead(p)
                             } else {
-                                false
+                                guarded_epochs && masked == live
                             }
                         });
                     if clean {
@@ -2405,15 +2409,22 @@ impl Shadow {
                 let (from, to) = clamped[i];
                 copied += self.update_free(from, to, lazy);
             } else {
+                let (cp0, cp1) = (c_start / PAGE, (c_end - 1) / PAGE);
+                let base = start / PAGE;
+                let all_ww = !guarded_epochs
+                    || (cp1 < base + self.page_epochs.len()
+                        && (cp0..=cp1).all(|p| {
+                            (self.page_epochs[p - base].load(Ordering::Relaxed) & PAGE_FLAG_WW) != 0
+                        }));
                 let skip = cold_skip();
                 marks.clear();
-                let (cp0, cp1) = (c_start / PAGE, (c_end - 1) / PAGE);
                 pre_buf.clear();
-                if !self.page_epochs.is_empty() {
+                if all_ww && !self.page_epochs.is_empty() {
                     pre_buf.extend((cp0..=cp1).map(|p| crate::watch::block_epoch(p * PAGE)));
                 }
-                if let Some((now, written)) =
-                    crate::watch::writes_marked(c_start, c_end, false, skip.then_some(&mut marks))
+                if all_ww
+                    && let Some((now, written)) =
+                        crate::watch::writes_marked(c_start, c_end, false, skip.then_some(&mut marks))
                 {
                     let subs = if written.is_empty() {
                         Vec::new()
@@ -2681,22 +2692,25 @@ impl Shadow {
             };
             let (rstart, rend) = (root.start as usize, (root.start + root.len) as usize);
             let (from, to) = (address.max(rstart), end.min(rend));
-            if from < to && !crate::watch::is_known_view_span(from, to) {
-                if root.is_guarded_known() {
-                    if !sparse_epochs_enabled() || root.page_epochs.is_empty() {
-                        return;
-                    }
-                    let base = rstart / PAGE;
-                    let (p0, p1) = (from / PAGE, (to - 1) / PAGE);
-                    if p1 < base + root.page_epochs.len()
-                        && (p0..=p1).all(|p| {
-                            let ep = root.page_epochs[p - base].load(Ordering::Relaxed);
-                            ep != 0 && (ep & PAGE_FLAG_WW) == 0
-                        })
-                    {
-                        return;
-                    }
+            if from >= to {
+                return;
+            }
+            if root.is_guarded_known() {
+                if !sparse_epochs_enabled() || root.page_epochs.is_empty() {
+                    return;
                 }
+                let base = rstart / PAGE;
+                let (p0, p1) = (from / PAGE, (to - 1) / PAGE);
+                if p1 < base + root.page_epochs.len()
+                    && (p0..=p1).all(|p| {
+                        let ep = root.page_epochs[p - base].load(Ordering::Relaxed);
+                        ep != 0 && (ep & PAGE_FLAG_WW) == 0
+                    })
+                {
+                    return;
+                }
+            }
+            if !crate::watch::is_known_view_span(from, to) {
                 out.push((root.root_key(), from, to));
             }
             return;
@@ -2753,7 +2767,7 @@ impl Shadow {
         let max_p = base + self.page_epochs.len();
         let (p0, p1) = (from / PAGE, ((to - 1) / PAGE).min(max_p.saturating_sub(1)));
         let use_sparse_epochs = sparse_epochs_enabled() && !self.page_epochs.is_empty();
-        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut dirty_runs: Vec<(usize, usize, bool)> = Vec::new();
         let mut ww_runs: Vec<(usize, usize)> = Vec::new();
         crate::watch::with_ahead_pages(|page_in_ahead| {
             for p in p0..=p1 {
@@ -2775,12 +2789,14 @@ impl Shadow {
                 }
                 let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
                 if ep != live {
-                    if let Some((_, last_p)) =
-                        dirty_runs.last_mut().filter(|(_, end)| *end + 1 == p)
+                    let in_ahead = page_in_ahead(p);
+                    if let Some((_, last_p, run_ahead)) =
+                        dirty_runs.last_mut().filter(|(_, end, _)| *end + 1 == p)
                     {
                         *last_p = p;
+                        *run_ahead &= in_ahead;
                     } else {
-                        dirty_runs.push((p, p));
+                        dirty_runs.push((p, p, in_ahead));
                     }
                 }
             }
@@ -2836,10 +2852,10 @@ impl Shadow {
                 ww_runs.push((rp0, mid));
             } else {
                 self.page_epochs[rp0 - base].store(0, Ordering::Release);
-                dirty_runs.push((rp0, rp1));
+                dirty_runs.push((rp0, rp1, false));
             }
         }
-        for (rp0, rp1) in dirty_runs {
+        for (rp0, rp1, run_in_ahead) in dirty_runs {
             let rs = (rp0 * PAGE).max(from);
             let re = ((rp1 + 1) * PAGE).min(to);
             let partial = rs > (rp0 * PAGE).max(start) || re < ((rp1 + 1) * PAGE).min(end);
@@ -2877,7 +2893,7 @@ impl Shadow {
             pre.extend((rp0..=rp1).map(|p| crate::watch::block_epoch(p * PAGE)));
             let may_be_private =
                 (rp0..=rp1).any(|p| self.page_epochs[p - base].load(Ordering::Relaxed) == 0);
-            let private_ahead = may_be_private && crate::watch::ahead_covers(rs, re).is_some();
+            let private_ahead = may_be_private && run_in_ahead;
             if !private_ahead
                 && let Some((now, written)) =
                     crate::watch::writes_guarded_marked(rs, re, skip.then_some(&mut marks))
@@ -3274,14 +3290,23 @@ impl Shadow {
             to_copy.retain(|&(a, b)| a < b);
             if !to_copy.is_empty() {
                 let views = self.tiles_of_spans(s, &to_copy);
+                let mut any_wc = false;
                 for &(at, data, n, vram) in &views {
                     if vram {
-                        crate::host::copy_mapped_wc(data as *mut u8, at as *const u8, n);
+                        crate::host::copy_mapped_wc_nofence(data as *mut u8, at as *const u8, n);
+                        any_wc = true;
                     } else {
                         crate::host::copy_mapped(data as *mut u8, at as *const u8, n, false);
                     }
                 }
-                if s.before_any.load(Ordering::Acquire) {
+                if any_wc {
+                    crate::host::fence_wc();
+                }
+                if s.before_any.load(Ordering::Acquire)
+                    && views
+                        .iter()
+                        .any(|&(at, ..)| s.has_before(((at - start) / PAGE) as u32))
+                {
                     let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
                     for &(at, data, n, _) in &views {
                         let tile = ((at - start) / PAGE) as u32;
@@ -3318,14 +3343,23 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         if let Some(s) = &self.sparse {
             let views = self.tiles_of(s, from, to);
+            let mut any_wc = false;
             for &(at, data, n, vram) in &views {
                 if vram {
-                    crate::host::copy_mapped_wc(data as *mut u8, at as *const u8, n);
+                    crate::host::copy_mapped_wc_nofence(data as *mut u8, at as *const u8, n);
+                    any_wc = true;
                 } else {
                     crate::host::copy_mapped(data as *mut u8, at as *const u8, n, false);
                 }
             }
-            if s.before_any.load(Ordering::Acquire) {
+            if any_wc {
+                crate::host::fence_wc();
+            }
+            if s.before_any.load(Ordering::Acquire)
+                && views
+                    .iter()
+                    .any(|&(at, ..)| s.has_before(((at - start) / PAGE) as u32))
+            {
                 let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
                 for &(at, data, n, _) in &views {
                     let tile = ((at - start) / PAGE) as u32;
@@ -3769,7 +3803,14 @@ fn unmapped(address: usize) -> Option<usize> {
 }
 
 /// Tiles of `[start, end)` known to have no title memory are looked at again.
+static FILLED_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn filled_generation() -> u64 {
+    FILLED_GEN.load(Ordering::Acquire)
+}
+
 pub(crate) fn filled(start: u64, end: u64) {
+    FILLED_GEN.fetch_add(1, Ordering::Release);
     let over = sparse_in(start, end);
     for root in over {
         let Some(s) = &root.sparse else { continue };
@@ -4050,12 +4091,36 @@ struct Sparse {
     aliases: Mutex<Vec<Arc<Shadow>>>,
     /// Tiles that must live in cached `L0` system RAM (GPU->CPU copy-back ranges).
     l0_pinned: Box<[AtomicU64]>,
+    /// Lock-free filter for tiles currently holding a retained snapshot in `before`.
+    before_bits: Box<[AtomicU64]>,
     /// This is an alias of that one.
     of: Option<Arc<Shadow>>,
 }
 
 #[cfg(windows)]
 impl Sparse {
+    #[inline]
+    fn has_before(&self, tile: u32) -> bool {
+        let idx = (tile as usize) >> 6;
+        self.before_bits
+            .get(idx)
+            .is_some_and(|w| (w.load(Ordering::Acquire) & (1u64 << (tile & 63))) != 0)
+    }
+
+    #[inline]
+    fn set_before(&self, tile: u32) {
+        if let Some(w) = self.before_bits.get((tile as usize) >> 6) {
+            w.fetch_or(1u64 << (tile & 63), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_before(&self, tile: u32) {
+        if let Some(w) = self.before_bits.get((tile as usize) >> 6) {
+            w.fetch_and(!(1u64 << (tile & 63)), Ordering::Release);
+        }
+    }
+
     #[inline]
     fn is_l0_pinned(&self, tile: u32) -> bool {
         let w = (tile as usize) >> 6;
@@ -4542,6 +4607,7 @@ pub(crate) fn sweep(frame: u64) {
                     let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
                     for (at, _) in &old {
                         if let Some(buf) = before.remove(at) {
+                            s.clear_before(*at);
                             removed.push(buf);
                         }
                     }
@@ -4771,6 +4837,12 @@ fn sparse_buffer(start: u64, len: u64, of: Option<Arc<Shadow>>) -> Option<Shadow
                 let pages = ((start + len).div_ceil(PAGE as u64) - start / PAGE as u64) as usize;
                 (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
             },
+            before_bits: if of.is_some() {
+                Box::default()
+            } else {
+                let pages = ((start + len).div_ceil(PAGE as u64) - start / PAGE as u64) as usize;
+                (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
+            },
             of,
         }),
         card: None,
@@ -4808,13 +4880,23 @@ pub(crate) fn declare(list: &HostList, address: u64, len: u64) {
     if address >> 40 != 0 || address < 1 << 20 {
         return;
     }
+    if !list.mark_declared(address, len, filled_generation()) {
+        return;
+    }
     let Some(s) = find_reaching(address, 1) else { return };
     if s.is_direct() {
         crate::memory::reach(address, Some((&s.buffer, s.start, s.len)));
         return;
     }
     crate::memory::reach(address, None);
-    let Some(root) = chunk(address) else { return };
+    let fallback;
+    let root = if s.sparse.is_some() {
+        s.sparse.as_ref().and_then(|sp| sp.of.as_ref()).unwrap_or(&s)
+    } else {
+        fallback = chunk(address);
+        let Some(r) = fallback.as_ref() else { return };
+        r
+    };
     let Some(sparse) = &root.sparse else { return };
     let end = (address + len).min(root.start + root.len);
     {
@@ -5284,12 +5366,8 @@ impl Shadow {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .declare((address, end), PREPARED.load(Ordering::Relaxed));
-                if !pending.contains(&(address, end)) {
-                    pending.push((address, end));
-                }
-            } else {
-                pending.push((address, end));
             }
+            pending.insert((address, end));
             self.pending_len.store(pending.len(), Ordering::Relaxed);
             covered
         };
@@ -5327,6 +5405,7 @@ impl Shadow {
             // SAFETY: filled above, within its capacity.
             unsafe { buf.set_len(PAGE) };
             before.insert(tile, buf);
+            s.set_before(tile);
         }
         s.before_any.store(true, Ordering::Release);
     }

@@ -186,6 +186,10 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+static HOST_MODULE_NAMES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<usize, Option<Box<str>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
@@ -193,16 +197,40 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if module.is_null() || runtime::image_path(module as usize).is_some() {
         return None;
     }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
+    let ordinal_buf;
+    let symbol: &str = if (name as usize) < 0x1_0000 {
+        ordinal_buf = format!("#{}", name as usize);
+        &ordinal_buf
     } else {
-        narrow(name)
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        unsafe { CStr::from_ptr(name.cast()) }.to_str().ok()?
     };
+    let key = module as usize;
+    if let Some(cached) = HOST_MODULE_NAMES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        let file = cached.as_deref()?;
+        return crate::registry::lookup(file, symbol).map(|address| address as *mut c_void);
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
-    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-    let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let entry: Option<Box<str>> = if len == 0 {
+        None
+    } else {
+        let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+        path.rsplit('\\').next().map(Box::from)
+    };
+    let addr = entry
+        .as_deref()
+        .and_then(|file| crate::registry::lookup(file, symbol))
+        .map(|address| address as *mut c_void);
+    HOST_MODULE_NAMES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, entry);
+    addr
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -213,6 +241,10 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
     {
         return 1;
     }
+    HOST_MODULE_NAMES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(module as usize));
     host::free_library(module)
 }
 
@@ -348,7 +380,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
+    let host_dll = HostPolicy::default_allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -554,9 +586,12 @@ mod host {
         old_protect: *mut u32,
     ) -> i32 {
         use windows_sys::Win32::System::Memory::{
-            PAGE_GUARD, PAGE_NOACCESS, VirtualProtect,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect,
         };
         let addr = address as usize;
+        if (new_protect & 0xff) != PAGE_READWRITE || (new_protect & PAGE_GUARD) != 0 {
+            crate::modules::xmem::note_slab_protect(addr, size);
+        }
         if addr != 0
             && size != 0
             && (addr >> 40) == 0

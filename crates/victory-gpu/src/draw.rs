@@ -357,6 +357,8 @@ pub(crate) struct State {
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     recent_tables: Vec<RecentTable>,
+    recent_tick: u64,
+    table_words_buf: Vec<[u32; 3]>,
     /// Of them, large ones by table: the records it was made from and the
     /// first dynamic slot. A shader that reads less of one takes the same.
     large_tables: std::collections::HashMap<
@@ -417,6 +419,7 @@ pub(crate) struct State {
     cached_buffers_epoch: (usize, u64, u64, u64),
     host_vbs_clean: u32,
     host_ib_clean: bool,
+    last_scratch_bounds: (usize, u64, u64),
 }
 
 impl Drop for State {
@@ -642,6 +645,7 @@ struct RecentTable {
     fresh_key: (u64, u32, u64, u64),
     words: [[u32; 3]; 32],
     epoch: u64,
+    tick: u64,
     ready_plans: Few<usize, 64>,
 }
 
@@ -660,10 +664,10 @@ struct BoundTable<'a> {
 
 struct BindStageCache<'a> {
     capped: bool,
-    tables: [Option<BoundTable<'a>>; 8],
+    tables: [std::mem::MaybeUninit<BoundTable<'a>>; 8],
     tables_len: usize,
     ready_epoch: u64,
-    direct_done: [Option<(u64, ResourceType)>; 16],
+    direct_done: [std::mem::MaybeUninit<(u64, ResourceType)>; 16],
     direct_len: usize,
 }
 
@@ -671,10 +675,10 @@ impl<'a> BindStageCache<'a> {
     fn new(capped: bool, ready_epoch: u64) -> Self {
         Self {
             capped,
-            tables: [None; 8],
+            tables: [const { std::mem::MaybeUninit::uninit() }; 8],
             tables_len: 0,
             ready_epoch,
-            direct_done: [None; 16],
+            direct_done: [const { std::mem::MaybeUninit::uninit() }; 16],
             direct_len: 0,
         }
     }
@@ -691,13 +695,14 @@ impl<'a> BindStageCache<'a> {
     fn has_direct(&self, handle: u64, kind: ResourceType) -> bool {
         self.direct_done[..self.direct_len]
             .iter()
-            .any(|item| *item == Some((handle, kind)))
+            // SAFETY: elements `0..self.direct_len` are initialized by `push_direct`.
+            .any(|item| unsafe { item.assume_init() } == (handle, kind))
     }
 
     #[inline]
     fn push_direct(&mut self, handle: u64, kind: ResourceType) {
         if self.direct_len < self.direct_done.len() && !self.has_direct(handle, kind) {
-            self.direct_done[self.direct_len] = Some((handle, kind));
+            self.direct_done[self.direct_len].write((handle, kind));
             self.direct_len += 1;
         }
     }
@@ -705,7 +710,7 @@ impl<'a> BindStageCache<'a> {
     #[inline]
     fn push_table(&mut self, bt: BoundTable<'a>) {
         if self.tables_len < self.tables.len() {
-            self.tables[self.tables_len] = Some(bt);
+            self.tables[self.tables_len].write(bt);
             self.tables_len += 1;
         }
     }
@@ -814,6 +819,7 @@ impl State {
         self.recording = 0;
         self.fresh_tables.clear();
         self.recent_tables.clear();
+        self.recent_tick = 0;
         self.large_tables.clear();
         self.longest_tables.clear();
         crate::descriptor::release_dynamic_batch(&self.dynamic);
@@ -843,6 +849,7 @@ impl State {
         self.cached_buffers_epoch = (0, 0, 0, 0);
         self.host_vbs_clean = 0;
         self.host_ib_clean = false;
+        self.last_scratch_bounds = (0, 0, 0);
         self.hoist = None;
     }
 
@@ -1073,6 +1080,7 @@ impl State {
         self.recording = 0;
         self.fresh_tables.clear();
         self.recent_tables.clear();
+        self.recent_tick = 0;
         self.large_tables.clear();
         self.longest_tables.clear();
         self.root_views.clear();
@@ -1085,6 +1093,7 @@ impl State {
         self.cached_buffers_epoch = (0, 0, 0, 0);
         self.host_vbs_clean = 0;
         self.host_ib_clean = false;
+        self.last_scratch_bounds = (0, 0, 0);
         self.drop_batch();
         self.host_state_lost(list);
     }
@@ -2674,18 +2683,19 @@ impl State {
             if max_needed_n > 0
                 && let Some(bt_pos) = bind_cache.tables[..bind_cache.tables_len]
                     .iter()
-                    .position(|opt| {
-                        opt.is_some_and(|bt| {
-                            bt.table == table
-                                && max_needed_n <= bt.n
-                                && (bt.n >= LARGE || max_needed_n < LARGE)
-                                && bt.half_hash == group.half_hash
-                                && (bt.half_hash == 0
-                                    || bt.half_records == group.half_records.as_slice())
-                        })
+                    .position(|slot_bt| {
+                        // SAFETY: `0..bind_cache.tables_len` initialized by `push_table`.
+                        let bt = unsafe { slot_bt.assume_init() };
+                        bt.table == table
+                            && max_needed_n <= bt.n
+                            && (bt.n >= LARGE || max_needed_n < LARGE)
+                            && bt.half_hash == group.half_hash
+                            && (bt.half_hash == 0
+                                || bt.half_records == group.half_records.as_slice())
                     })
             {
-                let bt = bind_cache.tables[bt_pos].unwrap();
+                // SAFETY: `bt_pos < bind_cache.tables_len`.
+                let bt = unsafe { bind_cache.tables[bt_pos].assume_init() };
                 let table_epoch = list.table_epoch();
                 if let Some(key) = bt.fresh_key {
                     let srv_ready = use_ready_once
@@ -2744,9 +2754,9 @@ impl State {
                                     .all(|(off, w)| *w == record(table, (start_ver + off) as u32))
                         });
                     if tail_ok {
-                        if let Some(slot_bt) = &mut bind_cache.tables[bt_pos] {
-                            slot_bt.verified_len = slot_bt.verified_len.max(group.used_len);
-                        }
+                        // SAFETY: `bt_pos < bind_cache.tables_len` initialized above.
+                        let slot_bt = unsafe { bind_cache.tables[bt_pos].assume_init_mut() };
+                        slot_bt.verified_len = slot_bt.verified_len.max(group.used_len);
                         let srv_ready = use_ready_once
                             && self
                                 .large_tables
@@ -2837,7 +2847,9 @@ impl State {
                 })
             {
                 let (first, fresh_key, srv_ready) = {
-                    let r = &self.recent_tables[pos];
+                    self.recent_tick += 1;
+                    let r = &mut self.recent_tables[pos];
+                    r.tick = self.recent_tick;
                     (
                         r.first,
                         r.fresh_key,
@@ -2967,16 +2979,30 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            self.table_words_buf.clear();
+            self.table_words_buf.reserve(n as usize);
             let mut recent_words = [[0u32; 3]; 32];
             let mut all_valid = !has_half && n <= 32;
             let key = {
                 let mut h = RecordHash::default();
+                let mut desc_cursor = 0usize;
                 for k in 0..n {
                     let w = record(table, k);
+                    self.table_words_buf.push(w);
                     h.add(w);
-                    if crate::descriptor::record_at(table + u64::from(k) * 32).is_none() {
+                    while desc_cursor < group.by_descriptor.len()
+                        && group.by_descriptor[desc_cursor].0 < k
+                    {
+                        desc_cursor += 1;
+                    }
+                    if !crate::descriptor::is_live_words(w) {
                         all_valid = false;
-                        if let Some(u) = group.entry(k) {
+                        if let Some(u) = group
+                            .by_descriptor
+                            .get(desc_cursor)
+                            .filter(|&&(d, _)| d == k)
+                            .map(|&(_, ei)| &group.entries[ei])
+                        {
                             let kind_tag = match u.kind {
                                 ResourceType::Cbv => 1u32,
                                 ResourceType::Srv => 2,
@@ -3043,6 +3069,7 @@ impl State {
                     if use_ready_once {
                         ready_plans.push(plan_id);
                     }
+                    self.recent_tick += 1;
                     let entry = RecentTable {
                         heap: heap_ptr,
                         table,
@@ -3051,6 +3078,7 @@ impl State {
                         fresh_key: key,
                         words: recent_words,
                         epoch: if use_ready_once { list.table_epoch() } else { 0 },
+                        tick: self.recent_tick,
                         ready_plans,
                     };
                     if let Some(old) = self
@@ -3059,11 +3087,12 @@ impl State {
                         .find(|r| r.heap == heap_ptr && r.table == table && r.n == n)
                     {
                         *old = entry;
-                    } else if self.recent_tables.len() < 16 {
+                    } else if self.recent_tables.len() < 32 {
                         self.recent_tables.push(entry);
-                    } else {
-                        self.recent_tables.rotate_left(1);
-                        self.recent_tables[15] = entry;
+                    } else if let Some((lru, _)) =
+                        self.recent_tables.iter().enumerate().min_by_key(|(_, r)| r.tick)
+                    {
+                        self.recent_tables[lru] = entry;
                     }
                 }
                 made.push((slot, first * 32));
@@ -3090,7 +3119,7 @@ impl State {
             );
             let mut created_large = None;
             if !has_half && n >= LARGE {
-                let records: Vec<[u32; 3]> = (0..n).map(|k| record(table, k)).collect();
+                let records = self.table_words_buf[..n as usize].to_vec();
                 let list_vec = self.large_tables.entry(table).or_default();
                 let idx = list_vec.len();
                 list_vec.push(LargeTable {
@@ -3122,12 +3151,90 @@ impl State {
             }
             let recording = self.recording;
             self.refreshes_buf.clear();
+            let mut desc_cursor = 0usize;
+            let mut half_cursor = 0usize;
+            let list_ep = if use_ready_once { list.epoch() } else { 0 };
+            let mut batch_reqs: Vec<(u32, [u32; 3], bool, Option<u64>)> =
+                if use_list_views && !host.samplers_heap() {
+                    Vec::with_capacity(n as usize)
+                } else {
+                    Vec::new()
+                };
+            let mut batch_slots: Vec<Option<&UsedResource>> = Vec::with_capacity(n as usize);
+            if use_list_views && !host.samplers_heap() {
+                for k in 0..n {
+                    while desc_cursor < group.by_descriptor.len()
+                        && group.by_descriptor[desc_cursor].0 < k
+                    {
+                        desc_cursor += 1;
+                    }
+                    let used = group
+                        .by_descriptor
+                        .get(desc_cursor)
+                        .filter(|&&(d, _)| d == k)
+                        .map(|&(_, ei)| &group.entries[ei]);
+                    while half_cursor < group.half_records.len()
+                        && group.half_records[half_cursor] < k
+                    {
+                        half_cursor += 1;
+                    }
+                    let is_half = has_half && group.half_records.get(half_cursor) == Some(&k);
+                    let w = self.table_words_buf[k as usize];
+                    if !is_half
+                        && w[0] == crate::descriptor::VIEW_TAG_VAL
+                        && !crate::descriptor::is_constant_record(w)
+                    {
+                        let srv_ep = used.and_then(|u| {
+                            (u.kind == ResourceType::Srv && use_ready_once).then_some(list_ep)
+                        });
+                        batch_reqs.push((first + k, w, used.is_some(), srv_ep));
+                        batch_slots.push(used);
+                    }
+                }
+            }
+            let mut batch_ok = vec![false; batch_reqs.len()];
+            if !batch_reqs.is_empty() {
+                host.make_listed_batch(recording, &batch_reqs, &mut batch_ok, &mut |req_i, view| {
+                    if let Some(u) = batch_slots[req_i] {
+                        readable(list, u, view);
+                    }
+                });
+            }
+            let mut req_cursor = 0usize;
+            desc_cursor = 0;
+            half_cursor = 0;
             for k in 0..n {
                 let index = first + k;
-                let used = group.entry(k);
-                let is_half = has_half && group.half_records.binary_search(&k).is_ok();
-                let words = crate::descriptor::record_at(table + u64::from(k) * 32);
+                while desc_cursor < group.by_descriptor.len()
+                    && group.by_descriptor[desc_cursor].0 < k
+                {
+                    desc_cursor += 1;
+                }
+                let used = group
+                    .by_descriptor
+                    .get(desc_cursor)
+                    .filter(|&&(d, _)| d == k)
+                    .map(|&(_, ei)| &group.entries[ei]);
+                while half_cursor < group.half_records.len()
+                    && group.half_records[half_cursor] < k
+                {
+                    half_cursor += 1;
+                }
+                let is_half = has_half && group.half_records.get(half_cursor) == Some(&k);
+                let raw_w = self.table_words_buf[k as usize];
+                let words = (raw_w[0] == crate::descriptor::VIEW_TAG_VAL).then_some(raw_w);
+                if !batch_ok.is_empty()
+                    && !is_half
+                    && words.is_some_and(|w| !crate::descriptor::is_constant_record(w))
+                {
+                    let hit = batch_ok[req_cursor];
+                    req_cursor += 1;
+                    if hit {
+                        continue;
+                    }
+                }
                 if use_list_views
+                    && batch_ok.is_empty()
                     && !is_half
                     && let Some(words) = words
                     && !crate::descriptor::is_constant_record(words)
@@ -3177,10 +3284,24 @@ impl State {
                                 continue;
                             }
                             crate::port_cbv::copied();
-                            if let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size))
-                                && host.constant_raw_at(index, &buffer, gpu, size)
-                            {
-                                list.defer_fill(to, address as *const u8, size as usize);
+                            if let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) {
+                                let raw_ptr = buffer.as_raw() as usize;
+                                let (base, width) = if self.last_scratch_bounds.0 == raw_ptr {
+                                    (self.last_scratch_bounds.1, self.last_scratch_bounds.2)
+                                } else {
+                                    // SAFETY: live upload resource returned by `scratch_held`.
+                                    let bounds = unsafe {
+                                        (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width)
+                                    };
+                                    self.last_scratch_bounds = (raw_ptr, bounds.0, bounds.1);
+                                    bounds
+                                };
+                                if host.constant_raw_at_bounds(index, &buffer, base, width, gpu, size)
+                                {
+                                    list.defer_fill(to, address as *const u8, size as usize);
+                                    continue;
+                                }
+                                host.make_null_kind(index, ResourceType::Srv, 4);
                             } else {
                                 host.make_null_kind(index, ResourceType::Srv, 4);
                             }
@@ -3236,6 +3357,7 @@ impl State {
                 if use_ready_once {
                     ready_plans.push(plan_id);
                 }
+                self.recent_tick += 1;
                 let entry = RecentTable {
                     heap: heap_ptr,
                     table,
@@ -3244,6 +3366,7 @@ impl State {
                     fresh_key: key,
                     words: recent_words,
                     epoch: done_epoch,
+                    tick: self.recent_tick,
                     ready_plans,
                 };
                 if let Some(old) = self
@@ -3252,11 +3375,12 @@ impl State {
                     .find(|r| r.heap == heap_ptr && r.table == table && r.n == n)
                 {
                     *old = entry;
-                } else if self.recent_tables.len() < 16 {
+                } else if self.recent_tables.len() < 32 {
                     self.recent_tables.push(entry);
-                } else {
-                    self.recent_tables.rotate_left(1);
-                    self.recent_tables[15] = entry;
+                } else if let Some((lru, _)) =
+                    self.recent_tables.iter().enumerate().min_by_key(|(_, r)| r.tick)
+                {
+                    self.recent_tables[lru] = entry;
                 }
             }
             made.push((slot, first * 32));

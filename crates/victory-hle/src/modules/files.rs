@@ -238,25 +238,46 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     // The drive part is ASCII in every code page; decode only candidates.
-    match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+    let upper = match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => letter.to_ascii_uppercase(),
         _ => {
             if tracing::enabled!(tracing::Level::DEBUG) {
                 tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
             }
             return None;
         }
-    }
-    let len = i32::try_from(bytes.len()).ok()?;
-    // SAFETY: sizing call, then a call with room for `n` units.
-    let wide = unsafe {
-        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-        let mut wide = vec![0u16; usize::try_from(n).ok()?];
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-        wide
     };
-    let host = translate(&wide);
-    trace(&wide, host.as_deref());
+    if (MOUNTED_MASK.load(Ordering::Acquire) >> (upper - b'A')) & 1 == 0 {
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+        }
+        return None;
+    }
+    let mut stack = [0u16; 512];
+    let heap: Vec<u16>;
+    let wide: &[u16] = if bytes.is_ascii() {
+        if bytes.len() <= stack.len() {
+            for (dst, &b) in stack.iter_mut().zip(bytes) {
+                *dst = u16::from(b);
+            }
+            &stack[..bytes.len()]
+        } else {
+            heap = bytes.iter().map(|&b| u16::from(b)).collect();
+            &heap
+        }
+    } else {
+        let len = i32::try_from(bytes.len()).ok()?;
+        // SAFETY: sizing call, then a call with room for `n` units.
+        heap = unsafe {
+            let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+            let mut w = vec![0u16; usize::try_from(n).ok()?];
+            MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, w.as_mut_ptr(), n);
+            w
+        };
+        &heap
+    };
+    let host = translate(wide);
+    trace(wide, host.as_deref());
     host
 }
 
@@ -544,7 +565,9 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    victory_gpu::kernel_will_write(buffer as usize, len as usize);
+    if super::xmem::may_be_guarded_view(buffer as usize, len as usize) {
+        victory_gpu::kernel_will_write(buffer as usize, len as usize);
+    }
     host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     )
@@ -552,7 +575,10 @@ pub extern "system" fn ReadFile(
 
 /// The host CRT reads large requests straight into the caller's buffer.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    victory_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
+    let total = size.saturating_mul(count);
+    if super::xmem::may_be_guarded_view(buffer as usize, total) {
+        victory_gpu::kernel_will_write(buffer as usize, total);
+    }
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
     )
