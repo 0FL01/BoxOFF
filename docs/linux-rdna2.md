@@ -800,6 +800,47 @@ RAM microbenchmark (64 KiB, not mapped WC and not a game result) measured:
 | 7 | 98.955 us | 4.419 us |
 | 64 | 43.690 us | 2.428 us |
 
-This is a scoped CPU-copy improvement, **not** a demonstrated reduction in live
-RAM/VRAM or a measured game FPS gain. A serialized, focused-Enter, same-settings
-before/after runtime observation is next; no unrelated presets are combined.
+Serialized before/after observation is now complete: old runtime
+`night-merge-before-internal-022110`, vector merge runtime
+`night-merge-after-prompt-023342`. Both end at300 s (124), observers/profilers
+exit0; same marked namespace/target/settings, no builds during profiling.
+
+| Metric | Old merge | Vector blend |
+|---|---:|---:|
+| Late30 s CPU samples (99 Hz) | 6,725, zero lost | 6,648, zero lost |
+| Merge self CPU samples | 742 (**11.03%**) | 181 (**2.72%**) |
+| Last10 interval median copy-back | **28.55 ms/f** | **15.30 ms/f** |
+| Last10 interval median copied back | 35.90 MB/f | 36.35 MB/f |
+| Last10 interval median frame time | 224.05 ms | 175.60 ms |
+| Process PSS peak | 9,819.6 MiB | 9,923.3 MiB |
+| Final tile heaps | 3,936 MiB | 3,840 MiB |
+
+This supports the scoped CPU-copy improvement on the actual workload, **not**
+a memory-leak fix or a controlled same-scene FPS ratio: startup confirmation
+timing, cache history and scene progression differ, and interval medians are
+not frame-weighted. Late captures still do not establish a correctly rendered,
+controllable world. The invalid165 fps account-menu arm is excluded entirely.
+
+### Next memory measurement: distinguish three missing components
+
+The diagnostic prototype does not change allocation or eviction policy:
+
+- Read the actual `CARD_BYTES` buffer/hash pair, including exact bytes. A zero
+  parenthesized committed-shadow count was never a valid card-budget measurement.
+- One-shot `wantcensus` in the diagnostics capture folder logs the **existing**
+  live texture census without `wantall`'s full render-target dumps/readbacks.
+- Nonblocking live/pooled sparse tile snapshot capacities. Existing `snapshots`
+  in the memory line is only free large-buffer `POOL`, **not** `TILE_POOL` or
+  sparse `before` maps. With write-mark filtering, `copy_back_done` deliberately
+  retains those maps after pending writes drain. Thus `snapshots0 MiB` does not
+  demonstrate zero snapshot RAM, and neither a fix nor a leak is inferred yet.
+
+First card/census-only builds succeeded and are retained externally. Extended
+v2 release/diagnostics builds, configs, exact prepared keys/targets and binary/
+PDB SHA checks now pass too. Marked baseline `night-memory-baseline-024511` is
+active with one-shot census requests at160/260 s and no concurrent builds.
+An early world sample already reports **794 MiB live tile snapshots** while the
+old free-large-pool field remains `snapshots0`; actual card allocation is0 bytes.
+This is a new measured component, not yet a retention/leak verdict. After the
+full series, choose the isolated marks-off/unmapped-sweep arm from actual live
+capacities; no unsafe age-only sweep or lifetime reduction.

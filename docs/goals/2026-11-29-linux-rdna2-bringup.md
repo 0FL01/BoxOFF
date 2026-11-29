@@ -396,27 +396,40 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   observer/profiler exit0. Fixed-delay Enter worked once but the following
   022642 new-runtime arm stayed at account selection (profiler correctly refused
   a scene sample); no runtime performance comparison is possible from it.
-  Prompt-aware merge-after-prompt retry is active under 300 s bound; actual
-  prompt matching (not repeated blind input) now gates one KEYS_FILE Enter.
-  Read its result after automatic completion; do not overlap a build.
+  Prompt-aware merge-after-prompt-023342 completed at300 s (124), observers0/0.
+  Actual prompt matching gates one KEYS_FILE Enter; R20 verified. Both old/new
+  scene samples are usable; see measured result below. No build/profile overlap.
 - Copy-back prototype: merge_gpu_writes_mut_avx2 was 8.12% of all baseline late
   CPU samples (1096/13499, zero lost; partial ~28 s capture at run end).
   Changed blocks previously repeated scalar reads/writes of WC memory. SIMD
   blend preserves GPU-wins conflicts and exact dirty byte span; existing parity
   matrix passes natively/under Proton. Release/diagnostics builds/configs pass;
   both preserve exact prepared shader identities/targets (d31e24d39693c6e1 and
-  261fa3ce7c86b0a8); external binary/PDB SHA manifests validate. Compare old/new
-  diagnostics with the same automated Enter and bounded scene next. No FPS or
-  RAM/VRAM gain claim yet; old and new binaries retained separately.
+  261fa3ce7c86b0a8); external binary/PDB SHA manifests validate. Clean late
+  profiles: merge self742/6725=11.03% →181/6648=2.72%, both zero lost.
+  Last10 report medians: copy-back28.55→15.30 ms/f at35.9→36.35 MB/f;
+  frame224.05→175.60 ms, NOT a controlled same-scene FPS ratio. PSS peaks
+  9819.6→9923.3 MiB: no RAM-reduction claim. Geometry remains defective.
 - Memory experiment after a clean comparison: existing SWEEP_TILES=2 only for
   old tiles backed by unmapped title memory, isolated from marks/card settings.
   If no eligible tiles, do not enable unsafe age-only mode 1 or lower lifetimes.
 - Before attributing a budget effect, expose the existing CARD_BYTES pair in
   memstat and a memory-only one-shot of the existing texture census (avoid
-  wantall's render-target dumps). That minimal no-policy-change source prototype
-  is now applied to card.rs/memstat.rs/capture.rs, but NOT built or used in the
-  active merge A/B. After its completion, build/validate this diagnostic increment
-  before the isolated memory runs. External patch copy: boxon-memory-evidence-next.patch.
+  wantall's render-target dumps). First no-policy-change diagnostics builds pass
+  (external boxon-night-memory-evidence), not yet used in a game. Fresh complete
+  flow tracing finds an additional concrete RAM-accounting gap: pool_bytes()
+  counts only free large POOL buffers, not live sparse snapshots or TILE_POOL.
+  With WRITE_MARKS filtering, copy_back_done deliberately retains s.before.
+  Nonblocking active/pooled tile snapshot bytes are now added to this uncommitted
+  diagnostic batch; serialized release/diagnostics v2 builds/configs, exact
+  baseline/marks-off target keys and binary/PDB SHA manifests pass in external
+  boxon-night-memory-evidence-v2 (v1 retained). Marked memory-baseline-024511 is
+  now active under300 s bound, census at160/260 s, no builds alongside it.
+  First world sample reports794 MiB live tile snapshots despite old snapshots0;
+  actual card allocation is0 bytes. Await completion before classifying the
+  footprint or starting the separate comparison. If large retained
+  CPU snapshots are confirmed, prioritize the already-requested separate R12
+  marks-off comparison before inventing another cache/eviction mechanism.
   Current complete baseline has no card-engine-ready/placement log; source
   routes default sparse buffers around CardState. A card-budget run without
   actual live card bytes would be a misleading no-op.
@@ -438,6 +451,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   with60750/62976 assigned and1572 reusable slots. Retired2225637→1019974.
   Last10 interval median224.05 ms/f, copy-back28.55 ms/f; not frame-weighted,
   not an FPS ratio. Capture4968 still shows damaged car/geometry, not a pass.
+- New vector runtime (023342): 6648 late samples, zero lost, merge181=2.72%;
+  last10 interval copy-back15.30 ms/f at36.35 MB/f. PSS peak9923.3 MiB, final
+  9241.9; texture9050→6827 MiB, upload1879→1501 MiB, tileheaps3840 MiB. This
+  validates lower copy CPU cost, not reduced peak RAM or a correct world.
 - Earlier runs were not unattended: input records include manual Enter. User
   explicitly requests autonomous startup now. No source-level intro skip returns.
 - Same-session overnight continuation: aut_2299b3e500017uakLhp5Jdn7gr, every
@@ -483,7 +500,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Server SHA 2212854d03a67768496bc03c5264c9c85e33e19256c580d2b4a58f2fec067043.
   Stock SHA ae2550cd7c6c675128cffe938764f2f797eb7163ca6ca9bddf0014d7fb984b4b.
   Stock Proton remains untouched. Ignored env now selects the validated clone
-  and preserves BOXON_PROTON_STOCK for rollback; no new game has been started.
+  and preserves BOXON_PROTON_STOCK for rollback; subsequent runtime results are
+  recorded above, without further Wine/driver changes.
 - R10 implementation checkpoint: e813381 adds opt-in RAW_TYPED_LOADS and cache
   identity. Native shader units pass; typed/raw UINT/SINT/FLOAT round trips pass
   under Proton, including a 64-thread cross-wave barrier exchange. A new D16
@@ -516,8 +534,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   External offline-only preparation script checks native/Wine keys and seeds
   only declarative recipes, never old opaque pipeline/early blobs. Prior release
   builds succeeded, prior preparation superseded by fresh user R16. Profiles
-  now target a separate batch-26 root. Pending refreshed build/preparation
-  results; NO GAME LAUNCH YET.
+  use the separately prepared review roots. Final offline gate passed in9c59768;
+  subsequent marked/marks-off and overnight observations are recorded above.
 
 ## R&D Handoff
 - Confirmed: latest null-write offsets/bytes are the deliberate watchdog.
