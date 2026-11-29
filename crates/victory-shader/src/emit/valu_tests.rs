@@ -3003,6 +3003,16 @@ const fn s_load_dwordx4_sgpr(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
 /// plus reading back from the written UAV across `s_barrier`.
 #[test]
 fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
+    super::with_raw_typed_loads(false, || typed_d16_table_uav_roundtrip_cases(4));
+}
+
+#[test]
+fn raw_d16_table_uav_roundtrip_uint_sint_and_float() {
+    // Two wave32 halves exchange their stored data across the group barrier.
+    super::with_raw_typed_loads(true, || typed_d16_table_uav_roundtrip_cases(64));
+}
+
+fn typed_d16_table_uav_roundtrip_cases(lanes: u32) {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_SINT,
         DXGI_FORMAT_R16G16B16A16_UINT,
@@ -3021,9 +3031,9 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
     body.extend_from_slice(&mubuf_idxen(0x87, 2, 0, 12));
     // s_barrier (0xBF8A_0000): another thread reloads what we wrote to typed UAV table[1].
     body.push(0xBF8A_0000);
-    // v5 = (v0 + 1) & 3 (cross-lane neighbor index), then reload table[1] at v5 into v[6:7].
-    body.push(0x4A0A_0081); // v_add_nc_u32 v5, 1, v0
-    body.push(0x360A_0A83); // v_and_b32 v5, 3, v5
+    // Exchange the two halves of the group (cross-wave for the 64-lane case).
+    body.push(0x4A0A_0000 | (0x80 + lanes / 2)); // v_add_nc_u32 v5, half, v0
+    body.push(0x360A_0A00 | (0x80 + lanes - 1)); // v_and_b32 v5, lanes-1, v5
     body.extend_from_slice(&mubuf_idxen(0x83, 6, 5, 12));
     // Dump initial load v[2:3] into raw UAV (table[2]) at thread * 8, and barrier-reloaded
     // v[6:7] at ((v0 + 1) & 3) * 8 + 32 so raw dump matches [input, input] if coherent!
@@ -3033,7 +3043,8 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         0x80 << 24 | (16u32 >> 2) << 16 | (2u32 << 8) | 4u32,
     ]);
     body.push(0x340A_0A83); // v_lshlrev_b32 v5, 3, v5
-    body.push(0x4A0A_0AA0); // v_add_nc_u32 v5, 32, v5
+    body.push(0x4A0A_0AFF); // v_add_nc_u32 v5, dump byte offset, v5
+    body.push(lanes * 8);
     body.extend_from_slice(&[
         0x38 << 26 | 0x1D << 18 | 1 << 12,
         0x80 << 24 | (16u32 >> 2) << 16 | (6u32 << 8) | 5u32,
@@ -3077,7 +3088,7 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         used,
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
-            threads: [4, 1, 1],
+            threads: [lanes, 1, 1],
         }),
         code,
     };
@@ -3109,11 +3120,10 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         0x3E00_BE00, 0x4400_C400,
         0x3C00_0000, 0x4200_C000,
     ];
-    let zeros = [0u32; 8];
     let cases = [
-        ("R16G16B16A16_UINT @0", DXGI_FORMAT_R16G16B16A16_UINT, 8 | super::VIEW_INTEGER, &uint_bits, 0u32),
-        ("R16G16B16A16_UINT @3", DXGI_FORMAT_R16G16B16A16_UINT, 8 | super::VIEW_INTEGER, &uint_bits, 3u32),
-        ("R16G16B16A16_SINT @0", DXGI_FORMAT_R16G16B16A16_SINT, 8 | super::VIEW_INTEGER | super::VIEW_SIGNED, &sint_bits, 0u32),
+        ("R16G16B16A16_UINT @0", DXGI_FORMAT_R16G16B16A16_UINT, 8 | super::VIEW_INTEGER | super::VIEW_D16, &uint_bits, 0u32),
+        ("R16G16B16A16_UINT @3", DXGI_FORMAT_R16G16B16A16_UINT, 8 | super::VIEW_INTEGER | super::VIEW_D16, &uint_bits, 3u32),
+        ("R16G16B16A16_SINT @0", DXGI_FORMAT_R16G16B16A16_SINT, 8 | super::VIEW_INTEGER | super::VIEW_SIGNED | super::VIEW_D16, &sint_bits, 0u32),
         ("R16G16B16A16_FLOAT @0", DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &float_bits, 0u32),
     ];
 
@@ -3123,6 +3133,8 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
         for &(label, format, stride_word, input, base_slot) in &cases {
+            let input = input.repeat((lanes / 4) as usize);
+            let zeros = vec![0u32; input.len()];
             let mut views = Vec::new();
             let mut strides = Vec::new();
             for _ in 0..base_slot {
@@ -3130,11 +3142,11 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
                 strides.push(0u32);
             }
             let uav_base = base_slot as usize;
-            views.push(View::TypedUav { data: input, format, elem_bytes: 8 });
+            views.push(View::TypedUav { data: &input, format, elem_bytes: 8 });
             strides.push(stride_word);
             views.push(View::TypedUav { data: &zeros, format, elem_bytes: 8 });
             strides.push(stride_word);
-            views.push(View::RawUav(16));
+            views.push(View::RawUav(4 * lanes));
             strides.push(1);
 
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -3161,12 +3173,12 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
                 )
                 .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
             assert_eq!(
-                &out[uav_base + 2][..8],
+                &out[uav_base + 2][..input.len()],
                 input,
                 "{backend} {label}: buffer_load_format_d16_xyzw mismatch"
             );
             assert_eq!(
-                &out[uav_base + 2][8..16],
+                &out[uav_base + 2][input.len()..2 * input.len()],
                 input,
                 "{backend} {label}: cross-lane post-barrier reload mismatch"
             );

@@ -13,15 +13,18 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where the host's runtime stride table is bound: `t0` in this space
-/// (one `u32` element stride per view-heap slot, with [`VIEW_INTEGER`] and
-/// [`VIEW_SIGNED`] bits in the top two bits for typed buffer views).
+/// (one `u32` element stride per view-heap slot, with format flags in its
+/// top three bits for typed buffer views).
 pub const STRIDE_SPACE: u32 = 2;
 /// High bit of a [`STRIDE_SPACE`] word: typed buffer view of an integer (`UINT`/`SINT`) format.
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-/// Byte-stride mask excluding [`VIEW_INTEGER`] and [`VIEW_SIGNED`].
-pub const STRIDE_MASK: u32 = 0x3FFF_FFFF;
+/// Integer channels are 16 bits. Stride alone cannot distinguish R16G16_UINT
+/// from R8G8B8A8_UINT, so a raw d16 load must also check this bit.
+pub const VIEW_D16: u32 = 1 << 29;
+/// Byte-stride mask excluding the typed-format flags.
+pub const STRIDE_MASK: u32 = 0x1FFF_FFFF;
 /// Where the host's 64 KiB page write-mark bitmap is bound: `u0` in this space
 /// (`RWByteAddressBuffer`, 2 MiB covering the 40-bit title address space).
 pub const WRITE_MARKS_SPACE: u32 = 3;

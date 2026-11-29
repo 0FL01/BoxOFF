@@ -122,7 +122,7 @@ pub use rectangle::rectangle_geometry;
 pub use sampler::StaticSampler;
 pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_MASK, STRIDE_SPACE, USER_DATA_SPACE, VIEW_INTEGER,
-    VIEW_SIGNED, WRITE_MARKS_SPACE, constants_raw,
+    VIEW_SIGNED, VIEW_D16, WRITE_MARKS_SPACE, constants_raw,
 };
 
 /// The loop limit without an override: 2^20.
@@ -201,6 +201,36 @@ pub fn write_marks() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_MARKS").is_none_or(|v| v != "0"))
     }
+}
+
+/// RADV/vkd3d-proton workaround for barrier-synchronised d16 integer UAV
+/// loads (weaselrock/Victory-RDNA3-LINUX 2e9b3aaeb29b, GPL-3.0-or-later).
+/// Explicit on/off also lets native offline preparation match the Wine run;
+/// Windows and other callers keep their existing typed-load path by default.
+pub fn raw_typed_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_RAW_TYPED_LOADS.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_TYPED_LOADS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_RAW_TYPED_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_raw_typed_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE_RAW_TYPED_LOADS.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Guard(FORCE_RAW_TYPED_LOADS.with(|c| c.replace(Some(on))));
+    f()
 }
 
 #[cfg(test)]

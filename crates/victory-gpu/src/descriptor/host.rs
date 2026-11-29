@@ -4071,14 +4071,16 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
     }
 }
 
-/// Integer-view flags packed into the high two bits of [`view_stride`] for
+/// Integer-view flags packed into the high three bits of [`view_stride`] for
 /// typed buffer views of integer (`UINT`/`SINT`) formats (`VIEW_INTEGER`,
 /// `VIEW_SIGNED` in `victory_shader::emit`).
 fn integer_format_kind(format: u32) -> u32 {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_D16, VIEW_INTEGER, VIEW_SIGNED};
     match format {
-        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        12 | 36 | 57 => VIEW_INTEGER | VIEW_D16,
+        14 | 38 | 59 => VIEW_INTEGER | VIEW_SIGNED | VIEW_D16,
+        3 | 7 | 17 | 25 | 30 | 42 | 50 | 62 => VIEW_INTEGER,
+        4 | 8 | 18 | 32 | 43 | 52 | 64 => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
     }
 }
@@ -5172,20 +5174,23 @@ mod tests {
 
     #[test]
     fn view_stride_encodes_integer_and_signed_flags_for_typed_buffers() {
-        use victory_shader::emit::{STRIDE_MASK, VIEW_INTEGER, VIEW_SIGNED};
+        use victory_shader::emit::{STRIDE_MASK, VIEW_D16, VIEW_INTEGER, VIEW_SIGNED};
         const BUFFER: u32 = 1;
         let words = |format: u32| [format, BUFFER, 5768, 0, 0, 0, 64, 0, 0, 0];
         let s_uint = view_stride(&View::Unordered(7, 0, Some(words(12)))); // R16G16B16A16_UINT
-        assert_eq!(s_uint & !STRIDE_MASK, VIEW_INTEGER);
+        assert_eq!(s_uint & !STRIDE_MASK, VIEW_INTEGER | VIEW_D16);
         assert_eq!(s_uint & STRIDE_MASK, 8);
         let s_uint16 = view_stride(&View::Shader(7, Some(words(57)))); // R16_UINT
-        assert_eq!(s_uint16 & !STRIDE_MASK, VIEW_INTEGER);
+        assert_eq!(s_uint16 & !STRIDE_MASK, VIEW_INTEGER | VIEW_D16);
         assert_eq!(s_uint16 & STRIDE_MASK, 2);
         let s_sint = view_stride(&View::Unordered(7, 0, Some(words(59)))); // R16_SINT
-        assert_eq!(s_sint & !STRIDE_MASK, VIEW_INTEGER | VIEW_SIGNED);
+        assert_eq!(s_sint & !STRIDE_MASK, VIEW_INTEGER | VIEW_SIGNED | VIEW_D16);
         assert_eq!(s_sint & STRIDE_MASK, 2);
         let s_float = view_stride(&View::Unordered(7, 0, Some(words(10)))); // R16G16B16A16_FLOAT
         assert_eq!(s_float, 8);
+        let s_uint8 = view_stride(&View::Unordered(7, 0, Some(words(30)))); // R8G8B8A8_UINT
+        assert_eq!(s_uint8 & STRIDE_MASK, 4);
+        assert_eq!(s_uint8 & !STRIDE_MASK, VIEW_INTEGER, "same stride as R16G16, not d16 channels");
     }
 
     /// The buffer views through which the integers a shader moves halves

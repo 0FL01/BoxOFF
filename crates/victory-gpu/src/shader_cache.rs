@@ -60,6 +60,7 @@ fn build() -> &'static [u8; 32] {
             bytes.push(victory_shader::emit::rays().into());
             bytes.push(victory_shader::emit::force_wave64().into());
             bytes.push(victory_shader::emit::write_marks().into());
+            bytes.push(victory_shader::emit::raw_typed_loads().into());
             if victory_shader::emit::constants_raw() {
                 bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
             }

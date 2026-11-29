@@ -8343,6 +8343,51 @@ impl<'a> Lower<'a> {
         Some((int, signed))
     }
 
+    /// Only 16-bit integer elements of the exact loaded width use the raw
+    /// workaround. Table/heap metadata is already provided for both in Boxon.
+    fn raw_typed_d16_kind(&mut self, src: &Source, count: u32) -> Option<V> {
+        if !super::raw_typed_loads() || !self.barrier_uavs
+            || self.x.native.stage != HwStage::Cs || !matches!(count, 1 | 2 | 4)
+        {
+            return None;
+        }
+        let slot = self.heap_slot(src, false).ok()?;
+        let word = self.slot_dword(slot, 0);
+        let bits = self.s.m.i32(super::VIEW_INTEGER | super::VIEW_D16 | super::STRIDE_MASK);
+        let want = self.s.m.i32(super::VIEW_INTEGER | super::VIEW_D16 | (2 * count));
+        let kind = self.s.m.bin(self.cur, Bin::And, word, bits);
+        Some(self.s.m.cmp(self.cur, pred::EQ, kind, want))
+    }
+
+    /// Packed d16 registers read via the existing raw twin, only in the taken
+    /// integer branch. No speculative typed/float load is executed alongside it.
+    fn raw_typed_d16(&mut self, site: Site, src: &Source, u: u32, index: V, count: u32) -> Result<Vec<V>, Why> {
+        let h = self.handle(site, src, false, (11 | u, 0))?;
+        let c = self.cur;
+        let size = self.s.m.i32(2 * count);
+        let byte = self.s.m.bin(c, Bin::Mul, index, size);
+        let three = self.s.m.i32(3);
+        let within = self.s.m.bin(c, Bin::And, byte, three);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let dwords = count.div_ceil(2);
+        let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret,
+            139, &[h, aligned, iu, mask, align]);
+        let mut words = Vec::new();
+        for k in 0..dwords {
+            let f = self.s.m.extract(c, r, k);
+            words.push(self.as_int(f));
+        }
+        if count == 1 {
+            let shift = self.s.m.bin(c, Bin::Shl, within, three);
+            let x = self.s.m.bin(c, Bin::LShr, words[0], shift);
+            let low = self.s.m.i32(0xffff);
+            words[0] = self.s.m.bin(c, Bin::And, x, low);
+        }
+        Ok(words)
+    }
+
     /// Byte offset `index * stride + off` for a structured buffer whose
     /// stride was not recovered statically, reading `stride` from the host's
     /// runtime stride table (`t0`, [`super::STRIDE_SPACE`]).
@@ -13585,6 +13630,7 @@ impl<'a> Lower<'a> {
                     &[h, index, iu],
                 )
             } else if d16 && let Some((int, signed)) = self.integer_view(src) {
+                let raw_kind = uav.then(|| self.raw_typed_d16_kind(src, count)).flatten();
                 let regs = count.div_ceil(2) as usize;
                 let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
                     self.s.m.new_block(),
@@ -13594,10 +13640,22 @@ impl<'a> Lower<'a> {
                     self.s.m.new_block(),
                 );
                 self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
-                self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
                 let i32t = self.s.t.i32;
                 let res_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(3); regs];
+                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(4); regs];
+                if let Some(kind) = raw_kind {
+                    let raw = self.s.m.new_block();
+                    let typed = self.s.m.new_block();
+                    self.s.m.terminate(blk_int, Term::CondBr(kind, raw, typed));
+                    self.s.m.terminate(typed, Term::CondBr(signed, blk_sint, blk_uint));
+                    self.cur = raw;
+                    for (k, word) in self.raw_typed_d16(site, src, u, index, count)?.into_iter().enumerate() {
+                        incoming[k].push((word, self.cur));
+                    }
+                    self.s.m.terminate(self.cur, Term::Br(blk_done));
+                } else {
+                    self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+                }
                 for (blk, component, is_int) in [
                     (blk_sint, 0x404u32, true),
                     (blk_uint, 0x405u32, true),
