@@ -25,7 +25,6 @@
 mod crash;
 #[cfg(windows)]
 mod hooks;
-mod movies;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod patch;
 pub mod frame_rate;

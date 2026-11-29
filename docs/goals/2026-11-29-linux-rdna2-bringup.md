@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and Quick Boot
 
-Status: blocked
+Status: active
 Source: user work packages P0–P5, “Boxon — Linux/RDNA2 compatibility, Quick Boot & donor integration”
 Last updated: 2026-11-30
 
@@ -44,14 +44,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     coverage distinguishes intro/story and default-off behavior; replay reused
     rather than a second input mechanism for optional Continue.
   - Primary evidence: loader tests and Windows build.
-  - Status: verified
-  - Evidence: logo-only end adapter, one exact once-only external path,
-    default off, unknown opens cancel, close removes handles. Windows
-    loader 34 passed / 1 ignored; native new policy tests pass (three existing
-    ELF-as-PE prepare failures). docs/linux-rdna2.md describes safe mode and
-    existing replay reuse. Offline phase-0 metadata identifies the dedicated
-    logo stinger; exact path set only in ignored local env. Runtime spelling and
-    actual end seek still need approval; no timing speedup claimed.
+  - Status: superseded
+  - Evidence: approved run selected no Bink movie (four opens unreadable as
+    filename strings). User then explicitly requested "скип интро убери, он не
+    сработал". Remove the adapter rather than broaden it to unknown/story videos.
 - R4 (P3): Prepare available shaders and recorded pipelines offline, preserving
   persistent caches and explaining invalidation/reuse and missing recipes.
   - Acceptance: commands/artifacts and cold/warm limitations documented; no
@@ -93,10 +89,20 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: direct world/control/visual observations, distinct startup
     milestones, cold/warm provenance and real Rockstar-logo end behavior.
   - Primary evidence: approved runtime log, input recording and game-only captures.
-  - Status: blocked
-  - Evidence: no new game approval. This mandatory ultimate objective was only
-    implicit in the original prelaunch contract; made explicit here, not a new
-    work package. Preparation is done; R7 cannot be verified by offline checks.
+  - Status: in_progress
+  - Evidence: approved release run completed at its 300 s limit (exit 124),
+    without the old crash. Opening 3D scene/characters rendered, but severe white
+    overexposure and purple lighting remain; control not verified. Live thread
+    snapshot finds RADV compute/NIR compilation. User supplied matching images
+    and requested investigation; no further game approval granted yet.
+- R8: Remove nonworking intro skipping from source and local launch settings.
+  - Source: user follow-up "скип интро убери, он не сработал".
+  - Acceptance: no movie module/redirection or skip flags, Bink unchanged.
+  - Primary evidence: loader Windows suite and build, scoped source/config diff.
+  - Status: verified
+  - Evidence: movie module and resolver hook removed, ignored local env clears
+    former movie switches; Windows loader test binary rebuilt, 31 passed / 1
+    ignored under the retained Proton prefix. Input/replay is untouched.
 
 ### Constraints
 - One agent, no subagents. New game launch requires fresh explicit approval.
@@ -121,11 +127,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   preserve DLL backups and never replace the whole Wine/driver stack at once.
 
 ## Current Checkpoint
-- R1–R6 prelaunch delivery resolved; R7 requires explicit user approval.
-- Smallest unlock: approve one bounded 300 s game run with the prepared matched
-  runtime pair, existing watchdog hook, logo-only end setting and input recording.
-- Procedure/milestones: docs/linux-rdna2.md. Optional skin fill stays off for
-  the baseline; no new GPU/memory/driver tuning before observing that run.
+- Close R8 (remove intro); investigate the observed white/purple world under
+  R7/P5, comparing actual fallback dispatch paths and RDNA2 wave assumptions.
+- No new game launch without approval. Prefer source/offline reproductions;
+  do not apply unrelated performance presets or claim a visual fix from PSO creation.
 
 ## Current State
 - Starting HEAD b4ac64b, clean main tracking origin/main; input is committed.
@@ -150,9 +155,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - Cause unknown: the historical linked-pipeline Unix-call fault is not
   reproduced by its mesh container alone; #371 causality is not established.
   Underlying title long stall/controllable world still unverified.
-- Run next: **stop for game approval**, current checkpoint. No speculative
-  memory/GPU edits, no automatic game rerun. Unsupported BVH shader translation
-  is reported separately, not silently counted as prewarmed.
+- Run next: approved bounded release smoke-test, current checkpoint. No
+  speculative memory/GPU edits or additional automatic game reruns. Unsupported
+  BVH shader translation is reported separately, not counted as prewarmed.
 - Check result at: docs/linux-rdna2.md and external boxon-compat-recon logs;
   next approved run must distinguish logo/menu/loading/world/control milestones.
 
@@ -172,9 +177,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   0 built / 841 loaded, 32 existing translation failures. No game started.
 - 2026-11-30: R5/R6 verified: optional skin fill and descriptor-kind fix, targeted
   GPU/lifecycle checks, Windows HLE/loader, release/diag build/config. Stop at R7.
+- 2026-11-30: user approved the prepared 300 s game run ("запускай"); R7 active.
 
 ## Completion
 - Prelaunch increments committed/pushed; artifact paths and validation in
   docs/linux-rdna2.md. R1–R6 verified for preparation, not gameplay.
-- Ultimate objective **blocked**, R7 requires explicit approval. No controllable
-  frame, visual fix or Quick Boot timing gain claimed without that observation.
+- R7 approved and in progress. No controllable frame, visual fix or Quick Boot
+  timing gain claimed without direct observation.

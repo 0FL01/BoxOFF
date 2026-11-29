@@ -4,56 +4,24 @@ Boxon remains the runtime. Local machine paths belong in ignored configuration;
 game data, translated shaders, crash dumps and runtime DLLs stay outside the
 repository. **No new game launch is authorized by these preparation commands.**
 
-## Quick Boot (only the startup Rockstar logo)
+## Intro skipping removed
 
-Adapted from [KLBF Lab v26.11.17 movies.rs](https://github.com/PastiiJay/klbf-lab/blob/v26.11.17/crates/victory-loader/src/movies.rs)
-at `1483910f9b6ca32d2f28b86cb0db622089dcc188` (GPL-3.0-or-later), using the
-existing `WithTitleDlls` import seam and Bink's own `BinkGoto` before next decode.
-No asset is removed/modified and audio, decode, async and pause remain with Bink.
-
-```sh
-# Only the Rockstar logo, not other startup films or story cinematics.
-# Set the exact virtual path after confirming it in an approved observation.
-export VICTORY_SKIP_INTRO=end
-export VICTORY_ROCKSTAR_LOGO="$CONFIRMED_ROCKSTAR_LOGO_PATH"
-```
-
-- Default is **off**. Empty/multi-path/wildcard settings and unknown modes
-  skip nothing. Only `end` is supported; the donor's session-wide `open` and
-  `fast` behaviors are deliberately not exposed (KLBF issue #141).
-- Matching is whole-path, ASCII-case-insensitive, with slash normalization,
-  **not** a basename, substring, extension or “first N movies” heuristic.
-- The one confirmed logo can seek once. Any other/unreadable movie open permanently
-  cancels startup skipping and clears armed handles. After the logo is consumed,
-  no later open can arm a handle, even if a startup movie is replayed from menus.
-  Close removes the handle before Bink can reuse its address. There is no claim
-  that an arbitrary Present/frame count proves that the menu has appeared.
-- Unlisted story movies keep their original open/next/close behavior. This
-  avoids the donor's story-cutscene regression without inventing a title hook.
-- `VICTORY_MOVIE_LOG=1` logs Bink opens (including unrecognized/opaque names)
-  while leaving playback normal when skip is off. Logs may contain local paths;
-  keep them external. Follow-up offline inspection found the dedicated logo
-  stinger registered in the local phase-0 mount metadata. Its exact virtual path
-  is set **only in the ignored local environment**, with `end` and movie logging;
-  it is not embedded in source or copied from the game into this document.
-  The next approved run must still verify Bink's actual path spelling and the
-  seek. Until then a real startup-time improvement is unverified. An unmatched
-  path safely leaves all videos playing normally, including the logo.
-
-Optional Continue/load-save automation uses the existing
-[`VICTORY_INPUT_REPLAY` and gating/menu-skip controls](input.md#timing-controller-coexistence-and-replay).
-Do not inject blind timers or invent a second key subsystem. A recording made
-with intros enabled has different wall-clock timing from one made with skipping;
-record/calibrate a separate external replay only after the startup flow is known.
+The first approved run did not identify any Bink open as the configured logo:
+all four observed arguments were unreadable as filename strings and the adapter
+correctly passed them through. The user then explicitly requested removing skip
+intro. The movie module, import redirection and local launch switches have been
+removed; Bink runs unmodified. No video/game file was ever removed or edited.
+The earlier experimental implementation and KLBF provenance remain in git
+history, not as an available feature. Existing input record/replay is unchanged.
 
 ## No-game validation
 
 - `cargo test -p victory-formats`: 40 passed / 5 ignored, including BC7 dictionary
   regressions and other BC layout round trips. Dictionary semantics adapted from
   BrayanOfficiel/VIctory-linux `8a79f3b546ea`, patch 23; comparison-only toggle omitted.
-- Loader tests under Proton on the Windows target: 34 passed / 1 ignored. Includes
-  exact startup selection, story/unknown/default-off pass-through, one seek then
-  normal forwarding, opaque-pointer safety and the existing PE/TLS tests.
+- After intro removal, loader tests under Proton on the Windows target:
+  **31 passed / 1 ignored**, including the existing PE/TLS tests. The three
+  adapter-specific tests were removed with the adapter, not disabled.
 - Native `cargo test -p victory-loader`: 9 passed / 3 failed. Existing prepare
   tests try to parse their own Linux ELF test binary as a PE (`Unknown file magic`);
   they pass on Windows. These test assumptions predate the movie adapter.
