@@ -174,7 +174,11 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: isolated on/off preparation and later comparison, not copying
     the donor's default or renaming stale shader/host cache blobs.
   - Primary evidence: cache settings/translation checks, then captured comparison.
-  - Status: pending
+  - Status: in_progress
+  - Evidence: final offline namespaces baseline d31e24d39693c6e1 and marks-off
+    261fa3ce7c86b0a8 prepared with exact native/Wine/runtime target parity.
+    Each: 25735 translations, 2265 recipes all matched, 2042 built/188 loaded,
+    35 unsupported/0 missing shaders. Visual/copy-back/frame comparison next.
 - R13 (A2): Investigate GPU allocation churn and adapt missing pooling/lazy-list
   mechanisms only if the actual allocation/lifetime path confirms churn.
   - Source: user's donor runs 122–126 / docs/run-amd-6700xt.md lines 473–489.
@@ -195,7 +199,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: variant preserves other settings, later observes VRAM/GTT,
     eviction, staging and copy volume; do not apply whole Windows presets.
   - Primary evidence: configuration semantics and isolated runtime metrics.
-  - Status: pending
+  - Status: in_progress
+  - Evidence: isolated ignored config changes only the budget, shares verified
+    baseline key d31e24d39693c6e1 and prepared cache. Need actual card placement
+    evidence before attributing any effect to this cap (not total Shadow count).
 - R15 (A4): Check submission correctness if relay is actually used: late title
   writes, outstanding submissions, and donor CARD_STEPS_LEARN applicability.
   - Source: latest user A4 / EpicCrash05 host/card_steps.rs.
@@ -218,7 +225,7 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     native/Wine builds and offline preparation before any game launch.
   - Primary evidence: fail-before/pass-after isolated translator/GPU checks and
     scoped source comparison, followed by matching namespace preparation.
-  - Status: in_progress
+  - Status: verified
   - Evidence: patch SHA256 712105e1b8e516eac40dafe0177ad34481a5163cbe196eebfdfcea6a81294afb.
     50561d9 implements the four named fixes plus applicable swizzle, resinfo and
     packed-signature gaps; scalar wide-load guard is not applicable. Donor helper
@@ -228,9 +235,11 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     resinfo and interpolation failures reproduced before. Broad packed filter
     has one unrelated f16 failure, identical on clean 414ef60. Source pushed;
     matching native release/Windows release/diagnostics builds now pass.
-    That preparation is now superseded by R17–R19 and was stopped with caches
-    retained; all final binaries must match the new source-based identity.
-    Card-budget arm must retain baseline's identity. No game started.
+    Final post-review preparation completed for code through 360a23d: namespaces
+    d31e24d39693c6e1 / 261fa3ce7c86b0a8, actual runtime target 32–64/full heaps/
+    native16 confirmed with all supported recipe shader entries hit, no misses.
+    Card arm shares baseline identity. Binary SHA manifests validate. Prior
+    superseded preparation caches retained, no old opaque blobs copied.
 - R17: Correct ResourceDesc1 ABI and allocation_info2 array stride.
   - Source: fresh user review P0; weaselrock ddbe09896aa0 resource.rs.
   - Acceptance: confirm flat 64-byte layout (flags 48, mip region 52), regression
@@ -314,10 +323,14 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   transfer batch is implemented and offline-checked (latest user directive).
 - R16 semantic port done; R17/R18 fixes verified and source commits through
   360a23d pushed. R19 actual wave execution confirmed and occupancy counters
-  verified offline. Final native/release/diagnostics rebuild is running.
-- After builds, prepare both isolated marks namespaces plus the card1024
-  identity, then evaluate bounded baseline/marks-off only after that offline
-  gate. Earlier superseded preparations stopped with all caches preserved.
+  verified offline. Final native/release/diagnostics builds now pass.
+- OFFLINE GATE VERIFIED: final native/release/diagnostics builds, targeted checks,
+  both complete translations/recipe revalidations, native/Wine/full runtime
+  target parity and binary integrity pass. Two namespaces and card identity
+  recorded under R12/R14/R16. All pre-transfer/superseded caches are retained.
+- Next: bounded 300 s diagnostic baseline, existing window-only capture/input
+  recording/profiler and new Close/tile/drop/wait counters; then separate
+  marks-off arm if baseline permits. No new source batch blocks those game checks.
 - Latest fresh review adds R17 ABI first, R18 Close only after semantics evidence,
   R19 actual wave execution/occupancy. P1 emission bisect is conditional on the
   existing marks-off A/B; do not import WRITE_MARKS_EMIT before confirmation.

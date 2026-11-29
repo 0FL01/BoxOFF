@@ -491,8 +491,10 @@ PUBLISH_SAFE=1 and WRITE_MARKS=1. `.env.boxon-input.marks-off` changes only
 WRITE_MARKS to 0 and its cache root; `.env.boxon-input.card1024` changes only
 CARD_BUFFERS_MB to 1024. The budget arm shares baseline's identical translation
 and PSO namespace: a memory cap does not change shader bytes. It can have no
-effect unless actual card-buffer placement is used (B reported zero card-backed
-copies, so check applicability rather than claiming an automatic VRAM saving).
+effect unless actual card-buffer placement is used. B's `(0)` buffer-copy count
+is the count of committed Shadow objects, not a direct card-byte counter; it
+also has no card-engine activation line. Confirm actual placement rather than
+claiming an automatic VRAM saving from the cap.
 
 Baseline/marks-off use new dedicated cache roots so the normal two-namespace
 pipeline pruning cannot remove **any existing pre-transfer caches**. Only
@@ -662,5 +664,35 @@ time. Only if that confirms a local defect consider keyed emission-only bisects
 The spilled-root/BVH all-or-none readiness donor package remains separate future
 original-RT work, conditional on a stable non-RT baseline. The current scene has
 not met that condition; the 35 unsupported translations are still explicit.
-All fresh source changes are committed/pushed; final builds/preparation must
-finish before any new game run.
+All fresh source changes are committed/pushed. Native release, Windows release
+and diagnostics builds now pass for code through 360a23d; the separate review
+cache roots have now completed preparation, with the checks below.
+
+## Final post-review offline gate: verified
+
+| Arm | Shader/PSO namespace | Native translations | Recipe revalidation |
+|---|---|---|---|
+| Baseline (WRITE_MARKS=1) | `d31e24d39693c6e1` | 25,735 successful; 0 hits / 25,735 misses | 2,265 all matched; 2,042 built / 188 loaded; **0 missing shaders**, 35 unsupported |
+| WRITE_MARKS=0 | `261fa3ce7c86b0a8` | 25,735 successful; 0 hits / 25,735 misses | Same 2,265 matched; 2,042 built / 188 loaded; **0 missing shaders**, 35 unsupported |
+| CARD_BUFFERS_MB=1024 | baseline key, unchanged | shares baseline | shares baseline |
+
+Both full scans retain the known **250 unsupported programs** (198 standalone
+stage combinations and 52 SGPR-address builder programs). Neither batch exit 0
+nor warm completion is a claim of original-RT support or a completely prepared
+world. All **2,577 referenced container hashes** were found. Runtime recipe
+translation used **2,542 cached shaders / 0 misses** in each namespace; the
+remaining 35 are the explicit unsupported translations.
+
+Full target parity is checked, not only the short build key: native and Wine
+settings plus the actual `victory-gpu` host in warm agree on **32–64 lanes,
+2,294,784 view slots, 2,048 samplers, native16=true**. The standalone shader-test
+host used by CLI `translate --pipelines` intentionally has no indexed heaps or
+native16 and is not a substitute for the runtime capability line. Empty-input
+diagnostics checks use explicit matching settings; no opaque entries are copied.
+Release/native/diagnostics binary SHA manifests all validate; `config` passes.
+
+The source-transfer/offline gate is now satisfied. Next is an externally bounded
+**300 s** baseline with the existing window-only capture, input recording and
+profiler, followed separately by marks-off if baseline permits. Prefix, saves,
+settings and MangoHud are unchanged. This gate completion is not yet an in-game
+correctness, control, WRITE_MARKS, occupancy or FPS result.
