@@ -208,6 +208,28 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     CARD_STEPS_LEARN is donor-relay-specific; not imported or enabled in this
     non-relay baseline. Existing refresh/copy-back/fences retained; new backlog
     counters will expose outstanding submissions in the post-transfer run.
+- R16: Adapt applicable translator semantics from fresh Brayan batch 26 and
+  audit the other hunks for Boxon equivalents without duplicating prior transfers.
+  - Source: user fresh RECON BrayanOfficiel/VIctory-linux 9bd3565d2eaf,
+    scripts/bases/victory-corgi/26-translator-batch.patch.
+  - Acceptance: signed SCC overflow, independent 32-lane RDNA2 DS permute halves
+    and EXEC source masking, scatter implementation and div-fixup NaN priority;
+    adapted donor regressions, remaining-hunk equivalence decisions, refreshed
+    native/Wine builds and offline preparation before any game launch.
+  - Primary evidence: fail-before/pass-after isolated translator/GPU checks and
+    scoped source comparison, followed by matching namespace preparation.
+  - Status: in_progress
+  - Evidence: patch SHA256 712105e1b8e516eac40dafe0177ad34481a5163cbe196eebfdfcea6a81294afb.
+    50561d9 implements the four named fixes plus applicable swizzle, resinfo and
+    packed-signature gaps; scalar wide-load guard is not applicable. Donor helper
+    and wave-flow architecture adapted, cube face count 6 preserved. Native
+    273/0/6 ignored, Windows batch 9/0, resinfo 1/0, both packed-signature checks
+    and all ten existing split/console-flow checks pass. Signed/split/fixup,
+    resinfo and interpolation failures reproduced before. Broad packed filter
+    has one unrelated f16 failure, identical on clean 414ef60. Source pushed;
+    matching native release/Windows release/diagnostics builds now pass.
+    Refreshed baseline/marks-off translations and recipe revalidation running;
+    the card-budget arm must retain baseline's identity. No game started.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -249,10 +271,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 ## Current Checkpoint
 - P0/R9 verified. No game is running and NO NEW LAUNCH until the full justified
   transfer batch is implemented and offline-checked (latest user directive).
-- R10 source transfers and R13/R15 audits are complete. R11 source audit and
-  observability are prepared. Finish release/diagnostics builds, native/Wine
-  identity checks and both isolated WRITE_MARKS cache preparations. Then finish
-  the offline gate before any new bounded game observation.
+- Latest user adds R16 translator batch. Complete the semantic port/regressions
+  and remaining-hunk audit: done in 50561d9, all three builds pass. Check the
+  running offline preparation under the new shader identity. Prior preparation stopped
+  before binary replacement, preserving its caches. No new game launch yet.
 - Reuse existing diagnostics/capture/replay/caches. Keep atomic subsystem commits
   with donor provenance and push; no subagents, game-file edits or preset dump.
 
@@ -325,8 +347,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   have dedicated new cache roots, preserving all old caches from two-namespace
   pruning. Card1024 changes only memory budget and shares baseline identity.
   External offline-only preparation script checks native/Wine keys and seeds
-  only declarative recipes, never old opaque pipeline/early blobs. Pending build
-  completion and actual preparation results; NO GAME LAUNCH YET.
+  only declarative recipes, never old opaque pipeline/early blobs. Prior release
+  builds succeeded, prior preparation superseded by fresh user R16. Profiles
+  now target a separate batch-26 root. Pending refreshed build/preparation
+  results; NO GAME LAUNCH YET.
 
 ## R&D Handoff
 - Confirmed: latest null-write offsets/bytes are the deliberate watchdog.

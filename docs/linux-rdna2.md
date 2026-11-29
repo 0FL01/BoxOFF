@@ -515,3 +515,55 @@ Wine keys, target waves/native16/views and WRITE_MARKS/RAW flags must match.
   call this a clean full-suite pass or weaken these tests to make it one.
 - Release/diagnostics builds and final variant preparation are still running
   at this checkpoint; a game launch is not yet an allowed next action.
+
+## Fresh Brayan translator batch 26
+
+User follow-up pins BrayanOfficiel/VIctory-linux **9bd3565d2eaf**, file
+`scripts/bases/victory-corgi/26-translator-batch.patch` (GPL-3.0-or-later), SHA256
+`712105e1b8e516eac40dafe0177ad34481a5163cbe196eebfdfcea6a81294afb`.
+Audit against Boxon `6a9c514`/`4d35c9f`, not a blind patch application:
+
+| Hunk | Boxon decision |
+|---|---|
+| Signed scalar SCC | Missing: add signed overflow for `s_add_i32`, `s_addk_i32`, `s_sub_i32`; preserve unsigned carry/borrow. Regression consumes SCC and checks arithmetic results against Rust overflowing operations. |
+| DS permute wave classification | Missing: `ds_permute_b32`/`ds_bpermute_b32` operate independently in 32-lane halves on RDNA2. Classify as half-local without changing the existing force-wave64 default or unrelated whole-wave operations. |
+| DS bpermute | Missing: mask addresses to 5 bits within the current half; ballot EXEC/participating sources and avoid undefined DXIL reads from inactive lanes. |
+| DS scatter | Missing entirely: implement `ds_permute_b32`, highest active sender wins each destination within its own half, zero when no sender. No LDS allocation or new barrier subsystem. |
+| DS swizzle | Compute active-source check missing; adapt ballot/zero path but retain Boxon's separate pixel/mesh quad and console-flow paths. |
+| Div-fixup | Missing priority: operand zero/infinity rules precede a NaN quotient; input numerator/denominator NaNs and invalid zero/zero or inf/inf retain their higher priority. |
+| Wide scalar raw loads | No matching wide-load optimization in Boxon: `view_dwords` already emits scalar loads with mask 1 per requested dword. Donor `count > 1` guard has no applicable path to fix here. |
+| Packed signature interpolation | Partial equivalent completed: extend Boxon's existing pass to integer/front-face forcing and non-pixel outputs. No second normalizer. New regression fails before (smooth used float next to an integer), passes after. |
+| Image resinfo | Fix non-cube unused extents from 1 to zero. Preserve Boxon's newer explicit **cube face count 6**, not donor's old fallback 1; preserve UAV level count 1 and MSAA mip handling. GPU regression fails before with `[3,2,1,1]`, passes after with `[3,2,0,1]`. |
+
+The adapted `batch_tests` fixtures use Boxon's emitter/target API and existing
+Proton GPU harness, not donor-only exchange/flow helpers. Before the fix, native
+tests reproduce missing signed SCC and rejected split-host permutes; GPU tests
+reproduce `NaN q / finite denominator / zero numerator → infinity` instead of
+zero. Standalone synthetic tests must run with `VICTORY_WRITE_MARKS=0` (their
+existing default): their mini-root bindings do not provide the runtime's write
+bitmap. An initial invocation inherited the production `WRITE_MARKS=1` profile
+and caused a GPUVM fault; the corrected harness invocation reproduces the
+semantic failures without that binding fault. This is not evidence about the
+in-game WRITE_MARKS comparison, which remains a separately prepared arm.
+
+Implementation and adapted regressions are committed/pushed as **50561d9**.
+Final native library suite: **273 passed / 6 ignored**. Windows/Proton batch
+filter: **9 passed** (including actual hardware wave32 and wave64 gather/scatter,
+partial groups, divergent EXEC, collisions and repeated scatter); 2D resinfo
+**1 passed**; both packed-signature tests pass; existing split/console-flow suite
+**10 passed**. No faults in the corrected final batch invocation.
+
+The broader `packed_` filter is **15 passed / 1 failed**:
+`packed_add_selects_halves_of_inline_constants` returns `823669016` vs `12568`.
+The same test on the clean **414ef60** baseline fails with the **same exact
+inputs/results**; no unrelated f16 change or weakened expectation was added.
+
+The prior batch's release/diagnostics builds completed. Its now-obsolete offline
+preparation was stopped before replacing binaries, with caches/logs retained;
+it cannot validate the new translator namespace. The ignored profiles now use
+a fresh batch-26 root to preserve even the earlier preparation's caches.
+Native release, Windows release and diagnostics rebuilds have now succeeded
+for 50561d9. Refreshed offline-only preparation is running (native/Wine identity
+checks, full translations and declarative recipe revalidation for baseline and
+WRITE_MARKS=0, plus the separate card-budget identity check). The no-game gate
+remains closed until those actual preparation results have been checked.
