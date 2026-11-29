@@ -203,11 +203,12 @@ mod gpu {
         dwords: u32,
     ) -> Vec<Vec<u32>> {
         let host = Host::new(false).expect("hardware adapter required for batch regression");
-        if let Some(width) = width
-            && !host.target().runs(width)
-        {
-            eprintln!("hardware lacks wave{width}; skipped GPU readback (lowering still tested)");
-            return Vec::new();
+        assert!(!inputs.is_empty(), "a GPU regression must execute inputs");
+        if let Some(width) = width {
+            assert!(
+                host.target().runs(width),
+                "requested unsupported hardware wave{width}"
+            );
         }
         let mut cs = lower(p, width);
         if let Ok(mut v) = super::super::validator::Validator::load(
@@ -216,7 +217,7 @@ mod gpu {
             v.validate(&mut cs.dxil).expect("valid batch DXIL");
         }
         let (root, pso) = host.compute_pipeline(&cs).expect("batch PSO");
-        inputs
+        let results: Vec<Vec<u32>> = inputs
             .iter()
             .map(|input| {
                 let mut data = vec![0; cs.user_data_dwords().max(1) as usize];
@@ -240,7 +241,36 @@ mod gpu {
                 .expect("batch dispatch")[0]
                     .clone()
             })
-            .collect()
+            .collect();
+        assert_eq!(results.len(), inputs.len(), "no vacuous input/readback zip");
+        for result in &results {
+            assert_eq!(
+                result.len(),
+                dwords as usize,
+                "every GPU readback is complete"
+            );
+        }
+        eprintln!(
+            "GPU executed wave={width:?}: {} cases, {dwords} output dwords each",
+            results.len()
+        );
+        results
+    }
+
+    fn supported_widths() -> Vec<u32> {
+        let host = Host::new(false).expect("hardware adapter for wave regression");
+        let target = host.target();
+        let mut widths = Vec::new();
+        for width in [32, 64] {
+            if target.runs(width) {
+                widths.push(width);
+            } else {
+                eprintln!("hardware lacks wave{width}; that width is explicitly skipped");
+            }
+        }
+        assert!(!widths.is_empty(), "no hardware width executed");
+        eprintln!("GPU wave regression widths actually scheduled: {widths:?}");
+        widths
     }
 
     #[test]
@@ -340,6 +370,7 @@ mod gpu {
 
     #[test]
     fn bpermute_reads_active_sources_within_each_half() {
+        let widths = supported_widths();
         for (threads, offset, branch) in [
             (64, 0, false),
             (64, 128, false),
@@ -350,7 +381,7 @@ mod gpu {
         ] {
             let inputs = [(32, threads), (31, threads), (1, threads - 5), (31, 13)]
                 .map(|(mask, limit)| [mask, limit, 0, 0]);
-            for width in [32, 64] {
+            for &width in &widths {
                 for (input, got) in inputs.into_iter().zip(run(
                     &bpermute(threads, offset, branch),
                     Some(width),
@@ -385,6 +416,7 @@ mod gpu {
 
     #[test]
     fn scatter_selects_the_highest_active_sender_per_half() {
+        let widths = supported_widths();
         for (threads, collide, twice) in [
             (32, false, false),
             (64, false, false),
@@ -392,7 +424,7 @@ mod gpu {
             (128, true, true),
         ] {
             let inputs = [threads, threads - 5, 1].map(|active| [1, active, 0, 0]);
-            for width in [32, 64] {
+            for &width in &widths {
                 for (input, got) in inputs.into_iter().zip(run(
                     &scatter(threads, collide, twice),
                     Some(width),
