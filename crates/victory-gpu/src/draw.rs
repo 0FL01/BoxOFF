@@ -1744,12 +1744,17 @@ impl State {
             let mut resolved_clean = 0u32;
             if !vbs_ready {
                 let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                let copy_live = self.host_vbs.1.min(vb_count);
+                if copy_live > 0 {
+                    views[..copy_live].copy_from_slice(&self.host_vbs.0[..copy_live]);
+                }
                 let mut slots = p.slots;
                 while slots != 0 {
                     let slot = slots.trailing_zeros() as usize;
                     slots &= slots - 1;
                     let v = self.vertex[slot];
                     if v.address == 0 || v.size == 0 {
+                        views[slot] = D3D12_VERTEX_BUFFER_VIEW::default();
                         resolved_clean |= 1u32 << slot;
                         continue;
                     }
@@ -1768,6 +1773,7 @@ impl State {
                         c.gpu
                     } else {
                         let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                            views[slot] = D3D12_VERTEX_BUFFER_VIEW::default();
                             continue;
                         };
                         let gpu = shadow.gpu(v.address);
@@ -1797,7 +1803,7 @@ impl State {
                     };
                 }
                 if vb_count > 0
-                    && (self.host_vbs.1 != vb_count
+                    && (self.host_vbs.1 < vb_count
                         || !views[..vb_count]
                             .iter()
                             .zip(&self.host_vbs.0[..vb_count])
@@ -1810,13 +1816,7 @@ impl State {
                     // SAFETY: an open list; the views name live host buffers.
                     unsafe { l.IASetVertexBuffers(0, Some(&views[..vb_count])) };
                     self.host_vbs.0[..vb_count].copy_from_slice(&views[..vb_count]);
-                    self.host_vbs.1 = vb_count;
-                    let keep = if vb_count >= 32 {
-                        u32::MAX
-                    } else {
-                        (1u32 << vb_count) - 1
-                    };
-                    self.host_vbs_clean &= !(keep & !p.slots);
+                    self.host_vbs.1 = self.host_vbs.1.max(vb_count);
                 }
             }
             let mut mark_ib = false;
@@ -1898,7 +1898,7 @@ impl State {
             }
         }
         let depth_write = p.writes_depth_stencil;
-        if self.targets_ensured != Some((list_ptr, list.epoch(), depth_write)) {
+        if self.targets_ensured != Some((list_ptr, list.target_epoch(), depth_write)) {
             const RENDER_TARGET: u32 = 0x4;
             const DEPTH_WRITE: u32 = 0x10;
             const DEPTH_READ_SRV: u32 = 0x20 | 0x40 | 0x80;
@@ -1913,7 +1913,7 @@ impl State {
                 };
                 crate::list::ensure_state(list, self.depth as This, depth_state);
             }
-            self.targets_ensured = Some((list_ptr, list.epoch(), depth_write));
+            self.targets_ensured = Some((list_ptr, list.target_epoch(), depth_write));
         }
         true
     }
@@ -1925,14 +1925,14 @@ impl State {
         kind: u8,
         param: u32,
         gpu: u64,
-    ) {
+    ) -> bool {
         let cidx = usize::from(compute);
         if let Some(slot) = self.host_root_views[cidx]
             .iter_mut()
             .find(|(p, k, _)| *p == param && *k == kind)
         {
             if slot.2 == gpu {
-                return;
+                return false;
             }
             slot.2 = gpu;
         } else {
@@ -1940,6 +1940,7 @@ impl State {
         }
         // SAFETY: caller guarantees `l` is open and `gpu` lies in live memory.
         unsafe { set_root_view(l, compute, kind == 1, param, gpu, kind > 1) };
+        true
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -2195,12 +2196,8 @@ impl State {
                     .flatten()
                     .and_then(|h| h.stride_table());
                 if let Some((gpu, resource)) = table {
-                    let already = self.host_root_views[cidx]
-                        .iter()
-                        .any(|(p, k, g)| *p == param && *k == 1 && *g == gpu);
-                    if !already {
+                    if self.bind_root_view_cached(l, compute, 1, param, gpu) {
                         list.keep(resource);
-                        self.bind_root_view_cached(l, compute, 1, param, gpu);
                     }
                 } else {
                     once!("a shader reads the runtime stride table without a host view heap");
@@ -2320,7 +2317,7 @@ impl State {
             }
         }
         list.count_work();
-        list.mark_uav_dirty_kinds(p.writes_buffer, p.writes_texture);
+        list.mark_uav_dirty_kinds(true, p.writes_buffer, p.writes_texture);
         if p.writes_buffer {
             list.note_buffer_write();
             self.buffers_written();
@@ -2474,7 +2471,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     list.count_work();
-                    list.mark_uav_dirty_kinds(p.writes_buffer, p.writes_texture);
+                    list.mark_uav_dirty_kinds(false, p.writes_buffer, p.writes_texture);
                     if p.writes_buffer {
                         list.note_buffer_write();
                         self.batch = None;
@@ -2644,6 +2641,9 @@ impl State {
             let group = &plan.groups[g];
             if !is_fresh(&fresh, group.slot) {
                 let u = &group.entries[e];
+                if u.kind == ResourceType::Sampler {
+                    continue;
+                }
                 if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
                 {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3690,7 +3690,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         let (wb, wt) = p.map_or((true, true), |p| (p.writes_buffer, p.writes_texture));
-        list.mark_uav_dirty_kinds(wb, wt);
+        list.mark_uav_dirty_kinds(false, wb, wt);
         if wb {
             list.note_buffer_write();
             self.buffers_written();
@@ -4159,7 +4159,7 @@ impl State {
         }
         if kind == DISPATCH {
             list.count_work();
-            list.mark_uav_dirty_kinds(p.writes_buffer, p.writes_texture);
+            list.mark_uav_dirty_kinds(true, p.writes_buffer, p.writes_texture);
             if p.writes_buffer {
                 list.note_buffer_write();
                 self.buffers_written();
@@ -4304,6 +4304,9 @@ fn host_sig(kind: u32, stride: u32) -> Option<HostSig> {
 /// Gets what a shader reads or writes through a view ready: buffer data
 /// copied, textures moved to the state they need.
 fn readable(list: &HostList, u: &UsedResource, view: &View) {
+    if u.kind == ResourceType::Sampler || matches!(view, View::Sampler(_)) {
+        return;
+    }
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -4321,14 +4324,16 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
     }
     match (view, u.kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            if let Some(t) = crate::resource::host_resource(*resource as This)
-                && crate::texture::title_written(t)
+            if let Some(h) = crate::resource::host_tex(*resource as This)
+                && crate::texture::title_written_flags(h.flags)
             {
-                crate::texture::upload(list, *resource as This, t);
+                crate::texture::upload(list, *resource as This, &h.texture);
             }
             crate::list::ensure_state(list, *resource as This, SHADER_RESOURCE);
             #[cfg(feature = "diagnostics")]
-            if let Some(t) = crate::resource::host_resource(*resource as This) {
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && let Some(t) = crate::resource::host_resource(*resource as This)
+            {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
                 if d.Flags.0 & 7 == 0 {

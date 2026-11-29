@@ -329,9 +329,17 @@ fn clamp_into(
     } else {
         crate::host::UAV_DIRTY_ALL
     };
-    let emit_uav = taken != 0;
-    let recorded =
-        record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, emit_uav);
+    let recorded = record_clamp_as(
+        c,
+        &list.list,
+        list.list7.as_ref(),
+        (dst, before),
+        budget,
+        src,
+        count,
+        spec,
+        taken,
+    );
     if recorded {
         list.indirect_readable(dst);
     } else if crate::list::uav_elide() {
@@ -353,24 +361,26 @@ fn record_clamp(
     record_clamp_as(
         c,
         l,
+        None,
         (dst, D3D12_RESOURCE_STATE_COMMON),
         budget,
         src,
         count,
         spec,
-        true,
+        crate::host::UAV_DIRTY_ALL,
     )
 }
 
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    emit_uav: bool,
+    taken: u8,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -421,18 +431,7 @@ fn record_clamp_as(
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
     // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`.
     unsafe {
-        if emit_uav {
-            l.ResourceBarrier(&[
-                uav_barrier(),
-                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
-        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            l.ResourceBarrier(&[transition(
-                dst,
-                before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-        }
+        emit_pre_clamp_barriers(l, list7, dst, before, taken);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -536,32 +535,30 @@ pub(crate) fn bound_before(
     if !src_gpu.is_multiple_of(4) || !count_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return None;
     }
-    let (dst, at) = clamps.clamp_room(bytes)?;
-    // SAFETY: a live buffer.
-    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() } + at;
+    let (dst, at, dst_gpu, unbound, serialize) = clamps.clamp_room_and_state(bytes)?;
     let constants = [kind, stride, records, args_offset, has_count, count_offset];
     let l = &clamps.list;
     // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, destination (writable: `clamp_room`) and budget buffers. The
-    // clamps write apart and charge the budget atomically: no barriers.
+    // count, destination (writable: `clamp_room_and_state`) and budget buffers.
+    // The clamps write apart and charge the budget atomically.
     // Only clamps record compute state in `clamps`, and they all bind the
     // same signature, pipeline and budget.
     unsafe {
-        if clamps.clamp_unbound() {
+        if unbound {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
             l.SetComputeRootUnorderedAccessView(4, budget);
+        }
+        // Mode 7: serialize multiple clamps so budget saturation stays deterministic,
+        // without wasting a barrier on single-clamp lists or after the final clamp.
+        if hoist_mode() == 7 && serialize {
+            cs_uav_barrier(l, clamps.list7.as_ref());
         }
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, count_gpu);
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
         l.Dispatch(records.div_ceil(64), 1, 1);
-        // Mode 7: one clamp after another, so that the budget is charged in
-        // the order of the draws as it is when each clamp precedes its draw.
-        if hoist_mode() == 7 {
-            cs_uav_barrier(l);
-        }
     }
     Some((dst, at))
 }
@@ -641,12 +638,21 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
-    let emit_uav = if crate::list::uav_elide() {
-        list.take_uav_dirty_for_global(true, false) != 0
+    let taken = if crate::list::uav_elide() {
+        list.take_uav_dirty_for_global(true, false)
     } else {
-        true
+        crate::host::UAV_DIRTY_ALL
     };
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, emit_uav);
+    batch::record(
+        c,
+        &list.list,
+        list.list7.as_ref(),
+        (&dst, before),
+        budget,
+        sources,
+        jobs,
+        taken,
+    );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     let table = match recycle {
@@ -1009,25 +1015,27 @@ impl GatherSet {
             None => return None,
         };
         let key = slot_key(src_idx, kind, stride, offset);
-        if let Some(&dst_at) = self.slots.get(&key) {
-            return Some(dst_at);
-        }
         let slot = self.slots.len() as u32;
-        let end_dst = self.next_dst.checked_add(stride)?;
-        if slot >= self.most || end_dst > self.cap {
-            return None;
+        match self.slots.entry(key) {
+            std::collections::hash_map::Entry::Occupied(o) => Some(*o.get()),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let end_dst = self.next_dst.checked_add(stride)?;
+                if slot >= self.most || end_dst > self.cap {
+                    return None;
+                }
+                let dst_at = self.next_dst;
+                let word0 = u32::from(src_idx)
+                    | ((kind & 15) << 3)
+                    | (((stride / 4) & 15) << 7)
+                    | ((dst_at / 4) << 11);
+                let packed = u64::from(word0) | (u64::from(offset) << 32);
+                // SAFETY: `self.table` is 256-byte aligned upload memory holding `self.most` u64 entries.
+                unsafe { (self.table as *mut u64).add(slot as usize).write_volatile(packed) };
+                self.next_dst = end_dst;
+                v.insert(dst_at);
+                Some(dst_at)
+            }
         }
-        let dst_at = self.next_dst;
-        let word0 = u32::from(src_idx)
-            | ((kind & 15) << 3)
-            | (((stride / 4) & 15) << 7)
-            | ((dst_at / 4) << 11);
-        let packed = u64::from(word0) | (u64::from(offset) << 32);
-        // SAFETY: `self.table` is 256-byte aligned upload memory holding `self.most` u64 entries.
-        unsafe { (self.table as *mut u64).add(slot as usize).write_volatile(packed) };
-        self.next_dst = end_dst;
-        self.slots.insert(key, dst_at);
-        Some(dst_at)
     }
 }
 
@@ -1062,10 +1070,11 @@ fn source_gpus(set: &GatherSet) -> Option<[u64; GATHER_SOURCES]> {
 /// Records in `l`, where it stands, the clamp pass for a run's set `set`.
 pub(crate) fn record_run(
     l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
     set: &GatherSet,
     before: D3D12_RESOURCE_STATES,
     budget: u64,
-    emit_uav: bool,
+    taken: u8,
 ) -> bool {
     let (Some(c), Some(srcs)) = (gather_clamp(), source_gpus(set)) else {
         return false;
@@ -1082,18 +1091,7 @@ pub(crate) fn record_run(
     // SAFETY: an open list; our multi-source root signature and pipeline; live
     // source, table, scratch destination and budget buffers.
     unsafe {
-        if emit_uav {
-            l.ResourceBarrier(&[
-                uav_barrier(),
-                transition(&set.scratch, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
-        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            l.ResourceBarrier(&[transition(
-                &set.scratch,
-                before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-        }
+        emit_pre_clamp_barriers(l, list7, &set.scratch, before, taken);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstant(0, RUN_MOST, 0);
@@ -1408,14 +1406,17 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-fn cs_uav_barrier(list: &ID3D12GraphicsCommandList) {
-    use windows::core::Interface;
-    if let Ok(l7) = list.cast::<ID3D12GraphicsCommandList7>() {
+fn cs_uav_barrier(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+) {
+    if let Some(l7) = list7 {
         let global = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
         };
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -1429,6 +1430,48 @@ fn cs_uav_barrier(list: &ID3D12GraphicsCommandList) {
     } else {
         // SAFETY: an open list; the barrier names no resource.
         unsafe { list.ResourceBarrier(&[uav_barrier()]) };
+    }
+}
+
+/// Emits pre-clamp barriers for `dst` (`before -> UNORDERED_ACCESS`):
+/// - When `taken == UAV_DIRTY_BUF` (pure compute buffer UAV writes), uses a
+///   compute-scoped Enhanced Barrier (`cs_uav_barrier`) so graphics stages are
+///   not stalled.
+/// - Whenever `UAV_DIRTY_TEX` or `UAV_DIRTY_GFX_BUF` was cleared, preserves the
+///   legacy `UAV(NULL)` barrier.
+pub(super) unsafe fn emit_pre_clamp_barriers(
+    l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+    dst: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    taken: u8,
+) {
+    unsafe {
+        if taken == 0 {
+            if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                l.ResourceBarrier(&[transition(
+                    dst,
+                    before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+        } else if taken == crate::host::UAV_DIRTY_BUF {
+            cs_uav_barrier(l, list7);
+            if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                l.ResourceBarrier(&[transition(
+                    dst,
+                    before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        } else {
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
     }
 }
 

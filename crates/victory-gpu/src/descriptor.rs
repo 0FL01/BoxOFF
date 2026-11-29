@@ -1253,11 +1253,10 @@ fn freed_views_since(seen: u64) -> (Option<Vec<u32>>, u64) {
 /// stale: one look at the views for all.
 #[cfg(windows)]
 fn stale_views(entries: &[(u32, (u32, u32))]) -> Vec<(u32, (u32, u32))> {
-    let views = VIEWS.read_state();
     entries
         .iter()
         .filter(|(_, (i, generation))| {
-            generation >> KIND_SHIFT == 0 && views.current.get(*i as usize) != Some(generation)
+            generation >> KIND_SHIFT == 0 && !VIEWS.is_live(*i, *generation)
         })
         .copied()
         .collect()

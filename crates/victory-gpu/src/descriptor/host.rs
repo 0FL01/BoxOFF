@@ -2456,20 +2456,17 @@ impl HostHeap {
         let step = self.step as usize;
         let mut copied = 0;
         let mut run: Option<(u32, u32)> = None;
-        let copy = |first: u32, n: u32| {
-            // SAFETY: both ranges lie inside their heaps; `staging` is non-shader-visible.
-            unsafe {
-                host.device.CopyDescriptorsSimple(
-                    n,
-                    D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: self.cpu + first as usize * step,
-                    },
-                    D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: staging + first as usize * step,
-                    },
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-            }
+        let mut dst_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::new();
+        let mut src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::new();
+        let mut sizes: Vec<u32> = Vec::new();
+        let mut push_run = |first: u32, n: u32| {
+            dst_starts.push(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.cpu + first as usize * step,
+            });
+            src_starts.push(D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: staging + first as usize * step,
+            });
+            sizes.push(n);
         };
         for (offset, bits) in self.staged[lo..=hi].iter().enumerate() {
             if bits.load(Ordering::Relaxed) == 0 {
@@ -2484,7 +2481,7 @@ impl HostHeap {
                 run = match run {
                     Some((first, n)) if first + n == index => Some((first, n + 1)),
                     Some((first, n)) => {
-                        copy(first, n);
+                        push_run(first, n);
                         Some((index, 1))
                     }
                     None => Some((index, 1)),
@@ -2492,7 +2489,31 @@ impl HostHeap {
             }
         }
         if let Some((first, n)) = run {
-            copy(first, n);
+            push_run(first, n);
+        }
+        if sizes.len() == 1 {
+            // SAFETY: both ranges lie inside their heaps; `staging` is non-shader-visible.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    sizes[0],
+                    dst_starts[0],
+                    src_starts[0],
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        } else if !sizes.is_empty() {
+            // SAFETY: each `(dst, src, size)` run lies inside its heap; `staging` is non-shader-visible.
+            unsafe {
+                host.device.CopyDescriptors(
+                    dst_starts.len() as u32,
+                    dst_starts.as_ptr(),
+                    Some(sizes.as_ptr()),
+                    src_starts.len() as u32,
+                    src_starts.as_ptr(),
+                    Some(sizes.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
         }
         copied
     }
@@ -2571,6 +2592,7 @@ impl HostHeap {
                 let later = !for_draw && is_buf;
                 let shown = made[index as usize];
                 let keep_old = later
+                    && matches!(&view, View::Placed(false, r, _) if r[0] != 1)
                     && keep_views()
                     && shown != 0
                     && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| {
@@ -2595,16 +2617,20 @@ impl HostHeap {
                     if kept.is_none() && !self.sampler {
                         null_for(&view, self.cpu(index));
                     }
-                    self.keep_with_view(index, kept.flatten(), &view);
-                    // The stride, count, and title base address are the title view's,
-                    // however and whenever the host view is made.
-                    self.set_slot_meta(
-                        index,
-                        view_stride(&view),
-                        view_count(&view),
-                        buffer_range(&view).map_or(0, |(a, _)| a),
-                    );
-                    if !later {
+                    if !later || shown != 0 {
+                        self.keep_with_view(index, kept.flatten(), &view);
+                    }
+                    if later {
+                        if shown != 0 {
+                            self.set_stride(index, 0);
+                        }
+                    } else {
+                        let (count, addr) = if index < COUNTS_AT {
+                            (view_count(&view), buffer_range(&view).map_or(0, |(a, _)| a))
+                        } else {
+                            (0, 0)
+                        };
+                        self.set_slot_meta(index, view_stride(&view), count, addr);
                         self.made_now[index as usize].store(key, Ordering::Release);
                     }
                 }
@@ -2768,12 +2794,12 @@ impl HostHeap {
                 self.set_stride(index, 0);
             } else {
                 made[index as usize] = key;
-                self.set_slot_meta(
-                    index,
-                    view_stride(view),
-                    view_count(view),
-                    buffer_range(view).map_or(0, |(a, _)| a),
-                );
+                let (count, addr) = if index < COUNTS_AT {
+                    (view_count(view), buffer_range(view).map_or(0, |(a, _)| a))
+                } else {
+                    (0, 0)
+                };
+                self.set_slot_meta(index, view_stride(view), count, addr);
             }
             self.keep_ref(index, res.as_ref());
             self.made_now[index as usize].store(made[index as usize], Ordering::Release);
@@ -3053,10 +3079,12 @@ impl HostHeap {
                 b.recheck.pop_front();
                 due.push(t as crate::object::This);
             }
-            self.recheck_at.store(
-                b.recheck.front().map_or(u64::MAX, |&(f, _)| f + RECHECK_FRAMES),
-                Ordering::Release,
-            );
+            let next_recheck = if !always && b.rechecks.0 == frame && b.rechecks.1 >= RECHECKS {
+                frame + 1
+            } else {
+                b.recheck.front().map_or(u64::MAX, |&(f, _)| f + RECHECK_FRAMES)
+            };
+            self.recheck_at.store(next_recheck, Ordering::Release);
             self.record_hint
                 .store(!b.record_pending.is_empty(), Ordering::Release);
             (todo, due)
@@ -3096,13 +3124,14 @@ impl HostHeap {
             let Some(_held) = crate::resource::hold_placed(texture) else {
                 continue;
             };
-            let Some(host_tex) = crate::resource::host_resource(texture) else {
+            let Some(h) = crate::resource::host_tex(texture) else {
                 continue;
             };
-            if crate::texture::title_written(host_tex) && self.upload_due(texture, host_tex, frame)
+            if crate::texture::title_written_flags(h.flags)
+                && self.upload_due(texture, &h.texture, frame)
             {
-                crate::texture::upload_first(texture, host_tex);
-                crate::texture::upload(list, texture, host_tex);
+                crate::texture::upload_first(texture, &h.texture);
+                crate::texture::upload(list, texture, &h.texture);
             }
             const SHADER_RESOURCE: u32 = 0x40 | 0x80;
             crate::list::ensure_state(list, texture, SHADER_RESOURCE);
@@ -3189,10 +3218,15 @@ impl HostHeap {
             b.uploaded
                 .insert(texture as usize, (host.clone(), frame));
             b.recheck.push_back((frame, texture as usize));
-            self.recheck_at.store(
-                b.recheck.front().map_or(u64::MAX, |&(f, _)| f + RECHECK_FRAMES),
-                Ordering::Release,
-            );
+            let next_recheck = if mode != crate::resource::Textures::Always
+                && b.rechecks.0 == frame
+                && b.rechecks.1 >= RECHECKS
+            {
+                frame + 1
+            } else {
+                b.recheck.front().map_or(u64::MAX, |&(f, _)| f + RECHECK_FRAMES)
+            };
+            self.recheck_at.store(next_recheck, Ordering::Release);
         }
         due
     }
@@ -3491,6 +3525,7 @@ impl HostHeap {
                 (None, None) => false,
                 _ => true,
             };
+            let mut add_fresh_read = !differs && planned.is_none();
             if differs {
                 differing += 1;
                 let (wrote, bounced) = old.map_or((&None, None), |o| (&o.write, o.bounce));
@@ -3530,6 +3565,7 @@ impl HostHeap {
                 if lacks {
                     added += 1;
                     changed = true;
+                    add_fresh_read = true;
                 } else {
                     b.loose = true;
                     let held = new.filter(|n| n.read.is_some()).and_then(|n| n.retained.clone());
@@ -3554,7 +3590,9 @@ impl HostHeap {
                         }
                     }
                     fresh.extend(u.bounce);
-                    fresh_reads.extend(u.read.clone());
+                    if add_fresh_read {
+                        fresh_reads.extend(u.read.clone());
+                    }
                     // Drawn textures are brought up to date at recording.
                     if u.placed.is_some_and(|t| t != 0) && !b.recorded.contains_key(&index) {
                         b.record_pending.insert(index);

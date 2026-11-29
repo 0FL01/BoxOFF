@@ -4275,11 +4275,33 @@ fn vram_tiles_limit_mb() -> u64 {
         if cfg!(test) {
             return 0;
         }
-        std::env::var("VICTORY_VRAM_TILES_MB")
+        if let Some(mb) = std::env::var("VICTORY_VRAM_TILES_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2048)
+        {
+            return mb;
+        }
+        #[cfg(windows)]
+        if let Some([local, _]) = crate::host::video_memory()
+            && local.1 > 0
+        {
+            return ((local.1 >> 20) * 65 / 100).max(4096);
+        }
+        4096
     })
+}
+
+#[cfg(windows)]
+fn vram_headroom_bytes(budget: u64) -> u64 {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(mb) = *MB.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return mb << 20;
+    }
+    (budget / 12).clamp(768 << 20, 1152 << 20)
 }
 
 const POOL_TILES: u32 = 512;
@@ -4295,7 +4317,8 @@ fn alloc_tile_heap(vram: bool) -> Option<(windows::Win32::Graphics::Direct3D12::
     let size = u64::from(POOL_TILES) * PAGE as u64;
     if vram {
         if let Some([local, _]) = crate::host::video_memory()
-            && local.0.saturating_add(2304 << 20) > local.1
+            && local.1 > 0
+            && local.0.saturating_add(vram_headroom_bytes(local.1)) > local.1
         {
             return None;
         }
@@ -4382,7 +4405,7 @@ fn try_pop_existing_tile(pool: &mut TilePool, completed: u64, want_vram: bool) -
                 used: 0,
             });
         }
-        if u64::from(pool.l1_heaps) * 32 < vram_tiles_limit_mb() {
+        if (VRAM_TILES_BYTES.load(Ordering::Relaxed) >> 20) < vram_tiles_limit_mb() {
             return Err(true);
         }
     }

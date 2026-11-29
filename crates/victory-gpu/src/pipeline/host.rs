@@ -1179,12 +1179,20 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
         .to_vec()
 }
 
+#[derive(Clone)]
+struct SendRootSig(ID3D12RootSignature);
+// SAFETY: `ID3D12RootSignature` is a free-threaded D3D12 device object.
+unsafe impl Send for SendRootSig {}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    static ROOT_SIGS: std::sync::OnceLock<
+        std::sync::Mutex<crate::fx::Map<(usize, Vec<u8>), SendRootSig>>,
+    > = std::sync::OnceLock::new();
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1220,9 +1228,28 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let owned =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                .to_vec();
+        let dev_key = device.as_raw() as usize;
+        let cache = ROOT_SIGS.get_or_init(|| std::sync::Mutex::new(crate::fx::Map::default()));
+        if let Some(existing) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(dev_key, owned.clone()))
+            .cloned()
+        {
+            return Ok((existing.0, owned));
+        }
+        let created = device.CreateRootSignature(0, &owned)?;
+        let sig = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((dev_key, owned.clone()))
+            .or_insert_with(|| SendRootSig(created))
+            .0
+            .clone();
+        Ok((sig, owned))
     }
 }
 

@@ -928,14 +928,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             global_uav_barrier(
                 list7,
                 l,
-                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 D3D12_BARRIER_SYNC_ALL_SHADING,
             );
         };
         match role {
             Role::Radiance => {
                 run_cs(&pass.keep, 4, 9, 1);
-                run_cs(&pass.mean, 1, 1, 1);
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
                 RADIANCE_GEN.fetch_add(1, Ordering::Relaxed);
                 list.clear_ambient_points();
                 KEPT.store(true, Ordering::Relaxed);

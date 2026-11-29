@@ -1388,6 +1388,8 @@ pub(crate) struct HostList {
     /// Monotonic epoch bumped only on reset, deferred buffer copies, or mid-list
     /// texture state transitions (not first-use `Vacant` insertions).
     table_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped only on reset or transitions affecting RT/DSV targets.
+    target_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic epoch bumped only on reset or deferred buffer copies (invalidates
     /// per-list `State::root_views` cache).
     copy_epoch: std::sync::atomic::AtomicU64,
@@ -1402,7 +1404,7 @@ pub(crate) struct HostList {
     /// Dispatches and buffer copies recorded since the reset: what may have
     /// written indirect arguments (`crate::indirect` clamps hoisted before).
     writes: std::sync::atomic::AtomicU64,
-    /// Pending buffer/texture UAV write dirty bits (`UAV_DIRTY_BUF | UAV_DIRTY_TEX`)
+    /// Pending buffer/texture UAV write dirty bits (`UAV_DIRTY_BUF | UAV_DIRTY_TEX | UAV_DIRTY_GFX_BUF`)
     /// recorded since the previous UAV barrier on this list.
     uav_dirty: std::sync::atomic::AtomicU8,
     /// Buffers for clamped indirect arguments when this list holds the
@@ -1416,6 +1418,8 @@ pub(crate) struct HostList {
     has_gather_sets: std::sync::atomic::AtomicBool,
     /// Lock-free mirror of `deferred.budget_zeroed`.
     budget_zeroed: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `!deferred.waits.is_empty()`.
+    has_waits: std::sync::atomic::AtomicBool,
     /// Raw pointer of the `indirect_args` scratch buffer currently in `INDIRECT_ARGUMENT` (`0` when `COMMON`).
     indirect_readable: std::sync::atomic::AtomicUsize,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1439,11 +1443,12 @@ pub(crate) fn warn_depth_bounds() {
 /// whether it has the clamps' root signature, pipeline and budget bound.
 #[derive(Default)]
 struct ClampChunks {
-    all: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    all: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
     used: usize,
     at: u64,
     barrier: bool,
     bound: bool,
+    dispatched: bool,
 }
 
 const TEXTURE_READ_BITS: u32 = 0x20 | 0x40 | 0x80 | 0x800;
@@ -1462,7 +1467,8 @@ struct TextureStates {
 
 pub(crate) const UAV_DIRTY_BUF: u8 = 1;
 pub(crate) const UAV_DIRTY_TEX: u8 = 2;
-pub(crate) const UAV_DIRTY_ALL: u8 = UAV_DIRTY_BUF | UAV_DIRTY_TEX;
+pub(crate) const UAV_DIRTY_GFX_BUF: u8 = 4;
+pub(crate) const UAV_DIRTY_ALL: u8 = UAV_DIRTY_BUF | UAV_DIRTY_TEX | UAV_DIRTY_GFX_BUF;
 
 #[derive(Default)]
 struct Gather {
@@ -2076,6 +2082,7 @@ impl Host {
                 gather_state: std::sync::atomic::AtomicU8::new(0),
                 has_gather_sets: std::sync::atomic::AtomicBool::new(false),
                 budget_zeroed: std::sync::atomic::AtomicBool::new(false),
+                has_waits: std::sync::atomic::AtomicBool::new(false),
                 indirect_readable: std::sync::atomic::AtomicUsize::new(0),
                 pipelines: Mutex::default(),
                 queries: Mutex::default(),
@@ -2085,6 +2092,7 @@ impl Host {
                 last_fence: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 table_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                target_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 copy_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 ambient_points: Mutex::default(),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
@@ -4158,6 +4166,7 @@ impl HostList {
             chunks.at = 0;
             chunks.barrier = false;
             chunks.bound = false;
+            chunks.dispatched = false;
         }
         {
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -4198,6 +4207,7 @@ impl HostList {
         self.gather_state.store(0, Ordering::Release);
         self.has_gather_sets.store(false, Ordering::Relaxed);
         self.budget_zeroed.store(false, Ordering::Release);
+        self.has_waits.store(false, Ordering::Release);
         self.indirect_readable.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4246,17 +4256,24 @@ impl HostList {
         let ep = next_epoch();
         self.epoch.store(ep, Ordering::Relaxed);
         self.table_epoch.store(ep, Ordering::Relaxed);
+        self.target_epoch.store(ep, Ordering::Relaxed);
     }
 
-    /// Bumps `epoch`, and bumps `table_epoch` only if `after` drops a shader-resource
-    /// read bit (`0x40 | 0x80`) that `before` held (entering `SHADER_RESOURCE` never
-    /// invalidates an already-prepared SRV table).
+    /// Bumps `epoch`, bumps `table_epoch` only if `after` drops a shader-resource
+    /// read bit (`0x40 | 0x80`) that `before` held, and bumps `target_epoch` only
+    /// when transitioning into/out of RT/DSV target states (`0x4 | 0x10 | 0x20`).
     pub(crate) fn changed_transition_state(&self, before: u32, after: u32) {
         const SRV_BITS: u32 = 0x40 | 0x80;
+        const TARGET_BITS: u32 = 0x4 | 0x10 | 0x20;
         let ep = next_epoch();
         self.epoch.store(ep, Ordering::Relaxed);
         if (before & SRV_BITS & !after) != 0 {
             self.table_epoch.store(ep, Ordering::Relaxed);
+        }
+        if (before & TARGET_BITS) != (after & TARGET_BITS)
+            || (before & (TARGET_BITS | SRV_BITS) != 0 && after == 0x8)
+        {
+            self.target_epoch.store(ep, Ordering::Relaxed);
         }
     }
 
@@ -4272,8 +4289,17 @@ impl HostList {
         self.table_epoch.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn target_epoch(&self) -> u64 {
+        self.target_epoch.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn clear_ambient_points(&self) {
         *self.ambient_points.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn copy_ambient_points_from(&self, other: &Self) {
+        let val = *other.ambient_points.lock().unwrap_or_else(|e| e.into_inner());
+        *self.ambient_points.lock().unwrap_or_else(|e| e.into_inner()) = val;
     }
 
     pub(crate) fn match_or_set_ambient_points(
@@ -4948,6 +4974,11 @@ impl HostList {
         deferred.waits.push((before, wait));
         let work = self.work.load(Ordering::Relaxed);
         deferred.wait_marks.push(work);
+        self.has_waits.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_waits(&self) -> bool {
+        self.has_waits.load(Ordering::Acquire)
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -5009,9 +5040,9 @@ impl HostList {
         self.gather_close();
     }
 
-    pub(crate) fn mark_uav_dirty_kinds(&self, buf: bool, tex: bool) {
-        let bits = (if buf { UAV_DIRTY_BUF } else { 0 })
-            | (if tex { UAV_DIRTY_TEX } else { 0 });
+    pub(crate) fn mark_uav_dirty_kinds(&self, compute: bool, buf: bool, tex: bool) {
+        let buf_bit = if compute { UAV_DIRTY_BUF } else { UAV_DIRTY_GFX_BUF };
+        let bits = (if buf { buf_bit } else { 0 }) | (if tex { UAV_DIRTY_TEX } else { 0 });
         if bits != 0 {
             self.uav_dirty.fetch_or(bits, Ordering::Relaxed);
         }
@@ -5028,12 +5059,15 @@ impl HostList {
     }
 
     /// If any dirty bit in `(need_buf, need_tex)` is set, clears all dirty bits
-    /// (since the caller is about to emit a global `UAV(NULL)` barrier, which
-    /// synchronizes both buffers and textures on the GPU) and returns the
-    /// previous mask; otherwise leaves `uav_dirty` untouched and returns `0`.
+    /// (since the caller is about to emit a global barrier synchronizing
+    /// buffers and/or textures on the GPU) and returns the previous mask;
+    /// otherwise leaves `uav_dirty` untouched and returns `0`.
     pub(crate) fn take_uav_dirty_for_global(&self, need_buf: bool, need_tex: bool) -> u8 {
-        let mask = (if need_buf { UAV_DIRTY_BUF } else { 0 })
-            | (if need_tex { UAV_DIRTY_TEX } else { 0 });
+        let mask = (if need_buf {
+            UAV_DIRTY_BUF | UAV_DIRTY_GFX_BUF
+        } else {
+            0
+        }) | (if need_tex { UAV_DIRTY_TEX } else { 0 });
         if mask == 0 {
             return 0;
         }
@@ -5194,7 +5228,14 @@ impl HostList {
         } else {
             UAV_DIRTY_ALL
         };
-        if !crate::indirect::record_run(&self.list, &set, before, budget, taken != 0) {
+        if !crate::indirect::record_run(
+            &self.list,
+            self.list7.as_ref(),
+            &set,
+            before,
+            budget,
+            taken,
+        ) {
             if crate::list::uav_elide() {
                 self.restore_uav_dirty(taken);
             }
@@ -5282,9 +5323,13 @@ impl HostList {
     }
 
     /// Room for `bytes` of clamped indirect arguments in this list's
-    /// buffers, writable by shaders from here on in the list: the buffer and
-    /// the offset. None for more than a buffer holds.
-    pub(crate) fn clamp_room(&self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+    /// buffers, writable by shaders from here on in the list: the buffer,
+    /// the offset, the destination GPU VA, whether root/PSO/budget still
+    /// need binding, and whether a prior clamp already ran on this list.
+    pub(crate) fn clamp_room_and_state(
+        &self,
+        bytes: u64,
+    ) -> Option<(ID3D12Resource, u64, u64, bool, bool)> {
         const CHUNK: u64 = 256 << 10;
         let bytes = bytes.next_multiple_of(16);
         if bytes > CHUNK {
@@ -5294,13 +5339,19 @@ impl HostList {
         if chunks.used > 0 && chunks.at + bytes <= CHUNK {
             let at = chunks.at;
             chunks.at += bytes;
-            return Some((chunks.all[chunks.used - 1].0.clone(), at));
+            let (ref buffer, gpu, _) = chunks.all[chunks.used - 1];
+            let buffer = buffer.clone();
+            let unbound = !std::mem::replace(&mut chunks.bound, true);
+            let serialize = std::mem::replace(&mut chunks.dispatched, true);
+            return Some((buffer, at, gpu + at, unbound, serialize));
         }
         // The next buffer, writable.
         if chunks.used == chunks.all.len() {
             let buffer = host()?.uav_buffer(CHUNK)?;
             name(&buffer, || "hoisted indirect arguments".to_string());
-            chunks.all.push((buffer, D3D12_RESOURCE_STATE_COMMON));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            chunks.all.push((buffer, gpu, D3D12_RESOURCE_STATE_COMMON));
         }
         let i = chunks.used;
         chunks.used += 1;
@@ -5314,25 +5365,19 @@ impl HostList {
                 ..Default::default()
             });
         }
-        let (buffer, state) = &mut chunks.all[i];
+        let (buffer, gpu, state) = &mut chunks.all[i];
         if *state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             barriers.push(transition(buffer, *state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
-        let buffer = buffer.clone();
+        let (buffer, gpu) = (buffer.clone(), *gpu);
+        let unbound = !std::mem::replace(&mut chunks.bound, true);
+        let serialize = std::mem::replace(&mut chunks.dispatched, true);
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers.
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
-        Some((buffer, 0))
-    }
-
-    /// Whether the list's clamps still have to bind their root signature,
-    /// pipeline and budget: the first after the reset does, and the rest
-    /// find them bound (nothing else records compute state in the list).
-    pub(crate) fn clamp_unbound(&self) -> bool {
-        let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
-        !std::mem::replace(&mut chunks.bound, true)
+        Some((buffer, 0, gpu, unbound, serialize))
     }
 
     /// The clamped arguments written so far become readable as indirect
@@ -5342,8 +5387,8 @@ impl HostList {
         let used = chunks.used;
         let barriers: Vec<_> = chunks.all[..used]
             .iter_mut()
-            .filter(|(_, state)| *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-            .map(|(buffer, state)| {
+            .filter(|(_, _, state)| *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            .map(|(buffer, _, state)| {
                 *state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                 transition(
                     buffer,
@@ -5474,7 +5519,7 @@ impl HostList {
         len: u64,
         f: impl FnOnce(&ID3D12Resource, u64, u64, *mut u8) -> R,
     ) -> Option<R> {
-        let (buffer, data) = host.upload_buffer(len)?;
+        let (buffer, data) = host.upload_buffer_host(len)?;
         name(&buffer, || format!("list scratch {len:#x}"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5505,7 +5550,7 @@ impl HostList {
             let free = SCRATCH_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let chunk = match free {
                 Some(chunk) => chunk,
-                None => match host.upload_buffer(SCRATCH_CHUNK) {
+                None => match host.upload_buffer_host(SCRATCH_CHUNK) {
                     Some((buffer, data)) => {
                         name(&buffer, || "list scratch".into());
                         // SAFETY: a live buffer.

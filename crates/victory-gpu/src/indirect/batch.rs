@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::Clamp;
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -303,11 +303,12 @@ impl Table {
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
-    emit_uav: bool,
+    taken: u8,
 ) {
     let after = transition(
         dst,
@@ -317,18 +318,7 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        if emit_uav {
-            l.ResourceBarrier(&[
-                uav_barrier(),
-                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
-        } else if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            l.ResourceBarrier(&[transition(
-                dst,
-                before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-        }
+        super::emit_pre_clamp_barriers(l, list7, dst, before, taken);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

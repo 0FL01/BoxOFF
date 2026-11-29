@@ -3,7 +3,6 @@
 //! (`timeline`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -121,35 +120,38 @@ extern "system" fn release(this: This) -> u32 {
 #[cfg(windows)]
 struct Submission {
     host: &'static crate::host::Host,
-    runs: VecDeque<crate::list::Submitted>,
+    runs: Vec<Arc<crate::host::HostList>>,
 }
 
 #[cfg(windows)]
 impl crate::timeline::Lists for Submission {
     fn ready(&self) -> usize {
-        self.runs.iter().take_while(|l| l.unmet().is_empty()).count()
+        self.runs
+            .iter()
+            .take_while(|l| !l.has_waits() || l.unmet().is_empty())
+            .count()
     }
     fn len(&self) -> usize {
         self.runs.len()
     }
     fn early(&mut self) -> bool {
-        self.runs.front().is_some_and(|l| l.write_early())
+        self.runs.first().is_some_and(|l| l.write_early())
     }
     fn take(&mut self, n: usize) -> Box<dyn FnOnce()> {
         let host = self.host;
-        let runs: Vec<_> = self
-            .runs
-            .drain(..n)
-            .map(crate::list::Submitted::into_shared)
-            .collect();
+        let runs = if n == self.runs.len() {
+            std::mem::take(&mut self.runs)
+        } else {
+            self.runs.drain(..n).collect()
+        };
         Box::new(move || host.execute_title(runs))
     }
     fn run(&mut self, n: usize) {
-        let runs: Vec<_> = self
-            .runs
-            .drain(..n)
-            .map(crate::list::Submitted::into_shared)
-            .collect();
+        let runs = if n == self.runs.len() {
+            std::mem::take(&mut self.runs)
+        } else {
+            self.runs.drain(..n).collect()
+        };
         self.host.execute_title(runs);
     }
     fn waits(&self) -> String {
@@ -162,7 +164,7 @@ impl crate::timeline::Lists for Submission {
         let Some(other) = other.as_any_mut().and_then(|a| a.downcast_mut::<Self>()) else {
             return false;
         };
-        if !std::ptr::eq(self.host, other.host) || self.runs.len() + other.runs.len() > 32 {
+        if !std::ptr::eq(self.host, other.host) || self.runs.len() + other.runs.len() > 64 {
             return false;
         }
         self.runs.append(&mut other.runs);
@@ -179,7 +181,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        let runs: VecDeque<_> = lists.iter().flat_map(|&l| crate::list::submitted(l)).collect();
+        let mut runs = Vec::with_capacity(lists.len());
+        for &l in lists {
+            crate::list::push_submitted(l, &mut runs);
+        }
         queue(this)
             .timeline
             .submit(Op::Lists(Box::new(Submission { host, runs })));
@@ -583,7 +588,12 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
-    let mut ops = Vec::new();
+    let total_ranges: usize = batches
+        .into_iter()
+        .flatten()
+        .map(|b| if b.ranges.is_null() { 0 } else { b.count as usize })
+        .sum();
+    let mut ops = Vec::with_capacity(total_ranges.min(256));
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() || b.count == 0 {
             continue;
@@ -601,7 +611,16 @@ extern "system" fn copy_page_mappings(
             let source = || pool.checked_add(u64::from(r.start) * PAGE);
             match r.kind {
                 0 if inside(r.count) => match source() {
-                    Some(source) => ops.push(PageOp::Copy { at, source, len }),
+                    Some(source) => match ops.last_mut() {
+                        Some(PageOp::Copy {
+                            at: p_at,
+                            source: p_src,
+                            len: p_len,
+                        }) if *p_at + *p_len == at && *p_src + *p_len == source => {
+                            *p_len += len;
+                        }
+                        _ => ops.push(PageOp::Copy { at, source, len }),
+                    },
                     None => ops.push(PageOp::Invalid),
                 },
                 1 if inside(1) => match source() {
@@ -612,7 +631,15 @@ extern "system" fn copy_page_mappings(
                     }),
                     None => ops.push(PageOp::Invalid),
                 },
-                2 => ops.push(PageOp::Unmap { at, len }),
+                2 => match ops.last_mut() {
+                    Some(PageOp::Unmap {
+                        at: p_at,
+                        len: p_len,
+                    }) if *p_at + *p_len == at => {
+                        *p_len += len;
+                    }
+                    _ => ops.push(PageOp::Unmap { at, len }),
+                },
                 3 => {}
                 _ => ops.push(PageOp::Invalid),
             }
@@ -632,20 +659,48 @@ fn apply_page_mappings(map: crate::resource::PageMapper, pool: u64, ops: &[PageO
     // Not under a submission's reads and writes of title memory that overlap `ops`.
     #[cfg(windows)]
     let _quiet = {
-        let mut ranges: Vec<(usize, usize)> = ops
-            .iter()
-            .filter_map(|&op| match op {
+        let mut stack = [(0usize, 0usize); 16];
+        let mut heap = Vec::new();
+        let mut n = 0usize;
+        for &op in ops {
+            let r = match op {
                 PageOp::Copy { at, len, .. } | PageOp::Unmap { at, len } if len > 0 => {
-                    Some((at as usize, at.saturating_add(len) as usize))
+                    (at as usize, at.saturating_add(len) as usize)
                 }
                 PageOp::Fill { at, count, .. } if count > 0 => {
-                    Some((at as usize, at.saturating_add(count * PAGE) as usize))
+                    (at as usize, at.saturating_add(count * PAGE) as usize)
                 }
-                _ => None,
-            })
-            .collect();
-        crate::host::join_ranges(&mut ranges, std::iter::empty());
-        crate::host::host().map(|h| h.hold_submissions_for(&ranges))
+                _ => continue,
+            };
+            if heap.is_empty() && n < stack.len() {
+                stack[n] = r;
+                n += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(ops.len());
+                    heap.extend_from_slice(&stack[..n]);
+                }
+                heap.push(r);
+            }
+        }
+        if heap.is_empty() {
+            let slice = &mut stack[..n];
+            slice.sort_unstable();
+            let mut w = 0usize;
+            for i in 1..slice.len() {
+                if slice[i].0 <= slice[w].1 {
+                    slice[w].1 = slice[w].1.max(slice[i].1);
+                } else {
+                    w += 1;
+                    slice[w] = slice[i];
+                }
+            }
+            let len = if slice.is_empty() { 0 } else { w + 1 };
+            crate::host::host().map(|h| h.hold_submissions_for(&slice[..len]))
+        } else {
+            crate::host::join_ranges(&mut heap, std::iter::empty());
+            crate::host::host().map(|h| h.hold_submissions_for(&heap))
+        }
     };
     let mut ok = true;
     for &op in ops {

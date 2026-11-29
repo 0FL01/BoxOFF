@@ -1008,13 +1008,13 @@ pub(crate) fn note_written(resource_: This, state: u32) {
 /// `desc` as a texture that 32-bit and shared-exponent views may be made of;
 /// in the common state.
 #[cfg(windows)]
-fn castable(
+fn castable_formats(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     clear: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE>,
+    formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::core::Interface;
     static DEVICE: std::sync::OnceLock<Option<ID3D12Device10>> = std::sync::OnceLock::new();
     let device = DEVICE
@@ -1054,12 +1054,6 @@ fn castable(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let formats = [
-        DXGI_FORMAT_R32_UINT,
-        DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_R32_SINT,
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-    ];
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: whole descriptions.
     unsafe {
@@ -1070,12 +1064,28 @@ fn castable(
             D3D12_BARRIER_LAYOUT_COMMON,
             clear,
             None,
-            Some(&formats),
+            Some(formats),
             &mut texture,
         )
     }
     .ok()?;
     texture
+}
+
+#[cfg(windows)]
+fn castable(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    clear: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE>,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let formats = [
+        DXGI_FORMAT_R32_UINT,
+        DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32_SINT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    ];
+    castable_formats(device, desc, clear, &formats)
 }
 
 #[cfg(windows)]
@@ -1355,7 +1365,10 @@ fn host_texture(
     }
     // The host has no sRGB unordered access: such textures are typeless,
     // their unordered access views plain UNORM.
-    if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
+    let srgb_pair = (d.flags & UNORDERED != 0)
+        .then(|| SRGB.iter().copied().find(|&(srgb, _)| srgb == d.format))
+        .flatten();
+    if srgb_pair.is_some() {
         d.format = family(d.format);
     }
     // The clear value names the format too: format, then color or depth
@@ -1406,6 +1419,19 @@ fn host_texture(
     ) as i32);
     if let Some((texture, slot, bytes)) = crate::texpool::place(&host.device, &desc, first) {
         return Some((texture, Some(slot), skip, false, Some(bytes)));
+    }
+    if let Some((srgb, linear)) = srgb_pair {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let formats = [DXGI_FORMAT(linear as i32), DXGI_FORMAT(srgb as i32)];
+        let rt_clear = clear_value
+            .as_ref()
+            .filter(|_| d.flags & RENDER_TARGET != 0)
+            .map(|v| std::ptr::from_ref(v).cast());
+        if let Some(texture) = castable_formats(&host.device, &desc, rt_clear, &formats)
+            .or_else(|| rt_clear.and_then(|_| castable_formats(&host.device, &desc, None, &formats)))
+        {
+            return Some((texture, None, skip, true, None));
+        }
     }
     if (39..=43).contains(&d.format)
         && d.flags & UNORDERED != 0

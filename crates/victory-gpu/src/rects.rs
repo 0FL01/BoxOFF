@@ -267,7 +267,6 @@ fn run(list: &HostList, e: &Expand, constants: &[u32; 16], from: u64, to: u64, c
         l.SetComputeRootUnorderedAccessView(1, from);
         l.SetComputeRootUnorderedAccessView(2, to);
         l.Dispatch(count.div_ceil(64), 1, 1);
-        l.ResourceBarrier(&[uav_barrier()]);
     }
 }
 

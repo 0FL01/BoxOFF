@@ -469,6 +469,7 @@ pub(crate) fn staged_bytes() -> u64 {
 }
 
 /// Texture uses so far: the clock of [`Staging::used`].
+#[allow(dead_code)]
 static USES: AtomicU64 = AtomicU64::new(0);
 
 /// The staging bytes kept before the least recently used buffers no list
@@ -618,6 +619,12 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
+#[inline]
+pub(crate) fn title_written_flags(flags: u32) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    flags & TARGET_DEPTH_UNORDERED == 0
+}
+
 /// Textures a bindless slot began to view, to upload before anything of the
 /// next submission runs: every list reads the slot, not only the one whose
 /// recording made it.
@@ -695,7 +702,9 @@ impl Staging {
         let (read, dirty) = self.refresh_now_with(use_ahead);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-        preparing[3].fetch_add(read as u64, Relaxed);
+        if read > 0 {
+            preparing[3].fetch_add(read as u64, Relaxed);
+        }
         dirty
     }
 
@@ -759,7 +768,19 @@ impl Staging {
                 }
                 let (touched, read, ok) =
                     DIRTY_SCRATCH.with_borrow_mut(|(changed, subs, read_spans)| {
-                        changed_byte_ranges_into(start, size, &written, last.asked, changed);
+                        let subpages = if crate::watch::dirty4k() {
+                            crate::watch::subpages(start, start + size)
+                        } else {
+                            Vec::new()
+                        };
+                        changed_byte_ranges_into(
+                            start,
+                            size,
+                            &written,
+                            &subpages,
+                            last.asked,
+                            changed,
+                        );
                         if changed.is_empty() {
                             return (false, 0, true);
                         }
@@ -894,6 +915,46 @@ impl Staging {
         if !rewritten && gen_match && !hash_oracle_enabled() {
             return (0, false);
         }
+        let mut hashed_fast = false;
+        if last.hash.is_some()
+            && !last.unmapped_head
+            && let Some(hash) = try_fast_hash_128_mapped(self.memory, size)
+        {
+            hashed_fast = true;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            if last.hash == Some(hash) {
+                last.gen_digest = new_digest;
+                last.still = (last.still + 1).min(3);
+                last.next = match last.still {
+                    0 | 1 => 0,
+                    k => frame + (1 << (k - 1).min(2)) - (self.memory as u64 >> 16) % 2,
+                };
+                return (size, false);
+            }
+            let staging_len = self.size as usize;
+            if let Some(cached) = last.cache_lookup(&hash).filter(|b| b.len() == staging_len) {
+                // SAFETY: `self.data + self.base_offset` covers `staging_len` writable bytes under `last`'s lock.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cached.as_ptr(),
+                        self.data.add(self.base_offset as usize),
+                        staging_len,
+                    )
+                };
+                #[cfg(feature = "diagnostics")]
+                DETILE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                if last.hash.replace(hash).is_some() {
+                    CHANGED[usize::from(rewritten)].fetch_add(1, Ordering::Relaxed);
+                }
+                last.gen_digest = new_digest;
+                last.dirty.clear();
+                last.changes = last.changes.saturating_add(1);
+                last.still = 0;
+                last.next = 0;
+                return (size, true);
+            }
+        }
         let (mapped, head_ok) = any_mapped_hint(self.memory, size, !last.unmapped_head);
         last.unmapped_head = !head_ok;
         if !mapped {
@@ -911,7 +972,9 @@ impl Staging {
             };
             return (0, false);
         }
-        if last.hash.is_some()
+        if !hashed_fast
+            && last.hash.is_some()
+            && !last.unmapped_head
             && let Some(hash) = try_fast_hash_128_mapped(self.memory, size)
             && last.hash == Some(hash)
         {
@@ -971,8 +1034,14 @@ impl Staging {
         }
         let staging_len = self.size as usize;
         if let Some(cached) = last.cache_lookup(&hash).filter(|b| b.len() == staging_len) {
-            // SAFETY: `self.data` covers `staging_len` writable staging bytes under `last`'s lock.
-            unsafe { std::ptr::copy_nonoverlapping(cached.as_ptr(), self.data, staging_len) };
+            // SAFETY: `self.data + self.base_offset` covers `staging_len` writable staging bytes under `last`'s lock.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    cached.as_ptr(),
+                    self.data.add(self.base_offset as usize),
+                    staging_len,
+                )
+            };
             #[cfg(feature = "diagnostics")]
             DETILE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -984,8 +1053,13 @@ impl Staging {
                 return (size, false);
             }
             if last.changes.saturating_add(1) >= 2 && staging_len <= DETILE_CACHE_MAX_TEX {
-                // SAFETY: `self.data` holds `staging_len` initialized bytes produced by `self.detile`.
-                let detiled = unsafe { std::slice::from_raw_parts(self.data, staging_len) };
+                // SAFETY: `self.data + self.base_offset` holds `staging_len` initialized bytes produced by `self.detile`.
+                let detiled = unsafe {
+                    std::slice::from_raw_parts(
+                        self.data.add(self.base_offset as usize),
+                        staging_len,
+                    )
+                };
                 last.cache_store(hash, detiled);
             }
         }
@@ -1137,7 +1211,7 @@ impl Staging {
                 )
             };
             let res = match rows_range {
-                Some(r) => self.layout.detile_rows(
+                Some(r) if r.start > 0 || r.end < rows => self.layout.detile_rows(
                     tiled,
                     mip,
                     slice,
@@ -1146,7 +1220,7 @@ impl Staging {
                     pitch * rows as usize,
                     r.clone(),
                 ),
-                None => self.layout.detile(
+                _ => self.layout.detile(
                     tiled,
                     mip,
                     slice,
@@ -1184,19 +1258,52 @@ fn changed_byte_ranges_into(
     start: usize,
     size: usize,
     written: &[(usize, u64)],
+    subpages: &[(usize, u64, u64, u16)],
     asked: u64,
     out: &mut Vec<(usize, usize)>,
 ) {
+    const KERNEL_PAGE: usize = 4096;
     let page = crate::watch::PAGE;
     let end = start + size;
     out.clear();
+    let mut sub_idx = 0usize;
     for &(p, w) in written {
-        if w > asked {
-            let a = (p * page).max(start);
-            let b = ((p + 1) * page).min(end);
-            if a < b {
-                out.push((a - start, b - start));
+        if w <= asked {
+            continue;
+        }
+        while sub_idx < subpages.len() && subpages[sub_idx].0 < p {
+            sub_idx += 1;
+        }
+        if let Some(&(_, last_ask, prev_ask, bits)) =
+            subpages.get(sub_idx).filter(|s| s.0 == p)
+            && last_ask == w
+            && asked != 0
+            && prev_ask <= asked
+            && bits != 0
+            && bits != u16::MAX
+        {
+            let mut k = 0usize;
+            while k < page / KERNEL_PAGE {
+                if bits & (1 << k) == 0 {
+                    k += 1;
+                    continue;
+                }
+                let k_start = k;
+                while k < page / KERNEL_PAGE && (bits & (1 << k)) != 0 {
+                    k += 1;
+                }
+                let a = (p * page + k_start * KERNEL_PAGE).max(start);
+                let b = (p * page + k * KERNEL_PAGE).min(end);
+                if a < b {
+                    out.push((a - start, b - start));
+                }
             }
+            continue;
+        }
+        let a = (p * page).max(start);
+        let b = ((p + 1) * page).min(end);
+        if a < b {
+            out.push((a - start, b - start));
         }
     }
     merge_ranges_in_place(out);
@@ -1356,36 +1463,35 @@ fn with_tiled_spans(
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
     let mut p = at as usize;
     let Some(end) = p.checked_add(len) else {
         return false;
     };
+    if len == 0 {
+        return false;
+    }
     if crate::shadow::in_place(p as u64, end as u64) {
         return true;
-    }
-    if !cfg!(test) {
-        // A byte of each 64 KiB read: querying a page of a big region costs
-        // as much as its pages are many.
-        let mut byte = [0u8; 1];
-        while p < end {
-            if !crate::host::read_into(p as *const u8, &mut byte) {
-                return false;
-            }
-            p = (p + 1).next_multiple_of(1 << 16);
-        }
-        return end <= at as usize
-            || crate::host::read_into((end - 1) as *const u8, &mut byte);
     }
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != MEM_COMMIT {
+        if n == 0 || info.RegionSize == 0 {
             return false;
         }
-        p = info.BaseAddress as usize + info.RegionSize;
+        if info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= p {
+            return false;
+        }
+        p = next;
     }
     true
 }
@@ -1473,9 +1579,11 @@ pub(crate) fn first_level(view: Option<&[u32; 10]>) -> u32 {
 fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     let key = resource as usize;
     let shard = &STAGING[staging_shard(key)];
-    let now = USES.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = crate::queue::presented() + 1;
     if let Some(s) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        s.used.store(now, Ordering::Relaxed);
+        if s.used.load(Ordering::Relaxed) != now {
+            s.used.store(now, Ordering::Relaxed);
+        }
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
