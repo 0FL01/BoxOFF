@@ -133,6 +133,16 @@ pub fn report() -> String {
     {
         use std::fmt::Write;
         let (vram_tiles, demoted, promoted) = crate::shadow::vram_tile_stats();
+        let [card_bytes, card_hash_bytes] = crate::card::memory_bytes();
+        let _ = write!(
+            line,
+            ", card buffers {} MiB ({} bytes), card hashes {} bytes",
+            mib(card_bytes), card_bytes, card_hash_bytes,
+        );
+        if let Some((active, pooled)) = crate::shadow::tile_snapshot_bytes() {
+            let _ = write!(line, ", tile snapshots active {} MiB, pooled {} MiB",
+                mib(active), mib(pooled));
+        }
         let made: [u64; 6] = std::array::from_fn(|i| BUFFER_MADE[i].load(Relaxed));
         let freed: [u64; 6] = std::array::from_fn(|i| BUFFER_FREED[i].load(Relaxed));
         let (large_made, large_reused, large_free) = crate::host::large_buffer_stats();

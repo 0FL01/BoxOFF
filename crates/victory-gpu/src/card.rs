@@ -99,6 +99,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 /// tables (`[1]`).
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Actual live card allocations and their hash tables, not all shadow copies.
+pub(crate) fn memory_bytes() -> [u64; 2] {
+    [CARD_BYTES[0].load(Ordering::Relaxed), CARD_BYTES[1].load(Ordering::Relaxed)]
+}
+
 pub(crate) fn any_active() -> bool {
     CARD_BYTES[0].load(Ordering::Relaxed) > 0
 }

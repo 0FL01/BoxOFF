@@ -272,6 +272,36 @@ pub(crate) fn pool_bytes() -> u64 {
     pool.iter().map(|v| v.capacity() as u64).sum()
 }
 
+/// Live sparse snapshots and idle tile-snapshot storage, separately from the
+/// large-buffer pool above. Skip a busy sample rather than wait on submission
+/// work or report a partial sum as a complete footprint.
+pub(crate) fn tile_snapshot_bytes() -> Option<(u64, u64)> {
+    let mut roots: Vec<Arc<Shadow>> = SPARSE
+        .iter()
+        .filter_map(|cell| cell.get().and_then(|root| root.as_ref()).cloned())
+        .collect();
+    {
+        let high = SPARSE_HIGH.try_lock().ok()?;
+        roots.extend(high.values().flatten().cloned());
+    }
+    // Writers return buffers while holding `before`; never hold TILE_POOL
+    // while trying to read a root's snapshots in the opposite order.
+    let pooled = {
+        let pool = TILE_POOL.try_lock().ok()?;
+        pool.iter().map(|v| v.capacity() as u64).sum()
+    };
+    let mut active = 0;
+    for root in roots {
+        let Some(sparse) = &root.sparse else { continue };
+        if sparse.of.is_some() {
+            continue;
+        }
+        let before = sparse.before.try_lock().ok()?;
+        active += before.values().map(|v| v.capacity() as u64).sum::<u64>();
+    }
+    Some((active, pooled))
+}
+
 /// Bytes the pool keeps at most: snapshots of the world's 174 MB heap
 /// would otherwise keep 8 of that size (1.4 GB of host memory) for good.
 const POOL_BYTES: usize = 512 << 20;

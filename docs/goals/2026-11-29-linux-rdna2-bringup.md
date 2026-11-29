@@ -204,10 +204,14 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: variant preserves other settings, later observes VRAM/GTT,
     eviction, staging and copy volume; do not apply whole Windows presets.
   - Primary evidence: configuration semantics and isolated runtime metrics.
-  - Status: in_progress
+  - Status: not_applicable
   - Evidence: isolated ignored config changes only the budget, shares verified
     baseline key d31e24d39693c6e1 and prepared cache. Need actual card placement
     evidence before attributing any effect to this cap (not total Shadow count).
+    Actual 024511 baseline now measures CARD_BYTES and card hash bytes as exactly
+    zero in all55 samples, matching source sparse-buffer routing and absence of
+    card-engine/placement logs. Thus a1024 budget run is a no-op for this workload;
+    prepared variant is retained, not enabled merely to claim a budget benefit.
 - R15 (A4): Check submission correctness if relay is actually used: late title
   writes, outstanding submissions, and donor CARD_STEPS_LEARN applicability.
   - Source: latest user A4 / EpicCrash05 host/card_steps.rs.
@@ -274,7 +278,7 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     widths/case counts. Measure live/committed/free tile capacity rather than
     inferring leak from total VRAM.
   - Primary evidence: batch GPU execution counts and tile allocator source/stats.
-  - Status: in_progress
+  - Status: verified
   - Evidence: ed5ee0d removes empty-vector success and asserts supported-width,
     input/readback/dword counts. Actual hardware: wave32 36 + wave64 36 gather/
     scatter dispatches, 29 other cases; batch 9/0, native 273/0/6 ignored.
@@ -424,12 +428,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   diagnostic batch; serialized release/diagnostics v2 builds/configs, exact
   baseline/marks-off target keys and binary/PDB SHA manifests pass in external
   boxon-night-memory-evidence-v2 (v1 retained). Marked memory-baseline-024511 is
-  now active under300 s bound, census at160/260 s, no builds alongside it.
-  First world sample reports794 MiB live tile snapshots despite old snapshots0;
-  actual card allocation is0 bytes. Await completion before classifying the
-  footprint or starting the separate comparison. If large retained
-  CPU snapshots are confirmed, prioritize the already-requested separate R12
-  marks-off comparison before inventing another cache/eviction mechanism.
+  completes at300 s (124), observers0/0:55 resource samples,52 nonbusy snapshot
+  samples, live sparse snapshots grow to891 MiB while both idle pools are0.
+  Both memory-only census requests consumed:40 groups+summary each, no target
+  dump files. Card/hash bytes are0 throughout; R14 current-baseline no-op.
+  Next is the already-requested isolated R12 marks-off comparison with this same
+  binary/census and its prepared261fa3ce7c86b0a8 namespace, before inventing
+  another cache/eviction mechanism. Keep SWEEP_TILES/card settings unchanged.
   Current complete baseline has no card-engine-ready/placement log; source
   routes default sparse buffers around CardState. A card-budget run without
   actual live card bytes would be a misleading no-op.
@@ -455,6 +460,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   last10 interval copy-back15.30 ms/f at36.35 MB/f. PSS peak9923.3 MiB, final
   9241.9; texture9050→6827 MiB, upload1879→1501 MiB, tileheaps3840 MiB. This
   validates lower copy CPU cost, not reduced peak RAM or a correct world.
+- Extended marked memory baseline024511: PSS9811.6→9003.4 MiB peak-to-last,
+  process swap0; texture9366→6553 MiB, upload2268→1381 MiB, tileheaps3744 MiB,
+  assigned58958/59904, no idle heap at end. Active sparse snapshots891 MiB,
+  free tile/large pools0; this retained component is real, not the whole RAM.
+  Census at160/260 s: target/write textures4178→4179 MiB stable; largest BC1
+  2048²/mip10 group1075→542 MiB. Physical pressure mixes live targets, streamed
+  resources and copies; no monotonic leak or policy fix is established.
 - Earlier runs were not unattended: input records include manual Enter. User
   explicitly requests autonomous startup now. No source-level intro skip returns.
 - Same-session overnight continuation: aut_2299b3e500017uakLhp5Jdn7gr, every

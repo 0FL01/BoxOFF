@@ -39,6 +39,10 @@ fn in_list(n: u64) -> bool {
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some_and(|f| {
+        // A memory-only census must not dump every render target or add readbacks.
+        if std::fs::remove_file(f.join("wantcensus")).is_ok() {
+            crate::resource::census_log();
+        }
         // `wantall` in the folder: the targets of a frame soon, once;
         // `want`: the next frame.
         if std::fs::remove_file(f.join("wantall")).is_ok() {

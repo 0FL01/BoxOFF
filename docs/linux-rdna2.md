@@ -837,10 +837,31 @@ The diagnostic prototype does not change allocation or eviction policy:
 
 First card/census-only builds succeeded and are retained externally. Extended
 v2 release/diagnostics builds, configs, exact prepared keys/targets and binary/
-PDB SHA checks now pass too. Marked baseline `night-memory-baseline-024511` is
-active with one-shot census requests at160/260 s and no concurrent builds.
-An early world sample already reports **794 MiB live tile snapshots** while the
-old free-large-pool field remains `snapshots0`; actual card allocation is0 bytes.
-This is a new measured component, not yet a retention/leak verdict. After the
-full series, choose the isolated marks-off/unmapped-sweep arm from actual live
-capacities; no unsafe age-only sweep or lifetime reduction.
+PDB SHA checks now pass too. Marked baseline `night-memory-baseline-024511`
+completed at300 s (124), observers/profilers0/0 and no concurrent build:
+
+- **55 resource samples**, **52 nonbusy snapshot samples**. Active sparse
+  snapshots grow to **891 MiB** and remain there; idle tile-snapshot and large
+  snapshot pools stay0. Busy snapshot samples are omitted, not reported as zero.
+- PSS observed peak **9811.6 MiB**, last **9003.4 MiB**, process swap0. Texture
+  accounting **9366→6553 MiB**, uploads **2268→1381 MiB** peak-to-last. These
+  releases and the891 MiB persistent component must not be collapsed into a
+  blanket “everything leaks” or “no memory problem” conclusion.
+- Final tile heaps **3744 MiB**, **58958/59904 assigned** slots, zero reusable/
+  deferred and no idle heap at the final sample. Empty-heap trimming is not the
+  main available saving.
+- Actual card buffers **0 bytes**, hash tables **0 bytes in all55 samples**;
+  default sparse routing is in use and there is no card-engine/placement log.
+  The prepared1024 MiB cap would be a **no-op for this workload**, not a memory
+  optimization. Its ignored config/cache identity are retained for future use.
+- `wantcensus` consumed twice at160/260 s, each logging40 groups plus summary,
+  with no target-dump filenames. Target/write-flag texture accounting is stable
+  **4178→4179 MiB**. The largest streamed BC1 group (2048²,10 mips) instead falls
+  **1075→542 MiB**, while textures of64 KiB each total541→705 MiB. These are live
+  wrapper allocation figures, not a second independent DRM-residency total.
+
+The read-only diagnostic increment is runtime-validated; allocation, GPU fences,
+32-frame retirement and all pools remain unchanged. Next is the **separate
+WRITE_MARKS=0** run with the same binary/census and matching prepared namespace
+to measure the snapshot/filter tradeoff. No unsafe age-only sweep, forced card
+placement or default change; original-RT/xmem packages remain deferred.
