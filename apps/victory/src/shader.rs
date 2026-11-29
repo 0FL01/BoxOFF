@@ -43,13 +43,47 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
+        .filter_map(|offset| {
+            let tail = &data[offset..];
+            Container::parse(tail).ok()?;
+            // The parser accepts a container followed by unrelated bytes.
+            // Hash/cache only its declared extent, as a live pipeline does,
+            // not the rest of the archive/DLL (which made warm miss recipes).
+            let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
+            Some(Source::Raw { offset, data: tail.get(..size)? })
         });
     out.extend(raw);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_containers_have_runtime_hashes_not_file_suffix_hashes() {
+        let container = |tag: u8| {
+            let mut bytes = vec![0u8; 0x20];
+            bytes[..4].copy_from_slice(b"DXBC");
+            bytes[4] = tag;
+            bytes[0x14] = 1;
+            bytes[0x18..0x1c].copy_from_slice(&0x20u32.to_le_bytes());
+            bytes
+        };
+        let first = container(1);
+        let second = container(2);
+        let mut file = b"unrelated prefix".to_vec();
+        file.extend_from_slice(&first);
+        file.extend_from_slice(&second);
+        file.extend_from_slice(b"unrelated suffix DXBC");
+        let found = sources(&file);
+        assert_eq!(found.len(), 2);
+        for (source, expected) in found.iter().zip([first, second]) {
+            let bytes = source.bytes().unwrap();
+            assert_eq!(bytes.as_ref(), expected);
+            assert_eq!(blake3::hash(&bytes), blake3::hash(&expected));
+        }
+    }
 }
 
 #[derive(Default)]
