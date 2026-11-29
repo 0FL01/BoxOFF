@@ -770,6 +770,10 @@ pub(crate) fn has_in_flight() -> bool {
     matches!(HOST.get(), Some(Some(h)) if h.has_in_flight())
 }
 
+pub(crate) fn submissions() -> (u64, u64) {
+    (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
 pub(crate) fn large_buffer_stats() -> ([u64; 2], [u64; 2], u64) {
     large::stats()
 }
@@ -1274,6 +1278,7 @@ mod tests {
                 // SAFETY: live D3D12 resource.
                 let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
                 std::sync::Arc::new(crate::resource::HostTexture {
+                    publish_after: super::submissions().0,
                     texture,
                     flags,
                     state: std::sync::atomic::AtomicU32::new(0),
@@ -1857,6 +1862,9 @@ struct Deferred {
     /// and whether any of their shaders may write memory: their slots are
     /// brought up to date once per submission, after every other step.
     bindless: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, bool)>,
+    /// Also table-only heaps: newly allocated texture descriptors can wait for
+    /// older submissions without stalling a title recording thread.
+    descriptor_heaps: Vec<std::sync::Arc<crate::descriptor::host::HostHeap>>,
     /// Textures whose contents the list brings up to date.
     textures: crate::fx::Set<usize>,
     /// Probe images initialized by the optional skin fallback on this list.
@@ -1895,6 +1903,7 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
         self.bindless.clear();
+        self.descriptor_heaps.clear();
         self.textures.clear();
         self.skin_filled.clear();
         self.writes.clear();
@@ -2822,6 +2831,11 @@ impl Host {
         }
         for (heap, _) in &ahead {
             EARLY_SLOTS.fetch_add(heap.flush_staged() as u64, Ordering::Relaxed);
+        }
+        for list in runs {
+            for heap in &list.deferred().descriptor_heaps {
+                heap.flush_staged();
+            }
         }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let mut mark_guard = relay_on.then(|| {
@@ -5903,6 +5917,15 @@ impl HostList {
 
     pub(crate) fn skin_filled(&self, key: usize) -> bool {
         self.deferred().skin_filled.contains(&key)
+    }
+
+    /// Keeps bound heaps and retries their staged descriptor publication once
+    /// older submissions have completed, including table-only pipelines.
+    pub(crate) fn defer_descriptors(&self, heap: &std::sync::Arc<crate::descriptor::host::HostHeap>) {
+        let mut deferred = self.deferred();
+        if !deferred.descriptor_heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, heap)) {
+            deferred.descriptor_heaps.push(heap.clone());
+        }
     }
 
     /// Queues submission-time materialization and refresh of the bindless

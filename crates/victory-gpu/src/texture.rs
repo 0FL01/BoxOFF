@@ -2031,6 +2031,7 @@ pub(crate) mod tests {
         // SAFETY: live D3D12 resource.
         let flags = unsafe { resource.GetDesc() }.Flags.0 as u32;
         let copy = Arc::new(HostTexture {
+            publish_after: crate::host::submissions().0,
             slot: None,
             skip: 0,
             written: Default::default(),

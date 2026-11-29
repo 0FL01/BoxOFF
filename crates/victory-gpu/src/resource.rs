@@ -849,6 +849,9 @@ struct Resource {
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Submissions begun before this host allocation became available. Under
+    /// Wine, do not publish it to a shared descriptor slot they may still read.
+    pub(crate) publish_after: u64,
     pub(crate) flags: u32,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// What the driver allocates for it (counted in [`crate::memstat`]).
@@ -1567,6 +1570,7 @@ fn hand_out_resource(
             #[cfg(feature = "diagnostics")]
             census(&texture, bytes as i64);
             std::sync::Arc::new(HostTexture {
+                publish_after: crate::host::submissions().0,
                 texture,
                 flags,
                 bytes,

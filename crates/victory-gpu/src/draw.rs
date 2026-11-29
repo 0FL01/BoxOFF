@@ -2061,8 +2061,9 @@ impl State {
             let mut heap_count = 0usize;
             for &h in &self.heaps {
                 if h != 0
-                    && let Some(hh) = crate::descriptor::heap(h as This).host()
+                    && let Some(hh) = crate::descriptor::heap(h as This).host_arc()
                 {
+                    list.defer_descriptors(&hh);
                     list.keep(&hh.heap);
                     heaps[heap_count] = Some(hh.heap.clone());
                     heap_count += 1;

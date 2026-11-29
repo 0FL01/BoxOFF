@@ -39,6 +39,21 @@ fn heap_locks() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_LOCKS").is_none_or(|v| v != "0"))
 }
 
+fn publish_safe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PUBLISH_SAFE") {
+        Some(v) => v != "0",
+        None => crate::shadow::on_wine(),
+    })
+}
+
+static PUBLISH_HELD: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publication_stats() -> (u64, u64) {
+    (PUBLISH_HELD.load(Ordering::Relaxed), PUBLISH_SHOWN.load(Ordering::Relaxed))
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -70,6 +85,9 @@ pub(crate) struct HostHeap {
     staging: std::sync::OnceLock<Option<(ID3D12DescriptorHeap, usize)>>,
     staged: Vec<AtomicU64>,
     staged_any: std::sync::atomic::AtomicBool,
+    /// Staged texture slots whose allocation is newer than still-running
+    /// submissions. Shares the existing staging heap, not a second flip queue.
+    publish_after: Mutex<HashMap<u32, u64>>,
     staged_min: AtomicU32,
     staged_max: AtomicU32,
     /// Where the search for free dynamic slots starts, and which are taken
@@ -1311,7 +1329,13 @@ impl HostHeap {
                 return None;
             }
         };
-        Some(Self::with(host, heap, kind, count, extra))
+        let made = Self::with(host, heap, kind, count, extra);
+        if !sampler && publish_safe() {
+            // Fail heap creation rather than silently publishing unsafely if
+            // staging cannot be allocated later under memory pressure.
+            made.staging_cpu()?;
+        }
+        Some(made)
     }
 
     /// The host heap over `heap`: `count` title slots, then `extra` dynamic
@@ -1374,6 +1398,7 @@ impl HostHeap {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             staged_any: std::sync::atomic::AtomicBool::new(false),
+            publish_after: Mutex::new(HashMap::new()),
             staged_min: AtomicU32::new(u32::MAX),
             staged_max: AtomicU32::new(0),
             next: Mutex::new((0, Taken::new(extra as usize), usize::MAX)),
@@ -2389,11 +2414,43 @@ impl HostHeap {
                 }
             } else if self.staged_any.load(Ordering::Acquire) {
                 self.staged[word].fetch_and(!bit, Ordering::AcqRel);
+                self.publish_after.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
             }
         }
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
+    }
+
+    /// Adapt weaselrock 2e9b3aaeb29b PUBLISH_SAFE (GPL-3.0-or-later): a new
+    /// texture must not appear in a shared slot read by older submissions.
+    /// Dynamic/list-owned slots do not need this delay. No wait under a submit
+    /// or heap lock: use Boxon's existing non-shader-visible staging heap.
+    fn cpu_for_view(&self, index: u32, view: &View) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if index < self.count && !self.sampler && publish_safe()
+            && let View::Shader(r, _) | View::Unordered(r, _, _) = view
+            && let Some(texture) = crate::resource::host_tex(*r as crate::object::This)
+        {
+            return self.texture_cpu(index, texture.publish_after, crate::host::submissions().1);
+        }
+        self.cpu(index)
+    }
+
+    fn texture_cpu(&self, index: u32, after: u64, finished: u64) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if index < self.count && !self.sampler && after > finished
+            && let Some(at) = self.staging_cpu()
+        {
+            let (word, bit) = (index as usize / 64, 1u64 << (index % 64));
+            self.publish_after.lock().unwrap_or_else(|e| e.into_inner())
+                .insert(index, after);
+            self.staged[word].fetch_or(bit, Ordering::AcqRel);
+            self.staged_min.fetch_min(word as u32, Ordering::Relaxed);
+            self.staged_max.fetch_max(word as u32, Ordering::Relaxed);
+            self.staged_any.store(true, Ordering::Release);
+            PUBLISH_HELD.fetch_add(1, Ordering::Relaxed);
+            return D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at + index as usize * self.step as usize };
+        }
+        self.cpu(index)
     }
 
     fn staging_cpu(&self) -> Option<usize> {
@@ -2447,6 +2504,14 @@ impl HostHeap {
     /// Copies staged slots into the shader-visible heap in contiguous runs
     /// once the active submission has finished.
     pub(crate) fn flush_staged(&self) -> usize {
+        self.flush_staged_through(crate::host::submissions().1)
+    }
+
+    fn flush_staged_through(&self, finished: u64) -> usize {
+        if !self.staged_any.load(Ordering::Acquire) {
+            return 0;
+        }
+        let _made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if !self.staged_any.swap(false, Ordering::AcqRel) {
             return 0;
         }
@@ -2459,7 +2524,7 @@ impl HostHeap {
             return 0;
         }
         let hi = hi.min(self.staged.len() - 1);
-        let _made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut after = self.publish_after.lock().unwrap_or_else(|e| e.into_inner());
         let step = self.step as usize;
         let mut copied = 0;
         let mut run: Option<(u32, u32)> = None;
@@ -2484,6 +2549,16 @@ impl HostHeap {
             while bits != 0 {
                 let index = (word * 64) as u32 + bits.trailing_zeros();
                 bits &= bits - 1;
+                if after.get(&index).is_some_and(|&a| a > finished) {
+                    self.staged[word].fetch_or(1u64 << (index % 64), Ordering::AcqRel);
+                    self.staged_min.fetch_min(word as u32, Ordering::Relaxed);
+                    self.staged_max.fetch_max(word as u32, Ordering::Relaxed);
+                    self.staged_any.store(true, Ordering::Release);
+                    continue;
+                }
+                if after.remove(&index).is_some() {
+                    PUBLISH_SHOWN.fetch_add(1, Ordering::Relaxed);
+                }
                 copied += 1;
                 run = match run {
                     Some((first, n)) if first + n == index => Some((first, n + 1)),
@@ -2619,10 +2694,10 @@ impl HostHeap {
                     let kept = if later {
                         None
                     } else {
-                        make(&view, self.cpu(index))
+                        make(&view, self.cpu_for_view(index, &view))
                     };
                     if kept.is_none() && !self.sampler {
-                        null_for(&view, self.cpu(index));
+                        null_for(&view, self.cpu_for_view(index, &view));
                     }
                     if !later || shown != 0 {
                         self.keep_with_view(index, kept.flatten(), &view);
@@ -2763,9 +2838,9 @@ impl HostHeap {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if made[index as usize] != key || !same_tex {
             self.made_now[index as usize].store(0, Ordering::Release);
-            let kept = make(shader_view, self.cpu(index));
+            let kept = make(shader_view, self.cpu_for_view(index, shader_view));
             if kept.is_none() {
-                null_for(shader_view, self.cpu(index));
+                null_for(shader_view, self.cpu_for_view(index, shader_view));
                 made[index as usize] = 0;
             } else {
                 made[index as usize] = key;
@@ -5084,6 +5159,35 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_waits_for_older_submissions_and_retries_without_new_writes() {
+        let Some(heap) = HostHeap::new(false, 128) else { panic!("host view heap") };
+        let at = heap.texture_cpu(5, 7, 6);
+        assert_ne!(at.ptr, heap.shader_cpu_handle(5).ptr);
+        null_view(at);
+        assert_eq!(heap.flush_staged_through(6), 0);
+        assert!(heap.staged_any.load(Ordering::Acquire));
+        assert_eq!(heap.publish_after.lock().unwrap().get(&5), Some(&7));
+        assert_eq!(heap.flush_staged_through(7), 1);
+        assert!(!heap.staged_any.load(Ordering::Acquire));
+        assert!(heap.publish_after.lock().unwrap().is_empty());
+        assert_eq!(heap.flush_staged_through(8), 0);
+    }
+
+    #[test]
+    fn publication_preserves_latest_slot_and_does_not_delay_dynamic_slots() {
+        let heap = HostHeap::new(false, 128).expect("host view heap");
+        null_view(heap.texture_cpu(3, 9, 8));
+        // Replacing the staged view with an already-safe one cancels its flip.
+        let at = heap.texture_cpu(3, 8, 8);
+        assert_eq!(at.ptr, heap.shader_cpu_handle(3).ptr);
+        null_view(at);
+        assert_eq!(heap.flush_staged_through(9), 0);
+        assert!(heap.publish_after.lock().unwrap().is_empty());
+        assert_eq!(heap.texture_cpu(heap.count, 9, 8).ptr, heap.shader_cpu_handle(heap.count).ptr);
+    }
+
     use crate::descriptor::{
         HeapDesc, copy_simple, create_cbv, create_heap, create_placed_srv, create_srv, create_uav,
         heap,

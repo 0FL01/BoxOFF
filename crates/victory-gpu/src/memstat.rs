@@ -136,6 +136,8 @@ pub fn report() -> String {
         let made: [u64; 6] = std::array::from_fn(|i| BUFFER_MADE[i].load(Relaxed));
         let freed: [u64; 6] = std::array::from_fn(|i| BUFFER_FREED[i].load(Relaxed));
         let (large_made, large_reused, large_free) = crate::host::large_buffer_stats();
+        let (held, shown) = crate::descriptor::host::publication_stats();
+        let _ = write!(line, ", texture publication held {held} shown {shown}");
         let _ = write!(line, ", buffer churn made {made:?} freed {freed:?}, oversized made {large_made:?} reused {large_reused:?} free {} MiB", mib(large_free));
         if let Some((started, finished, flights, retired)) = crate::host::resource_backlog() {
             let _ = write!(line, ", submissions {finished}/{started} complete, flights {flights}, retired {retired}");
