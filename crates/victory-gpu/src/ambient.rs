@@ -55,6 +55,10 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+mod skin;
+pub(crate) use skin::{fill as fill_skin, named as skin_named, on as skin_fill};
+pub(crate) use skin::{ATLAS as SKIN_ATLAS, LAYERS as SKIN_LAYERS, layer_mode as skin_layers};
+
 /// The host table must contain the descriptor kind its root range declares.
 /// EpicCrash05/victory-amd-6700xt's RDNA2 fix (debug-layer error 646): an SRV
 /// range may not borrow a UAV even when both name the same texture.
@@ -487,8 +491,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+#if defined(RAISE) || defined(FILL)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -501,6 +504,30 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef FILL
+#ifdef VOLUME
+RWTexture3D<uint> filled : register(u0);
+#else
+RWTexture2DArray<uint> filled : register(u0);
+#endif
+// Donor patch 27: the constant or room mean in the probe atlas/layers skin
+// reads directly. The last constant is first-layer-only for this variant.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void fill(uint3 at : SV_DispatchThreadID) {
+    uint w, h, n;
+    filled.GetDimensions(w, h, n);
+    if (at.x >= w || at.y >= h || at.z >= n) return;
+    float3 c = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cells[CELLS].rgb * level;
+    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+    filled[at] = (once > 0.0 && at.z > 0) ? 0u : pack(c);
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
 groupshared float3 gs_p[100];
 static const float AO_RAD[12] = {
     0.20412415, 0.35355339, 0.45643546, 0.54006172,
@@ -624,6 +651,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    fill: [ID3D12PipelineState; 2],
     #[allow(dead_code)]
     cells: ID3D12Resource,
     cells_gpu: u64,
@@ -703,6 +731,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let fill = [pipeline("FILL", s!("fill"))?, pipeline("FILL\n#define VOLUME", s!("fill"))?];
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let cells = made(CELL_BYTES)?;
     let points = made(POINT_BYTES)?;
@@ -718,6 +747,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        fill,
         cells,
         cells_gpu,
         points,

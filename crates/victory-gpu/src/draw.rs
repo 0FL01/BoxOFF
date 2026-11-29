@@ -1413,6 +1413,28 @@ impl State {
         Some(heap.memory())
     }
 
+    /// Fill only the two confirmed SRV probe bindings of named skin programs.
+    /// Called after normal binding has materialized/refreshed their host copies.
+    fn skin(&self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::ambient::{SKIN_ATLAS, SKIN_LAYERS};
+        let read = |s: &crate::pipeline::host::Stage, (slot, offset): (u8, u32)| -> Option<usize> {
+            s.translated().used.iter().find(|u| u.kind == ResourceType::Srv
+                && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))?;
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else { return None; };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            crate::ambient::table_texture(&view, ResourceType::Srv)
+        };
+        let Some((atlas, layers)) = p.stages.iter().filter(|s| s.shader.skin)
+            .find_map(|s| Some((read(s, SKIN_ATLAS)?, read(s, SKIN_LAYERS)?))) else { return false; };
+        let mut changed = false;
+        if let Some(first_only) = crate::ambient::skin_layers() {
+            changed |= crate::ambient::fill_skin(list, layers as This, first_only);
+        }
+        changed |= crate::ambient::fill_skin(list, atlas as This, false);
+        changed
+    }
+
     /// The stand-in for the indirect light and reflections after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(
@@ -1760,6 +1782,12 @@ impl State {
         }
         if self.bind(list, p, false).is_none() {
             return false;
+        }
+        if crate::ambient::skin_fill() && crate::ambient::on() && self.skin(list, p) {
+            self.host_state_lost(list);
+            if self.bind(list, p, false).is_none() {
+                return false;
+            }
         }
         let l = &list.list;
         let list_ptr = std::ptr::from_ref(list) as usize;

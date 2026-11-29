@@ -72,6 +72,8 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
+    pub(crate) skin: bool,
+    #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
 
@@ -250,6 +252,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         hair: hair_strands(bytes) || idle_without_rays(bytes),
         #[cfg(windows)]
         ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+        #[cfg(windows)]
+        skin: crate::ambient::skin_fill() && crate::ambient::skin_named(bytes),
         #[cfg(windows)]
         translated: OnceLock::new(),
     });
@@ -464,6 +468,7 @@ impl Shader {
             container: source.container.clone(),
             hair: source.hair,
             ambient: source.ambient,
+            skin: source.skin,
             translated: cell,
         })
     }

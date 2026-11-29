@@ -1841,6 +1841,8 @@ struct Deferred {
     bindless: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, bool)>,
     /// Textures whose contents the list brings up to date.
     textures: crate::fx::Set<usize>,
+    /// Probe images initialized by the optional skin fallback on this list.
+    skin_filled: crate::fx::Set<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -1875,6 +1877,7 @@ impl Deferred {
         self.filled.clear();
         self.bindless.clear();
         self.textures.clear();
+        self.skin_filled.clear();
         self.writes.clear();
         self.waits.clear();
         self.marks.clear();
@@ -5866,6 +5869,14 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    pub(crate) fn first_skin_fill(&self, key: usize) -> bool {
+        self.deferred().skin_filled.insert(key)
+    }
+
+    pub(crate) fn skin_filled(&self, key: usize) -> bool {
+        self.deferred().skin_filled.contains(&key)
     }
 
     /// Queues submission-time materialization and refresh of the bindless
@@ -10300,12 +10311,14 @@ mod copy_order {
         d.marks.reserve(256);
         d.marks.push(42);
         d.bound.insert(7);
+        d.skin_filled.insert(9);
         d.clear();
         assert_eq!(d.prefilled, 0);
         assert_eq!(d.early, 0);
         assert!(!d.budget_zeroed);
         assert!(d.marks.is_empty());
         assert!(d.bound.is_empty());
+        assert!(d.skin_filled.is_empty());
         assert!(d.marks.capacity() >= 256);
         assert!(d.copies.capacity() <= 8192);
         assert!(d.refreshed.capacity() <= 2048);
