@@ -419,6 +419,15 @@ impl Flights {
 /// Relay merge of a slice: stores changed GPU bytes (`now != held`) into both
 /// `title` and `held` without writing to `now`. Returns whether `title` changed.
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2_merge() {
+        // SAFETY: `use_avx2_merge()` verified runtime AVX2 support.
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -428,6 +437,40 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use core::arch::x86_64::{
+        __m256i, _mm256_blendv_epi8, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_storeu_si256,
+    };
+    let len = now.len().min(held.len()).min(title.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` bounds unaligned 32-byte loads/stores on disjoint slices.
+        unsafe {
+            let n = _mm256_loadu_si256(now.as_ptr().add(i).cast::<__m256i>());
+            let h = _mm256_loadu_si256(held.as_ptr().add(i).cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi8(n, h);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                let t = _mm256_loadu_si256(title.as_ptr().add(i).cast::<__m256i>());
+                let merged = _mm256_blendv_epi8(n, t, eq);
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, t)) != -1i32 {
+                    changed = true;
+                    _mm256_storeu_si256(title.as_mut_ptr().add(i).cast::<__m256i>(), merged);
+                }
+                _mm256_storeu_si256(held.as_mut_ptr().add(i).cast::<__m256i>(), n);
+            }
+        }
+        i += 32;
+    }
+    if i < len && merge_piece_scalar(&now[i..len], &mut held[i..len], &mut title[i..len]) {
+        changed = true;
+    }
+    changed
 }
 
 /// `[from, to)` without `skip`, in order.
@@ -499,6 +542,12 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 
 fn put_changed_runs(at: usize, was: &[u8], merged: &[u8], mode: u8) -> usize {
     let mut runs = dword_runs(at, was, merged, 0);
+    if runs.is_empty() {
+        return 0;
+    }
+    if mode != 1 && crate::watch::write_beside_runs(at, merged, &runs) {
+        return runs.iter().map(|&(_, n)| n).sum();
+    }
     if runs.len() > 64 {
         runs = dword_runs(at, was, merged, 32);
     }
@@ -1152,9 +1201,9 @@ impl Shadow {
             let mut dirty_words = Vec::new();
             let mut seen = crate::fx::Set::default();
             let mut pieces = Vec::new();
+            let views = root.tiles_of_spans(s, ranges);
             let before = s.before.lock().unwrap_or_else(|e| e.into_inner());
-            for &(address, end) in ranges {
-                for (at, data, n) in root.tiles_of(s, address, end) {
+            for (at, data, n, _) in views {
                     if !seen.insert((at, n)) {
                         continue;
                     }
@@ -1178,7 +1227,6 @@ impl Shadow {
                         pieces.push((at, data, n));
                     }
                 }
-            }
             crate::marks::note_dirty_words(&dirty_words);
             return RelayPieces::Sparse(pieces);
         }
@@ -1345,54 +1393,72 @@ impl Shadow {
             let work: Vec<(usize, usize, usize, usize)> = pieces
                 .iter()
                 .filter_map(|&(at, data, n)| {
+                    if n == 0 || n > PAGE {
+                        return None;
+                    }
                     let old = before.get_mut(&(((at - start) / PAGE) as u32))?;
-                    Some((at, data, n, old.as_mut_ptr() as usize + at % PAGE))
+                    let off = at % PAGE;
+                    if off + n > old.len() {
+                        return None;
+                    }
+                    // SAFETY: `data` points to `n` live tile bytes.
+                    let live = unsafe { std::slice::from_raw_parts(data as *const u8, n) };
+                    if slices_equal(live, &old[off..off + n]) {
+                        return None;
+                    }
+                    Some((at, data, n, old.as_mut_ptr() as usize + off))
                 })
                 .collect();
-            crate::host::in_parallel(&work, 8, |chunk| {
-                let mut now_buf = pooled(PAGE);
-                now_buf.resize(PAGE, 0);
-                let mut title_buf = pooled(PAGE);
-                title_buf.resize(PAGE, 0);
-                let mut was_buf = pooled(PAGE);
-                was_buf.resize(PAGE, 0);
-                let mut local_synced = Vec::new();
-                for &(at, data, n, old_ptr) in chunk {
-                    if n == 0 || n > PAGE {
-                        continue;
+            if !work.is_empty() {
+                crate::host::in_parallel(&work, 8, |chunk| {
+                    let mut now_buf = pooled(PAGE);
+                    now_buf.resize(PAGE, 0);
+                    let mut title_buf = pooled(PAGE);
+                    title_buf.resize(PAGE, 0);
+                    let mut was_buf = pooled(PAGE);
+                    was_buf.resize(PAGE, 0);
+                    let mut local_synced = Vec::new();
+                    for &(at, data, n, old_ptr) in chunk {
+                        // SAFETY: live tile view & snapshot slice exclusively indexed per tile.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                data as *const u8,
+                                now_buf.as_mut_ptr(),
+                                n,
+                            );
+                        }
+                        let now_sub = &now_buf[..n];
+                        let held =
+                            unsafe { std::slice::from_raw_parts_mut(old_ptr as *mut u8, n) };
+                        if slices_equal(now_sub, held) {
+                            continue;
+                        }
+                        let title_slice = &mut title_buf[..n];
+                        if !crate::host::read_into(at as *const u8, title_slice) {
+                            continue;
+                        }
+                        was_buf[..n].copy_from_slice(title_slice);
+                        if merge_piece(now_sub, held, title_slice) {
+                            written.fetch_add(
+                                put_changed_runs(at, &was_buf[..n], title_slice, mode),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        if n == PAGE && at % PAGE == 0 {
+                            local_synced.push(at / PAGE);
+                        }
                     }
-                    // SAFETY: live tile view & snapshot slice exclusively indexed per tile.
-                    unsafe { std::ptr::copy_nonoverlapping(data as *const u8, now_buf.as_mut_ptr(), n) };
-                    let now_sub = &now_buf[..n];
-                    let held = unsafe { std::slice::from_raw_parts_mut(old_ptr as *mut u8, n) };
-                    if slices_equal(now_sub, held) {
-                        continue;
+                    if !local_synced.is_empty() {
+                        synced_pages
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local_synced);
                     }
-                    let title_slice = &mut title_buf[..n];
-                    if !crate::host::read_into(at as *const u8, title_slice) {
-                        continue;
-                    }
-                    was_buf[..n].copy_from_slice(title_slice);
-                    if merge_piece(now_sub, held, title_slice) {
-                        written.fetch_add(
-                            put_changed_runs(at, &was_buf[..n], title_slice, mode),
-                            Ordering::Relaxed,
-                        );
-                    }
-                    if n == PAGE && at % PAGE == 0 {
-                        local_synced.push(at / PAGE);
-                    }
-                }
-                if !local_synced.is_empty() {
-                    synced_pages
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(local_synced);
-                }
-                give_back(now_buf);
-                give_back(title_buf);
-                give_back(was_buf);
-            });
+                    give_back(now_buf);
+                    give_back(title_buf);
+                    give_back(was_buf);
+                });
+            }
         }
         let written = written.into_inner();
         let mut synced = synced_pages.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -1564,7 +1630,7 @@ impl Shadow {
                 }
                 let mut stale_views: Vec<(usize, usize, usize)> = Vec::new();
                 let mut priv_runs: Vec<(usize, usize, usize)> = Vec::new();
-                let mut flush_priv = |runs: &mut Vec<(usize, usize, usize)>,
+                let flush_priv = |runs: &mut Vec<(usize, usize, usize)>,
                                       stale_out: &mut Vec<(usize, usize, usize)>,
                                       wait_flag: &mut bool|
                  -> u64 {
@@ -1591,7 +1657,7 @@ impl Shadow {
                     wnow
                 };
                 let mut max_now = 1u64;
-                for &(va, data, _) in &views {
+                for &(va, data, _, _) in &views {
                     let p = va / PAGE;
                     if crate::watch::known_view(va) {
                         max_now = max_now.max(flush_priv(&mut priv_runs, &mut stale_views, &mut need_wait));
@@ -2374,7 +2440,7 @@ impl Shadow {
             };
             let (rstart, rend) = (root.start as usize, (root.start + root.len) as usize);
             let (from, to) = (address.max(rstart), end.min(rend));
-            if from < to && !(crate::watch::known_view(from) && crate::watch::known_view(to - 1)) {
+            if from < to && !crate::watch::is_known_view_span(from, to) {
                 out.push((root.root_key(), from, to));
             }
             return;
@@ -2382,10 +2448,7 @@ impl Shadow {
         let Some(end) = address.checked_add(len) else {
             return;
         };
-        if !self.is_guarded_known()
-            && !(crate::watch::known_view(address)
-                && crate::watch::known_view(end.saturating_sub(1)))
-        {
+        if !self.is_guarded_known() && !crate::watch::is_known_view_span(address, end) {
             out.push((self.root_key(), address, end));
         }
     }
@@ -2437,29 +2500,36 @@ impl Shadow {
         let ahead_covered = use_sparse_epochs && crate::watch::ahead_covers(from, to).is_some();
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let mut ww_runs: Vec<(usize, usize)> = Vec::new();
-        for p in p0..=p1 {
-            let ep = self.page_epochs[p - base].load(Ordering::Acquire);
-            if use_sparse_epochs && (ep & PAGE_FLAG_WW) != 0 {
-                let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
-                if ahead_covered && (ep & PAGE_EPOCH_MASK) != 0 && (ep & PAGE_EPOCH_MASK) == live {
+        crate::watch::with_ahead_pages(|page_in_ahead| {
+            for p in p0..=p1 {
+                let ep = self.page_epochs[p - base].load(Ordering::Acquire);
+                if use_sparse_epochs && (ep & PAGE_FLAG_WW) != 0 {
+                    let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
+                    if (ahead_covered || page_in_ahead(p))
+                        && (ep & PAGE_EPOCH_MASK) != 0
+                        && (ep & PAGE_EPOCH_MASK) == live
+                    {
+                        continue;
+                    }
+                    if let Some((_, last_p)) = ww_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
+                        *last_p = p;
+                    } else {
+                        ww_runs.push((p, p));
+                    }
                     continue;
                 }
-                if let Some((_, last_p)) = ww_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
-                    *last_p = p;
-                } else {
-                    ww_runs.push((p, p));
-                }
-                continue;
-            }
-            let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
-            if ep != live {
-                if let Some((_, last_p)) = dirty_runs.last_mut().filter(|(_, end)| *end + 1 == p) {
-                    *last_p = p;
-                } else {
-                    dirty_runs.push((p, p));
+                let live = crate::watch::block_epoch(p * PAGE) & PAGE_EPOCH_MASK;
+                if ep != live {
+                    if let Some((_, last_p)) =
+                        dirty_runs.last_mut().filter(|(_, end)| *end + 1 == p)
+                    {
+                        *last_p = p;
+                    } else {
+                        dirty_runs.push((p, p));
+                    }
                 }
             }
-        }
+        });
         if dirty_runs.is_empty() && ww_runs.is_empty() {
             #[cfg(feature = "diagnostics")]
             {
@@ -2730,7 +2800,7 @@ impl Shadow {
                 continue;
             }
             look.hole = false;
-            let Some(data) = self.tile(s, at) else {
+            let Some((data, _)) = self.tile(s, at) else {
                 at = next;
                 continue;
             };
@@ -2812,6 +2882,18 @@ impl Shadow {
         let mut writes = written.iter().peekable();
         let mut sub_iter = subs.iter().peekable();
         let (mut to_copy, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
+        let push_copy = |to_copy: &mut Vec<(usize, usize)>, a: usize, b: usize| {
+            if a >= b {
+                return;
+            }
+            if let Some(last) = to_copy.last_mut()
+                && a <= last.1.saturating_add(KERNEL_PAGE)
+            {
+                last.1 = last.1.max(b);
+            } else {
+                to_copy.push((a, b));
+            }
+        };
         let (mut walked, mut passed) = (0usize, 0usize);
         let last = (to - 1) / PAGE;
         for span in crate::cold_skip::spans(from / PAGE, last) {
@@ -2819,9 +2901,7 @@ impl Shadow {
                 if let Some(first) = run.take() {
                     let a = (first * PAGE).max(from);
                     let b = (span.start * PAGE).min(to);
-                    if a < b {
-                        to_copy.push((a, b));
-                    }
+                    push_copy(&mut to_copy, a, b);
                 }
                 passed += span.len();
                 continue;
@@ -2866,9 +2946,7 @@ impl Shadow {
                         if let Some(first) = run.take() {
                             let a = (first * PAGE).max(from);
                             let b = (page * PAGE).min(to);
-                            if a < b {
-                                to_copy.push((a, b));
-                            }
+                            push_copy(&mut to_copy, a, b);
                         }
                         let mut k = 0usize;
                         while k < PAGE / KERNEL_PAGE {
@@ -2882,9 +2960,7 @@ impl Shadow {
                             }
                             let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(from);
                             let sub_to = (page * PAGE + k * KERNEL_PAGE).min(to);
-                            if sub_from < sub_to {
-                                to_copy.push((sub_from, sub_to));
-                            }
+                            push_copy(&mut to_copy, sub_from, sub_to);
                         }
                     } else {
                         run.get_or_insert(page);
@@ -2892,9 +2968,7 @@ impl Shadow {
                 } else if let Some(first) = run.take() {
                     let a = (first * PAGE).max(from);
                     let b = (page * PAGE).min(to);
-                    if a < b {
-                        to_copy.push((a, b));
-                    }
+                    push_copy(&mut to_copy, a, b);
                 }
             }
             if let Some(chunks) = chunks.as_mut() {
@@ -2905,9 +2979,7 @@ impl Shadow {
         if let Some(first) = run {
             let a = (first * PAGE).max(from);
             let b = ((last + 1) * PAGE).min(to);
-            if a < b {
-                to_copy.push((a, b));
-            }
+            push_copy(&mut to_copy, a, b);
         }
         if use_ranged {
             let mut r = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -2920,8 +2992,45 @@ impl Shadow {
         drop(verified);
         drop(copied);
         let mut bytes = 0usize;
-        for (a, b) in to_copy {
-            bytes += self.copy(a, b);
+        if let Some(s) = &self.sparse {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            for (a, b) in &mut to_copy {
+                *a = (*a).max(start);
+                *b = (*b).min(end);
+            }
+            to_copy.retain(|&(a, b)| a < b);
+            if !to_copy.is_empty() {
+                let views = self.tiles_of_spans(s, &to_copy);
+                for &(at, data, n, vram) in &views {
+                    if vram {
+                        crate::host::copy_mapped_wc(data as *mut u8, at as *const u8, n);
+                    } else {
+                        crate::host::copy_mapped(data as *mut u8, at as *const u8, n, false);
+                    }
+                }
+                if s.before_any.load(Ordering::Acquire) {
+                    let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(at, data, n, _) in &views {
+                        let tile = ((at - start) / PAGE) as u32;
+                        if let Some(buf) = before.get_mut(&tile) {
+                            // SAFETY: `data` points inside the live tile mapping (`at % PAGE + n <= PAGE`)
+                            // and `buf` has length `PAGE`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    data as *const u8,
+                                    buf.as_mut_ptr().add(at % PAGE),
+                                    n,
+                                );
+                            }
+                        }
+                    }
+                }
+                bytes = to_copy.iter().map(|&(a, b)| b - a).sum();
+            }
+        } else {
+            for (a, b) in to_copy {
+                bytes += self.copy(a, b);
+            }
         }
         if marks.is_some() {
             COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
@@ -2936,12 +3045,16 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         if let Some(s) = &self.sparse {
             let views = self.tiles_of(s, from, to);
-            if s.before_any.load(Ordering::Acquire) {
-                for &(at, data, n) in &views {
+            for &(at, data, n, vram) in &views {
+                if vram {
+                    crate::host::copy_mapped_wc(data as *mut u8, at as *const u8, n);
+                } else {
                     crate::host::copy_mapped(data as *mut u8, at as *const u8, n, false);
                 }
+            }
+            if s.before_any.load(Ordering::Acquire) {
                 let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
-                for &(at, data, n) in &views {
+                for &(at, data, n, _) in &views {
                     let tile = ((at - start) / PAGE) as u32;
                     if let Some(buf) = before.get_mut(&tile) {
                         // SAFETY: `data` points inside the live tile mapping (`at % PAGE + n <= PAGE`)
@@ -2954,10 +3067,6 @@ impl Shadow {
                             );
                         }
                     }
-                }
-            } else {
-                for &(at, data, n) in &views {
-                    crate::host::copy_mapped(data as *mut u8, at as *const u8, n, false);
                 }
             }
             return to - from;
@@ -3176,6 +3285,7 @@ pub(crate) fn retire_direct(start: u64, end: u64) {
     for s in removed {
         if let Some(d) = &s.direct {
             d.dead.store(true, Ordering::Release);
+            DIED.fetch_add(1, Ordering::Release);
         }
         GONE.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3533,7 +3643,7 @@ pub(crate) fn args_text(address: u64) -> String {
     }
     let mut copy = [0u32; 4];
     if let Some(s) = &shadow.sparse {
-        if let Some(data) = shadow.tile(s, address as usize) {
+        if let Some((data, _)) = shadow.tile(s, address as usize) {
             // SAFETY: the tile's mapping.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -4523,15 +4633,16 @@ impl Shadow {
         }
     }
 
-    /// The CPU's view of the tile `address` is in, with memory behind it.
-    fn tile(&self, s: &Sparse, address: usize) -> Option<usize> {
+    /// The CPU's view of the tile `address` is in, with memory behind it,
+    /// and whether it resides in `L1` write-combined VRAM.
+    fn tile(&self, s: &Sparse, address: usize) -> Option<(usize, bool)> {
         let at = ((address - self.start as usize) / PAGE) as u32;
         {
             let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
             let frame = crate::queue::presented();
             if let Some(t) = tiles.get_mut(&at) {
                 t.used = frame;
-                return Some(t.data);
+                return Some((t.data, t.vram));
             }
         }
         let want_vram = !s.is_l0_pinned(at) && vram_tiles_limit_mb() > 0;
@@ -4541,13 +4652,13 @@ impl Shadow {
         let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = tiles.get_mut(&at) {
             existing.used = frame;
-            let data = existing.data;
+            let res = (existing.data, existing.vram);
             drop(tiles);
             drop(RetiredTiles {
                 fence: 0,
                 tiles: vec![tile],
             });
-            return Some(data);
+            return Some(res);
         }
         tiles.insert(at, tile);
         drop(tiles);
@@ -4558,7 +4669,7 @@ impl Shadow {
                 map_tiles(&alias.buffer, &[(at - shift, tile)]);
             }
         }
-        Some(tile.data)
+        Some((tile.data, tile.vram))
     }
 
     /// Demotes any existing `L1` VRAM tiles in `[from, to)` to cached `L0` RAM
@@ -4655,7 +4766,7 @@ impl Shadow {
         let mut at = from;
         while at < to {
             let n = (PAGE - at % PAGE).min(to - at);
-            if let Some(data) = self.tile(s, at) {
+            if let Some((data, _)) = self.tile(s, at) {
                 f(at, (data + at % PAGE) as *mut u8, n);
             }
             at += n;
@@ -4701,29 +4812,43 @@ impl Shadow {
     /// address, the view, its length. Tiles already mapped are found under
     /// one lock (the world declares ~160 GB of ranges a frame: one lock per
     /// 64 KiB tile was a tenth of the submitting thread's time).
-    fn tiles_of(&self, s: &Sparse, from: usize, to: usize) -> Vec<(usize, usize, usize)> {
+    fn tiles_of(&self, s: &Sparse, from: usize, to: usize) -> Vec<(usize, usize, usize, bool)> {
+        self.tiles_of_spans(s, &[(from, to)])
+    }
+
+    fn tiles_of_spans(
+        &self,
+        s: &Sparse,
+        spans: &[(usize, usize)],
+    ) -> Vec<(usize, usize, usize, bool)> {
         let start = self.start as usize;
-        let mut views = Vec::with_capacity((to - from).div_ceil(PAGE) + 1);
+        let total_pages: usize = spans
+            .iter()
+            .map(|&(from, to)| (to - from).div_ceil(PAGE) + 1)
+            .sum();
+        let mut views = Vec::with_capacity(total_pages);
         let mut missing = Vec::new();
         {
             let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
             let frame = crate::queue::presented();
-            let mut at = from;
-            while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
-                match tiles.get_mut(&(((at - start) / PAGE) as u32)) {
-                    Some(t) => {
-                        t.used = frame;
-                        views.push((at, t.data + at % PAGE, n));
+            for &(from, to) in spans {
+                let mut at = from;
+                while at < to {
+                    let n = (PAGE - at % PAGE).min(to - at);
+                    match tiles.get_mut(&(((at - start) / PAGE) as u32)) {
+                        Some(t) => {
+                            t.used = frame;
+                            views.push((at, t.data + at % PAGE, n, t.vram));
+                        }
+                        None => missing.push((at, n)),
                     }
-                    None => missing.push((at, n)),
+                    at += n;
                 }
-                at += n;
             }
         }
         for (at, n) in missing {
-            if let Some(data) = self.tile(s, at) {
-                views.push((at, data + at % PAGE, n));
+            if let Some((data, vram)) = self.tile(s, at) {
+                views.push((at, data + at % PAGE, n, vram));
             }
         }
         views
@@ -4763,7 +4888,7 @@ impl Shadow {
         // (tile, the start of its view) of tiles without a snapshot yet.
         let new: Vec<(u32, usize)> = views
             .iter()
-            .map(|&(at, data, _)| (((at - start) / PAGE) as u32, data - at % PAGE))
+            .map(|&(at, data, _, _)| (((at - start) / PAGE) as u32, data - at % PAGE))
             .filter(|(tile, _)| !before.contains_key(tile))
             .collect();
         if new.is_empty() {
@@ -4801,7 +4926,7 @@ impl Shadow {
             let mut before = s.before.lock().unwrap_or_else(|e| e.into_inner());
             let work: Vec<(usize, usize, usize, usize)> = views
                 .iter()
-                .filter_map(|&(at, data, n)| {
+                .filter_map(|&(at, data, n, _)| {
                     if filter_marks {
                         if !crate::marks::is_page_marked(at) {
                             return None;
@@ -5370,7 +5495,7 @@ impl BufferMap {
 static BUFFERS: std::sync::RwLock<BufferMap> = std::sync::RwLock::new(BufferMap::new());
 static BUFFER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn buffer_generation() -> u64 {
+pub(crate) fn buffer_generation() -> u64 {
     BUFFER_GENERATION.load(Ordering::SeqCst)
 }
 

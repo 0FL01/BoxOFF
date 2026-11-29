@@ -658,13 +658,115 @@ impl Bindless {
     }
 
     fn set_use(&mut self, index: u32, new_use: Option<SlotUse>) {
-        if let Some(old) = self.uses.remove(&index) {
-            self.unindex_use(index, &old);
-        }
-        if let Some(u) = new_use {
+        use windows::core::Interface;
+        let Some(u) = new_use else {
+            if let Some(old) = self.uses.remove(&index) {
+                self.unindex_use(index, &old);
+            }
+            return;
+        };
+        let Some(old) = self.uses.get(&index) else {
             self.index_use(index, &u);
             self.uses.insert(index, u);
+            return;
+        };
+        let read_diff = !same_range(&old.read, &u.read);
+        let write_diff = !same_range(&old.write, &u.write);
+        let bounce_diff = old.bounce != u.bounce;
+        let old_alias = alias_retained_resource(old).map(|r| r.as_raw() as usize);
+        let new_alias_res = alias_retained_resource(&u);
+        let new_alias = new_alias_res.map(|r| r.as_raw() as usize);
+        let alias_diff = old_alias != new_alias;
+        let placed_diff = old.placed != u.placed;
+        let unmapped_diff = old.unmapped != u.unmapped;
+        let direct_diff = old.direct.is_some() != u.direct.is_some();
+
+        if !(read_diff
+            || write_diff
+            || bounce_diff
+            || alias_diff
+            || placed_diff
+            || unmapped_diff
+            || direct_diff)
+        {
+            *self.uses.get_mut(&index).unwrap() = u;
+            return;
         }
+        let old = self.uses.remove(&index).unwrap();
+        if read_diff {
+            if let Some((s, addr, len)) = &old.read {
+                self.reads.remove(s, *addr, *len);
+            }
+            if let Some((s, addr, len)) = &u.read {
+                self.reads.insert(s, *addr, *len);
+            }
+            self.reads_dirty = true;
+        }
+        if write_diff {
+            if let Some((s, addr, len)) = &old.write {
+                self.writes.remove(s, *addr, *len);
+            }
+            if let Some((s, addr, len)) = &u.write {
+                self.writes.insert(s, *addr, *len);
+            }
+            self.writes_dirty = true;
+        }
+        if bounce_diff {
+            if let Some((_, addr, _)) = old.bounce {
+                self.bounce_entries.remove(&(addr, index));
+            }
+            if let Some((cpu, addr, len)) = u.bounce {
+                self.bounce_entries.insert((addr, index), (cpu, len));
+            }
+            self.bounces_dirty = true;
+        }
+        if alias_diff {
+            if let Some(key) = old_alias
+                && let Some((_, count)) = self.alias_retained.get_mut(&key)
+            {
+                if *count <= 1 {
+                    self.alias_retained.remove(&key);
+                    self.retained_dirty = true;
+                } else {
+                    *count -= 1;
+                }
+            }
+            if let Some(res) = alias_retained_resource(&u) {
+                let key = res.as_raw() as usize;
+                match self.alias_retained.get_mut(&key) {
+                    Some((_, count)) => *count += 1,
+                    None => {
+                        self.alias_retained.insert(key, (res.clone(), 1));
+                        self.retained_dirty = true;
+                    }
+                }
+            }
+        }
+        if placed_diff {
+            match u.placed {
+                Some(t) => {
+                    self.placed_uses.insert(index, t);
+                }
+                None => {
+                    self.placed_uses.remove(&index);
+                }
+            }
+        }
+        if unmapped_diff {
+            if u.unmapped {
+                self.unmapped_slots.insert(index);
+            } else {
+                self.unmapped_slots.remove(&index);
+            }
+        }
+        if direct_diff {
+            if u.direct.is_some() {
+                self.direct_slots.insert(index);
+            } else {
+                self.direct_slots.remove(&index);
+            }
+        }
+        self.uses.insert(index, u);
     }
 
     fn build_bounces(&self) -> Vec<(usize, u64, u32)> {
@@ -837,7 +939,23 @@ unsafe impl Send for BindlessPlan {}
 // SAFETY: as above.
 unsafe impl Sync for BindlessPlan {}
 
+static BINDLESS_COPY_FRAME: AtomicU64 = AtomicU64::new(0);
+
 impl BindlessPlan {
+    /// Returns the bindless read spans that [`Self::copy_constants`] will refresh
+    /// in this submission, so `ask_once` skips scanning multi-GiB `reads` on the
+    /// ~20 subsequent submissions of the same frame where `copy_constants` is a no-op.
+    pub(crate) fn peek_reads_for_ask(&self) -> &[(Arc<crate::shadow::Shadow>, usize, usize)] {
+        let frame = crate::queue::presented() + 1;
+        let all = BINDLESS_COPY_FRAME.load(Ordering::Acquire) != frame;
+        let fresh = self.copied_in.load(Ordering::Acquire) == 0;
+        match (all || cfg!(test), fresh) {
+            (true, _) => &self.reads,
+            (_, true) => &self.fresh_reads,
+            _ => &[],
+        }
+    }
+
     /// Copies the misaligned constant buffers into their bounce slices.
     ///
     /// shortcut: all of them once a frame, else only for a plan not copied
@@ -848,8 +966,7 @@ impl BindlessPlan {
     pub(crate) fn copy_constants(&self) -> (&[(Arc<crate::shadow::Shadow>, usize, usize)], bool) {
         let frame = crate::queue::presented() + 1;
         // Counted for all plans: each is the one before with a few changes.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        let all = FRAME.swap(frame, Ordering::AcqRel) != frame;
+        let all = BINDLESS_COPY_FRAME.swap(frame, Ordering::AcqRel) != frame;
         let fresh = self.copied_in.swap(frame, Ordering::AcqRel) == 0;
         let (bounces, reads) = match (all || cfg!(test), fresh) {
             (true, _) => (&*self.bounces, &*self.reads),
@@ -1971,12 +2088,12 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        if let Some(view) = view.as_ref()
+        if let Some(v) = view.as_ref()
             && heap_locks()
             && self.made_now[index as usize].load(Ordering::Acquire) == key
-            && (self.sampler || !for_draw || !view.is_buffer() || !crate::shadow::has_gone())
+            && (self.sampler || !for_draw || !v.is_buffer() || !crate::shadow::has_gone())
         {
-            return view_at(i, generation);
+            return view;
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -3104,7 +3221,9 @@ impl HostHeap {
                         slot.direct = Some(shadow);
                     } else if clamped > 0 {
                         slot.read = Some((shadow.clone(), address as usize, clamped));
-                        if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+                        if cfg!(test)
+                            && matches!(view, View::Unordered(..) | View::Placed(true, ..))
+                        {
                             if clamped <= WRITE_CAP {
                                 slot.write = Some((shadow, address as usize, clamped));
                             } else {

@@ -1283,6 +1283,7 @@ mod tests {
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1306,7 +1307,7 @@ pub(crate) struct HostList {
     /// released it while a submission of it was still to run.
     kept: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
     /// Draws and dispatches recorded.
-    work: Mutex<usize>,
+    work: std::sync::atomic::AtomicUsize,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// Queries begun in the list and not ended yet: host heap, type, index,
@@ -1328,6 +1329,9 @@ pub(crate) struct HostList {
     /// Monotonic epoch bumped only on reset, deferred buffer copies, or mid-list
     /// texture state transitions (not first-use `Vacant` insertions).
     table_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped only on reset or deferred buffer copies (invalidates
+    /// per-list `State::root_views` cache).
+    copy_epoch: std::sync::atomic::AtomicU64,
     /// Last `(radiance_gen, depth_ptr, depth_written, depth_size)` populated by
     /// `ambient::after` (`place` + `gather`) on this list since reset.
     ambient_points: Mutex<Option<(u64, usize, u64, [u32; 2])>>,
@@ -1975,6 +1979,7 @@ impl Host {
             crate::memstat::add(&crate::memstat::LISTS, 1);
             Ok(HostList {
                 allocator,
+                list6: list.cast().ok(),
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
                 list,
                 deferred: Mutex::default(),
@@ -1984,7 +1989,7 @@ impl Host {
                 pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 prelude: (prelude_allocator, prelude),
                 kept: Mutex::default(),
-                work: Mutex::default(),
+                work: std::sync::atomic::AtomicUsize::new(0),
                 writes: Default::default(),
                 uav_dirty: std::sync::atomic::AtomicU8::new(UAV_DIRTY_ALL),
                 clamp_chunks: Mutex::default(),
@@ -1997,6 +2002,7 @@ impl Host {
                 last_fence: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 table_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                copy_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 ambient_points: Mutex::default(),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -2662,7 +2668,7 @@ impl Host {
                 }
             }
             for plan in &batch.ahead {
-                for (shadow, address, len) in plan.reads.iter() {
+                for (shadow, address, len) in plan.peek_reads_for_ask() {
                     shadow.push_ask_spans(*address, *len, &mut spans);
                 }
             }
@@ -2840,9 +2846,10 @@ impl Host {
             g
         });
         let sent_as = order_guard.as_deref().copied().unwrap_or(0);
-        let (card_before, card_plan, mut card_after) =
-            if self.card.get().and_then(|o| o.as_ref()).is_some() || !card_writes.is_empty() {
-                if let Some(engine_lock) = self.card_engine() {
+        let (card_before, card_plan, mut card_after) = if !card_writes.is_empty()
+            || crate::card::any_active()
+        {
+            if let Some(engine_lock) = self.card_engine() {
                     let mut engine = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let (before, mut plan) = if relay_on {
                         engine.record_before_relay(
@@ -3749,7 +3756,7 @@ impl HostList {
                     return;
                 }
                 o.get_mut().1 = wanted;
-                self.changed_table_state();
+                self.changed_transition_state(before, wanted);
                 Self::push_pending_transition(
                     &mut states.pending,
                     &self.pending_barriers,
@@ -3863,13 +3870,14 @@ impl HostList {
         }
         self.release_kept();
         self.deferred().clear();
-        *self.work.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        self.work.store(0, Ordering::Relaxed);
         self.writes.store(0, Ordering::Relaxed);
         self.uav_dirty.store(UAV_DIRTY_ALL, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run() = None;
         self.title_calls.store(0, Ordering::Relaxed);
         self.changed_table_state();
+        self.copy_epoch.store(next_epoch(), Ordering::Relaxed);
         self.clear_ambient_points();
         self.pending_barriers.store(false, Ordering::Relaxed);
         {
@@ -3960,8 +3968,24 @@ impl HostList {
         self.table_epoch.store(ep, Ordering::Relaxed);
     }
 
+    /// Bumps `epoch`, and bumps `table_epoch` only if `after` drops a shader-resource
+    /// read bit (`0x40 | 0x80`) that `before` held (entering `SHADER_RESOURCE` never
+    /// invalidates an already-prepared SRV table).
+    pub(crate) fn changed_transition_state(&self, before: u32, after: u32) {
+        const SRV_BITS: u32 = 0x40 | 0x80;
+        let ep = next_epoch();
+        self.epoch.store(ep, Ordering::Relaxed);
+        if (before & SRV_BITS & !after) != 0 {
+            self.table_epoch.store(ep, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn copy_epoch(&self) -> u64 {
+        self.copy_epoch.load(Ordering::Relaxed)
     }
 
     pub(crate) fn table_epoch(&self) -> u64 {
@@ -4086,7 +4110,7 @@ impl HostList {
                     return;
                 }
                 o.get_mut().1 = wanted;
-                self.changed_table_state();
+                self.changed_transition_state(before, wanted);
                 let raw_ptr = copy.texture.as_raw() as usize;
                 Self::push_pending_transition(
                     &mut states.pending,
@@ -4193,7 +4217,7 @@ impl HostList {
                     None
                 } else {
                     o.get_mut().1 = wanted;
-                    self.changed_table_state();
+                    self.changed_transition_state(before, wanted);
                     Some((texture, before, wanted))
                 }
             }
@@ -4478,6 +4502,7 @@ impl HostList {
         deferred.filled.clear();
         drop(deferred);
         self.changed_table_state();
+        self.copy_epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -4512,7 +4537,13 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.defer_refreshes(&[(shadow.clone(), address, len)]);
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.refreshed.insert(key) {
+            deferred
+                .copies
+                .push(Step::Refresh(shadow.clone(), address, len));
+        }
     }
 
     /// Brings several ranges up to date when the list is submitted, taking
@@ -4593,7 +4624,7 @@ impl HostList {
         let mut deferred = self.deferred();
         let before = deferred.writes.len();
         deferred.waits.push((before, wait));
-        let work = *self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.work.load(Ordering::Relaxed);
         deferred.wait_marks.push(work);
     }
 
@@ -4601,7 +4632,7 @@ impl HostList {
     ///
     /// Work is draws, dispatches, clears and copies: what has to run first.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        let work = *self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.work.load(Ordering::Relaxed);
         let mut deferred = self.deferred();
         deferred.writes.push((dst as usize, what, bytes));
         deferred.marks.push(work);
@@ -4620,14 +4651,14 @@ impl HostList {
             events.push((*before, 0, format!("R[{:x}]>={:x}@{mark}", w.address, w.reference)));
         }
         events.sort_by_key(|e| (e.0, e.1));
-        let work = *self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.work.load(Ordering::Relaxed);
         let texts: Vec<_> = events.into_iter().map(|e| e.2).collect();
         format!("{} ({work} in all)", texts.join(" "))
     }
 
     /// Whether the list has work: draws, dispatches, clears or copies.
     pub(crate) fn worked(&self) -> bool {
-        *self.work.lock().unwrap_or_else(|e| e.into_inner()) > 0
+        self.work.load(Ordering::Relaxed) > 0
     }
 
     /// How many queries begun in the list still run.
@@ -4940,7 +4971,7 @@ impl HostList {
 
     /// Counts a draw, dispatch, clear or copy.
     pub(crate) fn count_work(&self) {
-        *self.work.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.work.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Does the list's writes that come before its first wait not met, if no
@@ -6778,6 +6809,16 @@ fn update_spans_inner(shadow: &crate::shadow::Shadow, spans: &[(usize, usize)], 
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// Non-temporal AVX2 copy into `L1` write-combined VRAM tiles (`vmovntdq`),
+/// bypassing x86 read-for-ownership cache-line fetches on WC destinations.
+pub(crate) fn copy_mapped_wc(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_inner(dst, src, len, false, true);
+}
+
+fn copy_mapped_inner(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, wc: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -6800,9 +6841,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let private_holes = crate::watch::private_holes_enabled();
     let wide = !title_dst && len >= WIDE_READ_MIN && wide_available() && !in_wide_job();
     let whole = if wide {
-        read_wide(src, dst, len)
+        read_wide_inner(src, dst, len, wc)
     } else {
-        read(src, dst, len)
+        read_inner(src, dst, len, wc)
     };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
@@ -6812,16 +6853,16 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     if !title_dst && (len >= 64 << 10 || private_holes) {
-        read_sparse(src, dst, len);
+        read_sparse_inner(src, dst, len, wc);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces_inner(src, dst, len, wc);
     }
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies unless `VICTORY_HOLES_ONCE=1` is active (in
 /// which case holes clear on map/unmap/commit).
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+fn read_sparse_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -6847,7 +6888,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces_inner(at, to, remaining, wc);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -6883,24 +6924,24 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
                 }
                 committed += step;
             }
-            if !read(at, to, committed) {
+            if !read_inner(at, to, committed, wc) {
                 // A mapping may change between query and read.
-                read_pieces(at, to, committed);
+                read_pieces_inner(at, to, committed, wc);
             }
             offset += committed;
         }
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
+        if !read_inner(at as *const u8, to, n, wc) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
+                if !read_inner(at as *const u8, to, n, wc) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     // SAFETY: inside the destination, which is mapped.
@@ -6917,6 +6958,14 @@ core::arch::global_asm!(
     ".globl victory_safe_copy_start",
     ".globl victory_safe_copy_end",
     ".globl victory_safe_copy_fault",
+    ".globl victory_safe_copy_wc",
+    ".globl victory_safe_copy_wc_start",
+    ".globl victory_safe_copy_wc_end",
+    ".globl victory_safe_copy_wc_fault",
+    ".globl victory_safe_hash64",
+    ".globl victory_safe_hash64_start",
+    ".globl victory_safe_hash64_end",
+    ".globl victory_safe_hash64_fault",
     "victory_safe_copy:",
     "mov r10, rsi",
     "mov r11, rdi",
@@ -6935,6 +6984,118 @@ core::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    "victory_safe_copy_wc:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "cmp r8, 64",
+    "jae 11f",
+    "cmp r8, 32",
+    "jb 10f",
+    "victory_safe_copy_wc_start:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
+    "jmp 16f",
+    "10:",
+    "test r8, r8",
+    "jz 16f",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "rep movsb",
+    "jmp 16f",
+    "11:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and eax, 31",
+    "mov r9d, 32",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    "cmp r8, 128",
+    "jb 13f",
+    "12:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 12b",
+    "13:",
+    "cmp r8, 32",
+    "jb 15f",
+    "14:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 14b",
+    "15:",
+    "test r8, r8",
+    "jz 16f",
+    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm0",
+    "16:",
+    "victory_safe_copy_wc_end:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_wc_fault:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_hash64:",
+    "test rdx, rdx",
+    "jz 3f",
+    "vmovdqu ymm0, ymmword ptr [r8]",
+    "vmovdqu ymm1, ymmword ptr [r8 + 32]",
+    "vmovdqu ymm2, ymmword ptr [r8 + 64]",
+    "victory_safe_hash64_start:",
+    "2:",
+    "vmovdqu ymm3, ymmword ptr [rcx]",
+    "vmovdqu ymm4, ymmword ptr [rcx + 32]",
+    "vpxor ymm5, ymm0, ymm3",
+    "vpmuludq ymm5, ymm5, ymm2",
+    "vpsrlq ymm0, ymm0, 29",
+    "vpxor ymm0, ymm5, ymm0",
+    "vpaddq ymm0, ymm0, ymm4",
+    "vpxor ymm5, ymm1, ymm4",
+    "vpmuludq ymm5, ymm5, ymm2",
+    "vpsrlq ymm1, ymm1, 31",
+    "vpxor ymm1, ymm5, ymm1",
+    "vpaddq ymm1, ymm1, ymm3",
+    "add rcx, 64",
+    "dec rdx",
+    "jnz 2b",
+    "victory_safe_hash64_end:",
+    "vmovdqu ymmword ptr [r8], ymm0",
+    "vmovdqu ymmword ptr [r8 + 32], ymm1",
+    "vzeroupper",
+    "3:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_hash64_fault:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -6943,6 +7104,14 @@ unsafe extern "C" {
     static victory_safe_copy_start: u8;
     static victory_safe_copy_end: u8;
     static victory_safe_copy_fault: u8;
+    fn victory_safe_copy_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static victory_safe_copy_wc_start: u8;
+    static victory_safe_copy_wc_end: u8;
+    static victory_safe_copy_wc_fault: u8;
+    fn victory_safe_hash64(src: *const u8, blocks64: usize, state: *mut u64) -> u32;
+    static victory_safe_hash64_start: u8;
+    static victory_safe_hash64_end: u8;
+    static victory_safe_hash64_fault: u8;
 }
 
 /// Installs our Vectored Exception Handler once, ahead of the crash reporter,
@@ -6982,6 +7151,18 @@ fn ensure_safe_copy_veh() {
             ctx.Rip = (&raw const victory_safe_copy_fault) as u64;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        let wc_start = (&raw const victory_safe_copy_wc_start) as usize;
+        let wc_end = (&raw const victory_safe_copy_wc_end) as usize;
+        if rip >= wc_start && rip < wc_end {
+            ctx.Rip = (&raw const victory_safe_copy_wc_fault) as u64;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        let h_start = (&raw const victory_safe_hash64_start) as usize;
+        let h_end = (&raw const victory_safe_hash64_end) as usize;
+        if rip >= h_start && rip < h_end {
+            ctx.Rip = (&raw const victory_safe_hash64_fault) as u64;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         EXCEPTION_CONTINUE_SEARCH
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -6991,6 +7172,26 @@ fn ensure_safe_copy_veh() {
     });
 }
 
+/// Runs the 64-byte AVX2 inner loop of `fast_hash_128_avx2` directly over `src`
+/// under VEH unmap protection (`state = [acc0(4), acc1(4), mul(4)]`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_safe_hash64(src: *const u8, blocks64: usize, state: &mut [u64; 12]) -> bool {
+    if kernel_copy() {
+        return false;
+    }
+    if blocks64 == 0 {
+        return true;
+    }
+    let s = src as usize;
+    if s < 0x10000 || s.checked_add(blocks64 * 64).is_none() {
+        return false;
+    }
+    ensure_safe_copy_veh();
+    // SAFETY: uses only volatile registers (`rcx, rdx, r8, rax, ymm0..ymm5`), writes into
+    // `state[0..8]`, and jumps cleanly to `victory_safe_hash64_fault` if any page faults.
+    unsafe { victory_safe_hash64(src, blocks64, state.as_mut_ptr()) != 0 }
+}
+
 /// Whether to force kernel `ReadProcessMemory` / `WriteProcessMemory` copies
 /// (`VICTORY_KERNEL_COPY=1`, diagnostic escape hatch).
 fn kernel_copy() -> bool {
@@ -6998,10 +7199,21 @@ fn kernel_copy() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KERNEL_COPY").is_some())
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_wc() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+}
+
 /// Zero-syscall user-mode copy for non-overlapping ranges; returns `false` if
 /// either side hits an unmapped or inaccessible page.
 #[cfg(target_arch = "x86_64")]
 fn try_user_copy(dst: *mut u8, src: *const u8, len: usize) -> Option<bool> {
+    try_user_copy_inner(dst, src, len, false)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn try_user_copy_inner(dst: *mut u8, src: *const u8, len: usize, wc: bool) -> Option<bool> {
     if kernel_copy() {
         return None;
     }
@@ -7021,6 +7233,11 @@ fn try_user_copy(dst: *mut u8, src: *const u8, len: usize) -> Option<bool> {
         return None;
     }
     ensure_safe_copy_veh();
+    if wc && has_avx2_wc() {
+        // SAFETY: leaf assembly uses only volatile registers, aligns `dst` to 32 bytes
+        // before `vmovntdq`, executes `sfence` + `vzeroupper`, and recovers via VEH.
+        return Some(unsafe { victory_safe_copy_wc(dst, src, len) != 0 });
+    }
     // SAFETY: leaf assembly uses only volatile registers and recovers via VEH
     // if `src` or `dst` hits an unmapped page.
     Some(unsafe { victory_safe_copy(dst, src, len) != 0 })
@@ -7077,24 +7294,31 @@ fn nt_write_virtual_memory() -> Option<NtWriteVirtualMemoryFn> {
 const WIDE_READ_MIN: usize = 4 << 20;
 const WIDE_READ_CHUNK: usize = 2 << 20;
 
+#[cfg(test)]
+fn read_wide(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_wide_inner(src, dst, len, false)
+}
+
 /// Reads `[src, src + len)` in parallel [`WIDE_READ_CHUNK`] slices on
 /// `wide_pool()`, returning `false` if any slice fails [`read`].
-fn read_wide(src: *const u8, dst: *mut u8, len: usize) -> bool {
+fn read_wide_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) -> bool {
     struct Ctx {
         src: usize,
         dst: usize,
+        wc: bool,
         whole: std::sync::atomic::AtomicBool,
     }
     unsafe fn trampoline(ctx: *const (), from: usize, to: usize) {
-        // SAFETY: `ctx` lives on `read_wide`'s stack until all chunks finish;
+        // SAFETY: `ctx` lives on `read_wide_inner`'s stack until all chunks finish;
         // `[src + from..to)` and `[dst + from..to)` are disjoint slices of the caller's range.
         unsafe {
             let ctx = &*ctx.cast::<Ctx>();
             in_wide(|| {
-                if !read(
+                if !read_inner(
                     (ctx.src as *const u8).add(from),
                     (ctx.dst as *mut u8).add(from),
                     to - from,
+                    ctx.wc,
                 ) {
                     ctx.whole.store(false, Ordering::Relaxed);
                 }
@@ -7104,20 +7328,25 @@ fn read_wide(src: *const u8, dst: *mut u8, len: usize) -> bool {
     let ctx = Ctx {
         src: src as usize,
         dst: dst as usize,
+        wc,
         whole: std::sync::atomic::AtomicBool::new(true),
     };
     if wide_pool().run_chunks(len, WIDE_READ_CHUNK, trampoline, (&raw const ctx).cast()) {
         ctx.whole.load(Ordering::Acquire)
     } else {
-        read(src, dst, len)
+        read_inner(src, dst, len, wc)
     }
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_inner(src, dst, len, false)
+}
+
+fn read_inner(src: *const u8, dst: *mut u8, len: usize, wc: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if let Some(ok) = try_user_copy(dst, src, len) {
+    if let Some(ok) = try_user_copy_inner(dst, src, len, wc) {
         return ok;
     }
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;

@@ -236,6 +236,68 @@ unsafe fn fast_hash_128_avx2(bytes: &[u8]) -> TexHash {
     out
 }
 
+/// Computes the exact same digest as [`fast_hash_128`] directly over `src..src + len`
+/// without copying into `SCRATCH`, returning `None` if AVX2 is unavailable, `len` is
+/// not a multiple of 64, or any page faults under VEH protection.
+fn try_fast_hash_128_mapped(src: *const u8, len: usize) -> Option<TexHash> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !len.is_multiple_of(64) {
+            return None;
+        }
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            return None;
+        }
+        let acc1_lane = (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut state: [u64; 12] = [
+            0x082e_fa98_ec4e_6c89,
+            0xa409_3822_299f_31d0,
+            0x1319_8a2e_0370_7344,
+            0x243f_6a88_85a3_08d3,
+            acc1_lane,
+            acc1_lane,
+            acc1_lane,
+            acc1_lane,
+            0x27d4_eb2f,
+            0xc2b2_ae3d,
+            0x85eb_ca77,
+            0x9e37_79b1,
+        ];
+        if !crate::host::try_safe_hash64(src, len / 64, &mut state) {
+            return None;
+        }
+        let tail = fast_hash_128_scalar(&[]);
+        let t0 = u64::from_le_bytes(tail[0..8].try_into().unwrap());
+        let t1 = u64::from_le_bytes(tail[8..16].try_into().unwrap());
+        let a = mix64(
+            state[0]
+                ^ state[2].rotate_left(17)
+                ^ state[4].rotate_left(31)
+                ^ state[6].rotate_left(47)
+                ^ t0
+                ^ (len as u64),
+        );
+        let b = mix64(
+            state[1]
+                ^ state[3].rotate_left(19)
+                ^ state[5].rotate_left(37)
+                ^ state[7].rotate_left(53)
+                ^ t1
+                ^ a,
+        );
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&a.to_le_bytes());
+        out[8..16].copy_from_slice(&b.to_le_bytes());
+        Some(out)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, len);
+        None
+    }
+}
+
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
@@ -679,6 +741,20 @@ impl Staging {
                 "a sampled texture's memory is not committed"
             );
             return (0, false);
+        }
+        if last.hash.is_some()
+            && let Some(hash) = try_fast_hash_128_mapped(self.memory, size)
+            && last.hash == Some(hash)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            last.gen_digest = new_digest;
+            last.still = (last.still + 1).min(3);
+            last.next = match last.still {
+                0 | 1 => 0,
+                k => frame + (1 << (k - 1).min(2)) - (self.memory as u64 >> 16) % 2,
+            };
+            return (size, false);
         }
         // Read through our safe copy: the title may unmap the pages
         // (evicting a texture a big table lists) while we read them.
@@ -1389,9 +1465,8 @@ pub(crate) fn create_staging(
 pub(crate) mod tests {
     use super::*;
     use crate::host::Host;
-    use crate::resource::HostTexture;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    use std::sync::atomic::Ordering;
+    use victory_formats::texture::{Dimension, Swizzle};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
     const SHADER_RESOURCE: u32 = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0

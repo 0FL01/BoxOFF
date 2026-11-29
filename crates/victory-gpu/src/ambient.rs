@@ -283,14 +283,27 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 gs_mean[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    for (uint i = gi; i < CELLS; i += 64) sum += cells[i].rgb;
+    gs_mean[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 32) gs_mean[gi] += gs_mean[gi + 32];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 16) gs_mean[gi] += gs_mean[gi + 16];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 8) gs_mean[gi] += gs_mean[gi + 8];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) {
+        float3 total = gs_mean[0] + gs_mean[1] + gs_mean[2] + gs_mean[3]
+                     + gs_mean[4] + gs_mean[5] + gs_mean[6] + gs_mean[7];
+        float4 was = cells[CELLS];
+        float3 now = total / CELLS;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    }
 }
 #endif
 
@@ -305,28 +318,40 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 gs_c[64];
+groupshared float3 gs_L[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(16, 4, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    bool active = at.x < PX && at.y < PY;
+    float3 p = active ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : 0.0;
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        gs_c[gi] = cells[CELLS + 1 + base + gi];
+        gs_L[gi] = cells[base + gi].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            for (uint k = 0; k < 64; k++) {
+                float4 c = gs_c[k];
+                float3 L = gs_L[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d / sqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!active) return;
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -641,6 +666,30 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+/// Compute-to-compute UAV barrier via Enhanced Barriers (`COMPUTE_SHADING -> COMPUTE_SHADING`),
+/// avoiding `PRE_RASTERIZATION | FRAGMENT | RTAS` `gfx_full` drains between internal passes.
+fn cs_uav_barrier(list7: Option<&ID3D12GraphicsCommandList7>, list: &ID3D12GraphicsCommandList) {
+    if let Some(l7) = list7 {
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &global,
+            },
+        };
+        // SAFETY: `l7` is open and `group` points to a live stack `D3D12_GLOBAL_BARRIER`.
+        unsafe { l7.Barrier(&[group]) };
+    } else {
+        uav_barrier(list);
+    }
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -808,6 +857,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
+        use windows::core::Interface;
+        let list7 = l.cast::<ID3D12GraphicsCommandList7>().ok();
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
@@ -815,33 +866,38 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run_cs = |pso: &ID3D12PipelineState, x, y, z| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            cs_uav_barrier(list7.as_ref(), l);
+        };
+        let run_last = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run_cs(&pass.keep, 8, 9, 1);
+                run_last(&pass.mean, 1, 1, 1);
                 RADIANCE_GEN.fetch_add(1, Ordering::Relaxed);
                 list.clear_ambient_points();
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run_last(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 && !list.match_or_set_ambient_points(points_key) {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run_cs(&pass.place, 8, 9, 1);
+                    run_cs(&pass.gather, 10, 23, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run_last(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 if !list.match_or_set_ambient_points(points_key) {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run_cs(&pass.place, 8, 9, 1);
+                    run_cs(&pass.gather, 10, 23, 1);
                 }
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run_last(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }

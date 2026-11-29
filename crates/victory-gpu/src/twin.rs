@@ -27,7 +27,7 @@
 //! shortcut: mip 0 and slice 0 only.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -53,6 +53,16 @@ pub(crate) struct Twin {
     dsv_format: DXGI_FORMAT,
     width: u32,
     height: u32,
+    /// Static descriptor pair index in [`Copier::views`]; returned on drop.
+    slot: u32,
+}
+
+impl Drop for Twin {
+    fn drop(&mut self) {
+        if let Some(c) = COPIER.get().and_then(Option::as_ref) {
+            c.free_slot(self.slot);
+        }
+    }
 }
 
 /// The planes of a depth texture.
@@ -80,6 +90,7 @@ pub(crate) fn wanted(format: u32, flags: u32) -> bool {
 /// Makes the twins of the host depth texture `texture`.
 pub(crate) fn make(texture: &ID3D12Resource) -> Option<Twin> {
     let host = crate::host::host()?;
+    let c = copier(host)?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let own = d.Format.0 as u32;
@@ -128,17 +139,49 @@ pub(crate) fn make(texture: &ID3D12Resource) -> Option<Twin> {
         made
     };
     let depth_format = DXGI_FORMAT_R16_UNORM;
+    let depth = plane(depth_format)?;
+    let stencil = if has_stencil {
+        plane(DXGI_FORMAT_R8_UINT)
+    } else {
+        None
+    };
+    let slot = c.alloc_slot()?;
+    // SAFETY: `c.views` holds `2 * SLOTS` descriptors and `slot < SLOTS`;
+    // `depth` and `stencil` (if `Some`) are live textures.
+    unsafe {
+        let cpu = c.views.GetCPUDescriptorHandleForHeapStart();
+        for (i, (plane_res, format)) in [
+            (Some(&depth), depth_format),
+            (stencil.as_ref(), DXGI_FORMAT_R8_UINT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu.ptr + (2 * slot as usize + i) * c.step as usize,
+            };
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(plane_res, Some(&desc), at);
+        }
+    }
     let twin = Twin {
-        depth: plane(depth_format)?,
-        stencil: if has_stencil {
-            plane(DXGI_FORMAT_R8_UINT)
-        } else {
-            None
-        },
+        depth,
+        stencil,
         depth_format,
         dsv_format: DXGI_FORMAT(typed as i32),
         width: d.Width as u32,
         height: d.Height,
+        slot,
     };
     tracing::info!(
         width = twin.width,
@@ -305,12 +348,16 @@ uint stencil_only(float4 at : SV_Position) : SV_StencilRef {
 }
 "#;
 
-/// Descriptor pairs, used in turn: more than the copies of every list in
-/// flight.
+/// Descriptor pairs, one per live [`Twin`] (reused via free-list on drop).
 const SLOTS: u32 = 4096;
 
 /// Depth format, depth written, stencil written.
 type PipelineKey = (i32, bool, bool);
+
+struct SlotPool {
+    next: u32,
+    free: Vec<u32>,
+}
 
 struct Copier {
     root: ID3D12RootSignature,
@@ -324,7 +371,7 @@ struct Copier {
     pipelines: std::sync::Mutex<Vec<(PipelineKey, ID3D12PipelineState)>>,
     views: ID3D12DescriptorHeap,
     step: u32,
-    next: AtomicU32,
+    slots: std::sync::Mutex<SlotPool>,
 }
 // SAFETY: D3D12 objects are free-threaded; blobs are only read.
 unsafe impl Send for Copier {}
@@ -412,7 +459,10 @@ fn make_copier(host: &Host) -> windows::core::Result<Copier> {
         views,
         // SAFETY: a plain query.
         step: unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) },
-        next: AtomicU32::new(0),
+        slots: std::sync::Mutex::new(SlotPool {
+            next: 0,
+            free: Vec::new(),
+        }),
     })
 }
 
@@ -489,10 +539,33 @@ impl Copier {
             }
         }
     }
+
+    fn alloc_slot(&self) -> Option<u32> {
+        let mut pool = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pool.free.pop() {
+            return Some(slot);
+        }
+        if pool.next >= SLOTS {
+            once!(slots = SLOTS, "depth twin descriptor heap full");
+            return None;
+        }
+        let slot = pool.next;
+        pool.next += 1;
+        Some(slot)
+    }
+
+    fn free_slot(&self, slot: u32) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free
+            .push(slot);
+    }
 }
 
+static COPIER: std::sync::OnceLock<Option<Copier>> = std::sync::OnceLock::new();
+
 fn copier(host: &Host) -> Option<&'static Copier> {
-    static COPIER: std::sync::OnceLock<Option<Copier>> = std::sync::OnceLock::new();
     COPIER
         .get_or_init(|| {
             make_copier(host)
@@ -519,48 +592,48 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
     };
     let l = &list.list;
     const DEPTH_WRITE: u32 = 0x10;
-    crate::list::ensure_state(list, resource, DEPTH_WRITE);
     list.flush_barriers();
-    let planes: Vec<&ID3D12Resource> = std::iter::once(&twin.depth).chain(twin.stencil.as_ref()).collect();
-    let barriers = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
-        planes
-            .iter()
-            .map(|t| crate::host::transition(t, before, after))
-            .collect()
-    };
-    let first = 2 * (c.next.fetch_add(1, Ordering::Relaxed) % SLOTS);
-    // SAFETY: an open list; live textures; the views are made in slots no
-    // list in flight reads.
-    unsafe {
-        let cpu = c.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = c.views.GetGPUDescriptorHandleForHeapStart();
-        for (i, (plane, format)) in [
-            (Some(&twin.depth), twin.depth_format),
-            (twin.stencil.as_ref(), DXGI_FORMAT_R8_UINT),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: cpu.ptr + (first as usize + i) * c.step as usize,
-            };
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
-                },
-            };
-            host.device.CreateShaderResourceView(plane, Some(&desc), at);
-        }
-        l.ResourceBarrier(&barriers(
+    crate::resource::note_written(resource, DEPTH_WRITE);
+    let mut pre = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 3];
+    let mut pre_len = 0usize;
+    if let Some((dsv_tex, before, after)) = list.transition(resource, DEPTH_WRITE) {
+        pre[pre_len].write(crate::host::transition(
+            dsv_tex,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(after as i32),
+        ));
+        pre_len += 1;
+    }
+    let mut post = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 2];
+    let mut post_len = 0usize;
+    let mut push_plane = |plane: &ID3D12Resource| {
+        pre[pre_len].write(crate::host::transition(
+            plane,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         ));
+        pre_len += 1;
+        post[post_len].write(crate::host::transition(
+            plane,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ));
+        post_len += 1;
+    };
+    if depth {
+        push_plane(&twin.depth);
+    }
+    if stencil && let Some(s) = &twin.stencil {
+        push_plane(s);
+    }
+    let first = 2 * twin.slot;
+    // SAFETY: an open list; live textures; `pre[..pre_len]` and `post[..post_len]`
+    // are initialized above; `twin`'s SRVs were created at `first` in `c.views`.
+    unsafe {
+        let gpu = c.views.GetGPUDescriptorHandleForHeapStart();
+        if pre_len > 0 {
+            l.ResourceBarrier(std::slice::from_raw_parts(pre.as_ptr().cast(), pre_len));
+        }
         let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
             Format: twin.dsv_format,
             ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
@@ -594,15 +667,16 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
             bottom: twin.height as i32,
         }]);
         l.DrawInstanced(3, 1, 0, 0);
-        l.ResourceBarrier(&barriers(
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        ));
+        if post_len > 0 {
+            l.ResourceBarrier(std::slice::from_raw_parts(post.as_ptr().cast(), post_len));
+        }
     }
     list.keep(&c.views);
     list.keep(&pso);
-    list.keep(&twin.depth);
-    if let Some(s) = &twin.stencil {
+    if depth {
+        list.keep(&twin.depth);
+    }
+    if stencil && let Some(s) = &twin.stencil {
         list.keep(s);
     }
     true

@@ -473,6 +473,194 @@ pub(crate) fn known_view(start: usize) -> bool {
     g.protected.contains(&first) || g.holes.contains(&first)
 }
 
+/// Returns `true` only when the *entire* `[start, end)` span is proven to lie
+/// inside mapped view memory (never skipping mixed `[MEM_MAPPED | MEM_PRIVATE]` spans).
+pub(crate) fn is_known_view_span(start: usize, end: usize) -> bool {
+    if start >= end {
+        return true;
+    }
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ask = *ASK.get_or_init(|| {
+        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    });
+    if ask {
+        return false;
+    }
+    if light_refresh() && PUBLISHED.all(start / BLOCK, end.div_ceil(BLOCK)) {
+        return true;
+    }
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = views.as_ref()
+        && let Some((&vbase, &(vlen, _, _))) = v.by_addr.range(..=start).next_back()
+        && end <= vbase.saturating_add(vlen)
+    {
+        return true;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct PrivateAlloc {
+    end: usize,
+    /// `None` = `MEM_PRIVATE` not yet probed with `GetWriteWatch`;
+    /// `Some(true)` = `MEM_WRITE_WATCH` reservation;
+    /// `Some(false)` = non-write-watch (`MEM_MAPPED`, `MEM_IMAGE`, placeholder, or heap).
+    write_watch: Option<bool>,
+}
+
+static ALLOC_CACHE: RwLock<BTreeMap<usize, PrivateAlloc>> = RwLock::new(BTreeMap::new());
+
+fn clear_alloc_cache(at: usize, end: usize) {
+    if at >= end {
+        return;
+    }
+    let mut cache = ALLOC_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if cache.is_empty() {
+        return;
+    }
+    let first = cache
+        .range(..=at)
+        .next_back()
+        .filter(|(_, entry)| entry.end > at)
+        .map(|(&lo, _)| lo);
+    let mut drop_keys: Vec<usize> = first.into_iter().collect();
+    drop_keys.extend(cache.range(at.saturating_add(1)..end).map(|(&lo, _)| lo));
+    for k in drop_keys {
+        cache.remove(&k);
+    }
+}
+
+/// Resolves `[start, end)` into `(alloc_lo, alloc_hi, clip_start, clip_end)`
+/// clips strictly bounded inside single `MEM_PRIVATE` `AllocationBase` reservations.
+fn resolve_private_clips(
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize, usize, usize)>,
+) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    let mut at = start;
+    while at < end {
+        {
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = views.as_ref()
+                && let Some((&vbase, &(vlen, _, _))) = v.by_addr.range(..=at).next_back()
+            {
+                let vend = vbase.saturating_add(vlen);
+                if at < vend {
+                    at = vend;
+                    continue;
+                }
+            }
+        }
+        {
+            let cache = ALLOC_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((&alo, &entry)) = cache.range(..=at).next_back()
+                && at < entry.end
+            {
+                if entry.write_watch != Some(false) {
+                    out.push((alo, entry.end, at, end.min(entry.end)));
+                }
+                at = entry.end;
+                continue;
+            }
+        }
+        // SAFETY: zero-initialized POD struct populated by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid writable storage of `size_of_val(&info)`.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.RegionSize == 0 {
+            at = (at & !(PAGE - 1)).saturating_add(PAGE);
+            continue;
+        }
+        let reg_base = info.BaseAddress as usize;
+        let Some(reg_end) = reg_base.checked_add(info.RegionSize) else {
+            break;
+        };
+        if reg_end <= at {
+            at = at.saturating_add(PAGE);
+            continue;
+        }
+        if info.State == MEM_FREE {
+            at = reg_end;
+            continue;
+        }
+        let alloc_base = info.AllocationBase;
+        let alloc_lo = alloc_base as usize;
+        if info.Type != MEM_PRIVATE {
+            let mut alloc_hi = reg_end;
+            if !alloc_base.is_null() && alloc_lo <= reg_base {
+                loop {
+                    // SAFETY: valid POD output buffer for `VirtualQuery`.
+                    let m = unsafe {
+                        VirtualQuery(alloc_hi as *const _, &mut info, size_of_val(&info))
+                    };
+                    if m == 0
+                        || info.State == MEM_FREE
+                        || info.Type == MEM_PRIVATE
+                        || info.AllocationBase != alloc_base
+                    {
+                        break;
+                    }
+                    let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize)
+                    else {
+                        break;
+                    };
+                    if next <= alloc_hi {
+                        break;
+                    }
+                    alloc_hi = next;
+                }
+                ALLOC_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(
+                    alloc_lo,
+                    PrivateAlloc {
+                        end: alloc_hi,
+                        write_watch: Some(false),
+                    },
+                );
+            }
+            at = alloc_hi;
+            continue;
+        }
+        if alloc_base.is_null() || alloc_lo > reg_base {
+            at = reg_end;
+            continue;
+        }
+        let mut alloc_hi = reg_end;
+        loop {
+            // SAFETY: valid POD output buffer for `VirtualQuery`.
+            let m =
+                unsafe { VirtualQuery(alloc_hi as *const _, &mut info, size_of_val(&info)) };
+            if m == 0
+                || info.State == MEM_FREE
+                || info.Type != MEM_PRIVATE
+                || info.AllocationBase != alloc_base
+            {
+                break;
+            }
+            let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else {
+                break;
+            };
+            if next <= alloc_hi {
+                break;
+            }
+            alloc_hi = next;
+        }
+        ALLOC_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(
+            alloc_lo,
+            PrivateAlloc {
+                end: alloc_hi,
+                write_watch: None,
+            },
+        );
+        out.push((alloc_lo, alloc_hi, at, end.min(alloc_hi)));
+        at = alloc_hi;
+    }
+}
+
 pub(crate) fn reset_write_watch(start: usize, len: usize) {
     if len == 0 {
         return;
@@ -510,17 +698,25 @@ static AHEAD: RwLock<Ahead> = RwLock::new(Ahead {
     asked: 0,
 });
 
-/// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
-/// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
-fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+/// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for byte range `[byte_start, byte_end)`
+/// (4 KiB-aligned within a single `MEM_WRITE_WATCH` reservation) while caller holds
+/// `lock_write_watch(byte_start, byte_end)`.
+fn query_write_watch_bytes_locked(byte_start: usize, byte_end: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    let needed = (last - first) * PAGE / KERNEL_PAGE;
+    if byte_start >= byte_end {
+        return Some(Vec::new());
+    }
+    let needed = (byte_end - byte_start) / KERNEL_PAGE;
+    if needed == 0 {
+        return Some(Vec::new());
+    }
     thread_local! {
         static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    let max_pages = byte_end.div_ceil(PAGE).saturating_sub(byte_start / PAGE);
     let (failed, pages): (bool, Vec<(usize, u16)>) = FOUND.with(|cell| {
         let mut found = cell.borrow_mut();
         if found.len() < needed {
@@ -532,8 +728,8 @@ fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16
         let failed = unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
+                byte_start as *const _,
+                byte_end - byte_start,
                 found.as_mut_ptr().cast(),
                 &mut count,
                 &mut granularity,
@@ -542,7 +738,7 @@ fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16
         if failed {
             (true, Vec::new())
         } else {
-            let mut dedup: Vec<(usize, u16)> = Vec::with_capacity(count.min(last - first));
+            let mut dedup: Vec<(usize, u16)> = Vec::with_capacity(count.min(max_pages));
             for &at in &found[..count] {
                 let page = at / PAGE;
                 let bit = 1u16 << ((at % PAGE) / KERNEL_PAGE);
@@ -566,6 +762,12 @@ fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16
     Some(pages)
 }
 
+/// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
+/// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
+fn query_write_watch_locked(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    query_write_watch_bytes_locked(first * PAGE, last * PAGE)
+}
+
 fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
     if intervals.is_empty() {
         return;
@@ -584,55 +786,39 @@ fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
     intervals.truncate(write + 1);
 }
 
-fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
-    if pieces.is_empty() {
-        return;
-    }
-    let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if first >= last {
-        return;
-    }
-    let ww = lock_write_watch(first * PAGE, last * PAGE);
-    if let Some(pages) = query_write_watch_locked(first, last) {
-        let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        if !pages.is_empty() {
-            let _ = journal_record_and_read_marked(&pages, step_now, first, last, true, None);
+fn ask_runs_bytes(byte_spans: &[(usize, usize)], allow_retry: bool) -> Vec<(usize, usize)> {
+    let mut clips: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(byte_spans.len());
+    for &(start, end) in byte_spans {
+        if start < end && !is_known_view_span(start, end) {
+            resolve_private_clips(start, end, &mut clips);
         }
-        drop(ww);
-        covered.push((first, last));
-        return;
     }
-    drop(ww);
-    if pieces.len() == 1 {
-        if last - first >= 64
-            && !known_view(first * PAGE)
-            && !known_view((last - 1) * PAGE)
-        {
-            let mid = first + (last - first) / 2;
-            ask_run(&[(first, mid)], covered);
-            ask_run(&[(mid, last)], covered);
-        }
-        return;
+    if clips.is_empty() {
+        return Vec::new();
     }
-    let mid = pieces.len() / 2;
-    ask_run(&pieces[..mid], covered);
-    ask_run(&pieces[mid..], covered);
-}
-
-fn ask_runs(mut page_spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    merge_page_intervals(&mut page_spans);
+    let mut page_clips: Vec<(usize, usize, usize, usize)> = clips
+        .into_iter()
+        .filter_map(|(alo, ahi, cs, ce)| {
+            let (first, last) = (cs / PAGE, ce.div_ceil(PAGE));
+            (first < last).then_some((alo, ahi, first, last))
+        })
+        .collect();
+    if page_clips.is_empty() {
+        return Vec::new();
+    }
+    page_clips.sort_unstable_by_key(|&(alo, _, first, last)| (alo, first, last));
     const AHEAD_GAP: usize = (8 << 20) / PAGE;
     const AHEAD_MAX: usize = (1 << 30) / PAGE;
-    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(page_spans.len());
+    let mut covered: Vec<(usize, usize)> = Vec::with_capacity(page_clips.len());
+    let mut retry_spans: Vec<(usize, usize)> = Vec::new();
     let mut g_start = 0;
-    while g_start < page_spans.len() {
-        let g_first = page_spans[g_start].0;
-        let mut g_last = page_spans[g_start].1;
+    while g_start < page_clips.len() {
+        let (alo, ahi, g_first, mut g_last) = page_clips[g_start];
         let mut g_end = g_start + 1;
-        while g_end < page_spans.len() {
-            let (first, last) = page_spans[g_end];
-            if first <= g_last.saturating_add(AHEAD_GAP)
+        while g_end < page_clips.len() {
+            let (next_alo, _, first, last) = page_clips[g_end];
+            if next_alo == alo
+                && first <= g_last.saturating_add(AHEAD_GAP)
                 && last.saturating_sub(g_first) <= AHEAD_MAX
             {
                 g_last = g_last.max(last);
@@ -641,30 +827,79 @@ fn ask_runs(mut page_spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
                 break;
             }
         }
-        ask_run(&page_spans[g_start..g_end], &mut covered);
         g_start = g_end;
+        let ww_lo = (g_first * PAGE).max(alo) & !(KERNEL_PAGE - 1);
+        let ww_hi = ((g_last * PAGE).min(ahi).saturating_add(KERNEL_PAGE - 1) & !(KERNEL_PAGE - 1))
+            .min(ahi);
+        if ww_lo >= ww_hi {
+            continue;
+        }
+        let ww = lock_write_watch(ww_lo, ww_hi);
+        if let Some(pages) = query_write_watch_bytes_locked(ww_lo, ww_hi) {
+            let step_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            if !pages.is_empty() {
+                let _ = journal_record_and_read_marked(&pages, step_now, 0, 0, true, None);
+            }
+            drop(ww);
+            let need_mark = ALLOC_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&alo)
+                .is_some_and(|e| e.write_watch.is_none());
+            if need_mark
+                && let Some(entry) = ALLOC_CACHE
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&alo)
+                && entry.end == ahi
+            {
+                entry.write_watch = Some(true);
+            }
+            covered.push((g_first, g_last));
+        } else {
+            drop(ww);
+            let mut should_retry = false;
+            {
+                let mut cache = ALLOC_CACHE.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = cache.get_mut(&alo)
+                    && entry.end == ahi
+                {
+                    match entry.write_watch {
+                        None => entry.write_watch = Some(false),
+                        Some(true) => {
+                            cache.remove(&alo);
+                            should_retry = allow_retry;
+                        }
+                        Some(false) => {}
+                    }
+                }
+            }
+            if should_retry {
+                retry_spans.push((ww_lo, ww_hi));
+            }
+        }
+    }
+    if !retry_spans.is_empty() {
+        covered.extend(ask_runs_bytes(&retry_spans, false));
     }
     covered
 }
 
 /// Coalesces write-watch queries across a submission's `(_, start, end)`
-/// buffer spans into sorted intervals queried once up front (`VICTORY_ASK_ONCE=1`).
+/// buffer spans into sorted single-allocation intervals queried once up front (`VICTORY_ASK_ONCE=1`).
 pub(crate) fn ask_once(spans: &[(usize, usize, usize)]) {
     if !ask_once_enabled() {
         return;
     }
     ask_once_end();
-    let page_spans: Vec<(usize, usize)> = spans
+    let byte_spans: Vec<(usize, usize)> = spans
         .iter()
-        .filter(|&&(_, start, end)| {
-            start < end && !(known_view(start) && known_view(end.saturating_sub(1)))
-        })
-        .map(|&(_, start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter_map(|&(_, start, end)| (start < end).then_some((start, end)))
         .collect();
-    if page_spans.is_empty() {
+    if byte_spans.is_empty() {
         return;
     }
-    let mut covered = ask_runs(page_spans);
+    let mut covered = ask_runs_bytes(&byte_spans, true);
     if covered.is_empty() {
         return;
     }
@@ -691,7 +926,7 @@ pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
         spans
             .iter()
             .filter_map(|&(_, start, end)| {
-                if start >= end || (known_view(start) && known_view(end.saturating_sub(1))) {
+                if start >= end {
                     return None;
                 }
                 let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -699,14 +934,14 @@ pub(crate) fn ask_once_more(spans: &[(usize, usize, usize)]) {
                 if idx > 0 && ahead.ranges[idx - 1].1 >= last {
                     return None;
                 }
-                Some((first, last))
+                Some((start, end))
             })
             .collect()
     };
     if uncovered.is_empty() {
         return;
     }
-    let covered = ask_runs(uncovered);
+    let covered = ask_runs_bytes(&uncovered, true);
     if covered.is_empty() {
         return;
     }
@@ -758,6 +993,23 @@ pub(crate) fn ahead_covers(start: usize, end: usize) -> Option<u64> {
     let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
     let idx = ahead.ranges.partition_point(|&(a, _)| a <= first);
     (idx > 0 && ahead.ranges[idx - 1].1 >= last).then_some(ahead.asked)
+}
+
+/// Calls `f` with a monotonically advancing page-coverage predicate backed by a
+/// single `AHEAD.read()` lock (or an always-false predicate when [`ask_once`] is inactive).
+pub(crate) fn with_ahead_pages<R>(f: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> R) -> R {
+    if !AHEAD_ACTIVE.load(Ordering::Acquire) {
+        return f(&mut |_| false);
+    }
+    let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+    let ranges = ahead.ranges.as_slice();
+    let mut cur = 0usize;
+    f(&mut |p| {
+        while cur < ranges.len() && ranges[cur].1 <= p {
+            cur += 1;
+        }
+        cur < ranges.len() && ranges[cur].0 <= p && p < ranges[cur].1
+    })
 }
 
 /// If `[start, end)` is covered by the active [`ask_once`] window, returns
@@ -1398,6 +1650,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             open_here(&mut g, a, a + BLOCK);
         }
     }
+    clear_alloc_cache(at, at.saturating_add(len));
 }
 
 /// The runtime unmapped the views in `[at, at + len)`.
@@ -1405,6 +1658,7 @@ pub fn title_memory_view_gone(at: usize, len: usize) {
     if let Some(views) = VIEWS.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         views.forget(at, len);
     }
+    clear_alloc_cache(at, at.saturating_add(len));
 }
 
 fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
@@ -2335,6 +2589,44 @@ pub(crate) fn write_beside(at: usize, bytes: &[u8]) -> bool {
     write_through(at, bytes, |write| writer(at, bytes.len(), write))
 }
 
+/// Writes disjoint `(from, n)` sub-runs inside `merged` into title memory starting at
+/// `base` using a single persistent physical-page view map (`PAGE_WRITER`) and a single
+/// [`note_beside_write`] call across `[base + lo, base + hi)`, without touching any
+/// unchanged bytes between runs.
+pub(crate) fn write_beside_runs(base: usize, merged: &[u8], runs: &[(usize, usize)]) -> bool {
+    if runs.is_empty() {
+        return true;
+    }
+    let Some(writer) = PAGE_WRITER.get().filter(|_| copy_back_beside()) else {
+        return false;
+    };
+    let lo = runs[0].0;
+    let &(last_from, last_n) = runs.last().unwrap();
+    let hi = last_from + last_n;
+    if lo >= hi || hi > merged.len() {
+        return false;
+    }
+    let span_at = base + lo;
+    let span_len = hi - lo;
+    let mut total_bytes = 0u64;
+    let ok = writer(span_at, span_len, &mut |to| {
+        for &(from, n) in runs {
+            // SAFETY: `lo <= from <= from + n <= hi <= merged.len()`, and `to` points
+            // to `span_len == hi - lo` writable bytes for `[base + lo, base + hi)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(merged.as_ptr().add(from), to.add(from - lo), n);
+            }
+            total_bytes += n as u64;
+        }
+    });
+    if ok {
+        note_beside_write(span_at, span_len);
+        BESIDE_WRITES.fetch_add(1, Ordering::Relaxed);
+        BESIDE_BYTES.fetch_add(total_bytes, Ordering::Relaxed);
+    }
+    ok
+}
+
 /// [`write_beside`] through `writer`, which calls its argument with the
 /// writable persistent address for `bytes.len()` bytes, or returns false.
 fn write_through(
@@ -2406,6 +2698,7 @@ pub unsafe fn release_title_allocation(address: *mut std::ffi::c_void) -> bool {
     }
     clear_cached_unmapped(base, end);
     clear_cached_guardable(base / BLOCK, end.div_ceil(BLOCK));
+    clear_alloc_cache(base, end);
     remapped_notify(base, end);
     true
 }
@@ -2484,6 +2777,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
     clear_cached_unmapped(at, end);
     clear_cached_guardable(at / BLOCK, end.div_ceil(BLOCK));
+    clear_alloc_cache(at, end);
     remapped_notify(at, end);
 }
 
@@ -2495,6 +2789,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
         PUBLISHED.clear_range(first, last);
         clear_cached_unmapped(at, end);
         clear_cached_guardable(first, last);
+        clear_alloc_cache(at, end);
         if KNOWN_HOLES.load(Ordering::Relaxed) > 0 {
             let mut g = guards_mut();
             let holes: Vec<usize> = g.holes.range(first..last).copied().collect();

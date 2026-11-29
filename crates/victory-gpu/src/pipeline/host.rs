@@ -11,6 +11,7 @@ use std::sync::Arc;
 use victory_shader::emit::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE, WRITE_MARKS_SPACE,
 };
+#[cfg(test)]
 use victory_shader::{RootType, UsedResource};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;

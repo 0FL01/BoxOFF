@@ -291,7 +291,7 @@ pub(crate) struct State {
     /// first dynamic slot. A shader that reads less of one takes the same.
     large_tables: std::collections::HashMap<
         u64,
-        Vec<(Vec<[u32; 3]>, u32)>,
+        Vec<LargeTable>,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     /// Longest dynamic span requested for each table in this list.
@@ -319,6 +319,14 @@ pub(crate) struct State {
     host_vbs: ([D3D12_VERTEX_BUFFER_VIEW; 32], usize),
     /// Last index buffer bound on the host list.
     host_ib: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// Last primitive topology set on the host list (`0` when unset).
+    host_topology: u32,
+    /// Reusable per-draw vertex/index refresh staging buffer.
+    refreshes_buf: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Cached `(address, kind) -> (gpu, gpu_written)` root-view resolutions valid
+    /// while `root_views_epoch == (list.copy_epoch(), shadow::buffer_generation(), shadow::died())`.
+    root_views: crate::fx::Map<(u64, u8), (u64, bool)>,
+    root_views_epoch: (u64, u64, u64),
     /// Records clamped by the open batch clamp pass ([`batches`]).
     batch: Option<Batch>,
 }
@@ -524,6 +532,79 @@ struct FreshTable {
     ready: Few<usize, 16>,
 }
 
+struct LargeTable {
+    records: Vec<[u32; 3]>,
+    first: u32,
+    epoch: u64,
+    ready: Few<usize, 16>,
+}
+
+#[derive(Clone, Copy)]
+struct BoundTable<'a> {
+    table: u64,
+    n: u32,
+    half_hash: u64,
+    half_records: &'a [u32],
+    first: u32,
+    verified_len: u32,
+    records_len: u32,
+    fresh_key: Option<(u64, u32, u64, u64)>,
+    large_idx: Option<usize>,
+}
+
+struct BindStageCache<'a> {
+    capped: bool,
+    tables: [Option<BoundTable<'a>>; 8],
+    tables_len: usize,
+    ready_epoch: u64,
+    direct_done: [Option<(u64, ResourceType)>; 16],
+    direct_len: usize,
+}
+
+impl<'a> BindStageCache<'a> {
+    fn new(capped: bool, ready_epoch: u64) -> Self {
+        Self {
+            capped,
+            tables: [None; 8],
+            tables_len: 0,
+            ready_epoch,
+            direct_done: [None; 16],
+            direct_len: 0,
+        }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.ready_epoch != epoch {
+            self.ready_epoch = epoch;
+            self.direct_len = 0;
+        }
+    }
+
+    #[inline]
+    fn has_direct(&self, handle: u64, kind: ResourceType) -> bool {
+        self.direct_done[..self.direct_len]
+            .iter()
+            .any(|item| *item == Some((handle, kind)))
+    }
+
+    #[inline]
+    fn push_direct(&mut self, handle: u64, kind: ResourceType) {
+        if self.direct_len < self.direct_done.len() && !self.has_direct(handle, kind) {
+            self.direct_done[self.direct_len] = Some((handle, kind));
+            self.direct_len += 1;
+        }
+    }
+
+    #[inline]
+    fn push_table(&mut self, bt: BoundTable<'a>) {
+        if self.tables_len < self.tables.len() {
+            self.tables[self.tables_len] = Some(bt);
+            self.tables_len += 1;
+        }
+    }
+}
+
 fn ready_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_READY_ONCE").is_none_or(|v| v != "0"))
@@ -599,8 +680,51 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
         self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        for r in &mut self.graphics {
+            *r = Root::None;
+        }
+        for r in &mut self.compute {
+            *r = Root::None;
+        }
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.target_formats = Default::default();
+        self.depth_bounds = None;
+        self.topology = 0;
+        self.fixed.viewports.clear();
+        self.fixed.scissors.clear();
+        self.fixed.blend = None;
+        self.fixed.stencil = None;
+        self.fixed.views = None;
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_targets = None;
+        self.recording = 0;
+        self.fresh_tables.clear();
+        self.large_tables.clear();
+        self.longest_tables.clear();
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
+        self.null_uav = false;
+        self.rebinds = [0; 2];
+        self.host_const[0].clear();
+        self.host_const[1].clear();
+        self.bound_bindless = None;
+        self.host_root_views[0].clear();
+        self.host_root_views[1].clear();
+        self.host_vbs.1 = 0;
+        self.host_ib = None;
+        self.host_topology = 0;
+        self.refreshes_buf.clear();
+        self.root_views.clear();
+        self.root_views_epoch = (0, 0, 0);
+        self.batch = None;
+        self.hoist = None;
     }
 
     fn rebound(&mut self, what: usize, changed: bool) {
@@ -624,6 +748,10 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == host && self.host_topology != 0 {
+            return;
+        }
+        self.host_topology = host;
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -758,6 +886,7 @@ impl State {
         self.host_root_views[1].clear();
         self.host_vbs.1 = 0;
         self.host_ib = None;
+        self.host_topology = 0;
         self.host_targets = None;
         if self.topology != 0 {
             self.set_topology(list, self.topology);
@@ -786,6 +915,8 @@ impl State {
         self.fresh_tables.clear();
         self.large_tables.clear();
         self.longest_tables.clear();
+        self.root_views.clear();
+        self.root_views_epoch = (0, 0, 0);
         self.batch = None;
         self.host_state_lost(list);
     }
@@ -797,21 +928,36 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, items: &[D3D12_VIEWPORT]) {
-        self.fixed.viewports = items.to_vec();
+        if self.fixed.viewports.as_slice() == items {
+            return;
+        }
+        self.fixed.viewports.clear();
+        self.fixed.viewports.extend_from_slice(items);
         viewports(list, items);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        self.fixed.scissors = rects.to_vec();
+        if self.fixed.scissors.as_slice() == rects {
+            return;
+        }
+        self.fixed.scissors.clear();
+        self.fixed.scissors.extend_from_slice(rects);
         scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.fixed.blend = Some(factor.copied());
+        let next = factor.copied();
+        if self.fixed.blend == Some(next) {
+            return;
+        }
+        self.fixed.blend = Some(next);
         blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.fixed.stencil == Some(reference) {
+            return;
+        }
         self.fixed.stencil = Some(reference);
         stencil_ref(list, reference);
     }
@@ -1378,7 +1524,7 @@ impl State {
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
-        let mut refreshes = Vec::new();
+        self.refreshes_buf.clear();
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
@@ -1390,11 +1536,12 @@ impl State {
             let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
                 continue;
             };
+            let gpu = shadow.gpu(v.address);
             if let Some((address, len)) = shadow.refresh_params(v.address, u64::from(v.size)) {
-                refreshes.push((shadow.clone(), address, len));
+                self.refreshes_buf.push((shadow, address, len));
             }
             *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
+                BufferLocation: gpu,
                 SizeInBytes: v.size,
                 StrideInBytes: v.stride,
             };
@@ -1420,11 +1567,12 @@ impl State {
             let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
                 return no("no index buffer");
             };
+            let gpu = shadow.gpu(v.address);
             if let Some((address, len)) = shadow.refresh_params(v.address, u64::from(v.size)) {
-                refreshes.push((shadow.clone(), address, len));
+                self.refreshes_buf.push((shadow, address, len));
             }
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
+                BufferLocation: gpu,
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
@@ -1438,8 +1586,8 @@ impl State {
                 self.host_ib = Some(view);
             }
         }
-        if !refreshes.is_empty() {
-            list.defer_refreshes(&refreshes);
+        if !self.refreshes_buf.is_empty() {
+            list.defer_refreshes(&self.refreshes_buf);
         }
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
@@ -1547,28 +1695,38 @@ impl State {
         }
         if p.resource_heap
             && self.heaps[0] != 0
-            && let Some(host_heap) = crate::descriptor::heap(self.heaps[0] as This).host_arc()
+            && let Some(host_heap) = crate::descriptor::heap(self.heaps[0] as This).host()
         {
             host_heap.prepare_bindless_record(list);
-            let hptr = std::sync::Arc::as_ptr(&host_heap) as usize;
+            let hptr = std::ptr::from_ref(host_heap) as usize;
             let need_defer = match self.bound_bindless {
                 Some((prev_ptr, prev_writes)) => {
                     prev_ptr != hptr || (p.writes_memory && !prev_writes)
                 }
                 None => true,
             };
-            if need_defer {
-                list.defer_bindless(&host_heap, p.writes_memory);
+            if need_defer
+                && let Some(arc) = crate::descriptor::heap(self.heaps[0] as This).host_arc()
+            {
+                list.defer_bindless(&arc, p.writes_memory);
                 let prev_w = self
                     .bound_bindless
                     .is_some_and(|(prev_ptr, w)| prev_ptr == hptr && w);
                 self.bound_bindless = Some((hptr, prev_w || p.writes_memory));
             }
         }
+        let capped = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .any(|&h| crate::descriptor::heap(h as This).capped());
+        let mut bind_cache = BindStageCache::new(capped, list.table_epoch());
         let mut last_made = Few::default();
         for stage in &p.stages {
             let t = stage.translated();
-            let Some(made) = self.tables(list, &t.tables, compute, &p.stage_spans) else {
+            let Some(made) =
+                self.tables_cached(list, &t.tables, compute, &p.stage_spans, &mut bind_cache)
+            else {
                 let _ = no("a table not made");
                 return None;
             };
@@ -1660,7 +1818,7 @@ impl State {
                 (&stage.root_uavs, 2u8),
             ] {
                 for &(slot, param) in views {
-                    let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, kind, "a shader reads a root view the title did not set");
                         if kind <= 1 {
@@ -1674,7 +1832,7 @@ impl State {
                         return None;
                     };
                     let writes = kind == 2 && stage.written_root_uavs.contains(&slot);
-                    let Some(gpu) = root_view(list, *address, kind, writes) else {
+                    let Some(gpu) = self.resolve_root_view(list, address, kind, writes) else {
                         once!(
                             slot,
                             kind,
@@ -1682,7 +1840,7 @@ impl State {
                             "a shader reads a root view outside title buffers"
                         );
                         if kind <= 1 {
-                            note_null_root("no host copy holds its address", slot, Some(*address));
+                            note_null_root("no host copy holds its address", slot, Some(address));
                             if let Some(gpu) = null_root_view() {
                                 self.bind_root_view_cached(l, compute, kind, param, gpu);
                             }
@@ -1962,13 +2120,12 @@ impl State {
             return;
         }
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    list.flush_barriers();
+            && match list.list6.as_ref() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false, false));
-        #[cfg(feature = "diagnostics")]
-        crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("mesh {x}x{y}x{z}"), false, true));
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("mesh {x}x{y}x{z}"), false, true));
                     list.flush_barriers();
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, y, z) };
@@ -1986,7 +2143,7 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2021,6 +2178,50 @@ impl State {
         }
     }
 
+    #[inline]
+    fn sync_root_views_epoch(&mut self, list: &HostList) -> (u64, u64, u64) {
+        let epoch = (
+            list.copy_epoch(),
+            crate::shadow::buffer_generation(),
+            crate::shadow::died(),
+        );
+        if self.root_views_epoch != epoch {
+            self.root_views.clear();
+            self.root_views_epoch = epoch;
+        }
+        epoch
+    }
+
+    fn resolve_root_view(
+        &mut self,
+        list: &HostList,
+        address: u64,
+        kind: u8,
+        writes: bool,
+    ) -> Option<u64> {
+        let epoch = self.sync_root_views_epoch(list);
+        if let Some(&(gpu, gpu_written)) = self.root_views.get(&(address, kind))
+            && (!writes || gpu_written)
+        {
+            return Some(gpu);
+        }
+        let gpu = root_view(list, address, kind, writes)?;
+        let after = (
+            list.copy_epoch(),
+            crate::shadow::buffer_generation(),
+            crate::shadow::died(),
+        );
+        if after == epoch {
+            if self.root_views.len() >= 4096 {
+                self.root_views.clear();
+            }
+            let entry = self.root_views.entry((address, kind)).or_insert((gpu, false));
+            entry.0 = gpu;
+            entry.1 |= writes;
+        }
+        Some(gpu)
+    }
+
     /// Gives tables with shader resources or constants slots owned by the
     /// command list. Later title descriptor writes cannot change what a
     /// recorded draw samples. Constants also get 256-byte-aligned storage,
@@ -2029,6 +2230,7 @@ impl State {
     /// within a list. Returns the fresh tables' new byte offsets by root
     /// parameter, or `None` when the draw must be dropped (a constant table
     /// found no dynamic slots).
+    #[allow(dead_code)]
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
@@ -2036,15 +2238,28 @@ impl State {
         compute: bool,
         spans: &[(u8, u32, u32)],
     ) -> Option<Few<(u8, u32), 16>> {
-        let mut fresh = [0u64; 4];
-        let is_fresh = |mask: &[u64; 4], slot: u8| {
-            (mask[usize::from(slot / 64)] >> (slot % 64)) & 1 != 0
-        };
         let capped = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
             .any(|&h| crate::descriptor::heap(h as This).capped());
+        let mut cache = BindStageCache::new(capped, list.table_epoch());
+        self.tables_cached(list, plan, compute, spans, &mut cache)
+    }
+
+    fn tables_cached<'a>(
+        &mut self,
+        list: &HostList,
+        plan: &'a TablePlan,
+        compute: bool,
+        spans: &[(u8, u32, u32)],
+        bind_cache: &mut BindStageCache<'a>,
+    ) -> Option<Few<(u8, u32), 16>> {
+        let mut fresh = [0u64; 4];
+        let is_fresh = |mask: &[u64; 4], slot: u8| {
+            (mask[usize::from(slot / 64)] >> (slot % 64)) & 1 != 0
+        };
+        let capped = bind_cache.capped;
         for group in &plan.groups {
             let slot = group.slot;
             let mut mark = group.has_cbv || group.has_srv;
@@ -2081,7 +2296,24 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !is_fresh(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                let u = &group.entries[e];
+                if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
+                {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let ep = list.table_epoch();
+                    bind_cache.sync_epoch(ep);
+                    if bind_cache.has_direct(handle, u.kind) {
+                        continue;
+                    }
+                    self.table_entry(list, u, compute);
+                    let after_ep = list.table_epoch();
+                    bind_cache.sync_epoch(after_ep);
+                    if after_ep == ep {
+                        bind_cache.push_direct(handle, u.kind);
+                    }
+                } else {
+                    self.table_entry(list, u, compute);
+                }
             }
         }
         let mut made = Few::default();
@@ -2097,6 +2329,131 @@ impl State {
                 continue;
             };
             let entries = &group.entries;
+            let has_half = !group.half_records.is_empty();
+            let once = use_ready_once && !group.has_uav;
+            let max_needed_n = spans.iter().find(|s| s.0 == slot).map_or(
+                group.base_len,
+                |&(_, wf, all)| group.base_len.max(wf).max(all),
+            );
+            if max_needed_n > 0
+                && let Some(bt_pos) = bind_cache.tables[..bind_cache.tables_len]
+                    .iter()
+                    .position(|opt| {
+                        opt.is_some_and(|bt| {
+                            bt.table == table
+                                && max_needed_n <= bt.n
+                                && (bt.n >= LARGE || max_needed_n < LARGE)
+                                && bt.half_hash == group.half_hash
+                                && (bt.half_hash == 0
+                                    || bt.half_records == group.half_records.as_slice())
+                        })
+                    })
+            {
+                let bt = bind_cache.tables[bt_pos].unwrap();
+                let table_epoch = list.table_epoch();
+                if let Some(key) = bt.fresh_key {
+                    let hit_ready = once
+                        && self
+                            .fresh_tables
+                            .get(&key)
+                            .is_some_and(|known| known.epoch == table_epoch && known.ready.contains(&plan_id));
+                    if !hit_ready {
+                        for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                            let handle = table + u64::from(u.table_offset_dwords) * 4;
+                            let ep = list.table_epoch();
+                            bind_cache.sync_epoch(ep);
+                            if bind_cache.has_direct(handle, u.kind) {
+                                continue;
+                            }
+                            match crate::descriptor::view(handle) {
+                                Some(view) => readable(list, u, &view),
+                                None => self.null_uav |= u.kind == ResourceType::Uav,
+                            }
+                            let after_ep = list.table_epoch();
+                            bind_cache.sync_epoch(after_ep);
+                            if after_ep == ep {
+                                bind_cache.push_direct(handle, u.kind);
+                            }
+                        }
+                        if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                            let epoch = list.table_epoch();
+                            if known.epoch != epoch {
+                                known.epoch = epoch;
+                                known.ready.clear();
+                            }
+                            if known.ready.len() < 16 && !known.ready.contains(&plan_id) {
+                                known.ready.push(plan_id);
+                            }
+                        }
+                    }
+                    made.push((slot, bt.first * 32));
+                    continue;
+                } else if !has_half
+                    && let Some(idx) = bt.large_idx
+                    && group.used_len <= bt.records_len
+                {
+                    let needed = group.used_len as usize;
+                    let start_ver = (bt.verified_len as usize).min(needed);
+                    let tail_ok = self
+                        .large_tables
+                        .get(&table)
+                        .and_then(|v| v.get(idx))
+                        .is_some_and(|lt| {
+                            lt.records.len() >= needed
+                                && lt.records[start_ver..needed]
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(off, w)| *w == record(table, (start_ver + off) as u32))
+                        });
+                    if tail_ok {
+                        if let Some(slot_bt) = &mut bind_cache.tables[bt_pos] {
+                            slot_bt.verified_len = slot_bt.verified_len.max(group.used_len);
+                        }
+                        let hit_ready = once
+                            && self
+                                .large_tables
+                                .get(&table)
+                                .and_then(|v| v.get(idx))
+                                .is_some_and(|lt| {
+                                    lt.epoch == table_epoch && lt.ready.contains(&plan_id)
+                                });
+                        if !hit_ready {
+                            for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                                let ep = list.table_epoch();
+                                bind_cache.sync_epoch(ep);
+                                if bind_cache.has_direct(handle, u.kind) {
+                                    continue;
+                                }
+                                match crate::descriptor::view(handle) {
+                                    Some(view) => readable(list, u, &view),
+                                    None => self.null_uav |= u.kind == ResourceType::Uav,
+                                }
+                                let after_ep = list.table_epoch();
+                                bind_cache.sync_epoch(after_ep);
+                                if after_ep == ep {
+                                    bind_cache.push_direct(handle, u.kind);
+                                }
+                            }
+                            if once
+                                && let Some(lt) =
+                                    self.large_tables.get_mut(&table).and_then(|v| v.get_mut(idx))
+                            {
+                                let epoch = list.table_epoch();
+                                if lt.epoch != epoch {
+                                    lt.epoch = epoch;
+                                    lt.ready.clear();
+                                }
+                                if lt.ready.len() < 16 && !lt.ready.contains(&plan_id) {
+                                    lt.ready.push(plan_id);
+                                }
+                            }
+                        }
+                        made.push((slot, bt.first * 32));
+                        continue;
+                    }
+                }
+            }
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
@@ -2115,7 +2472,6 @@ impl State {
             if n == 0 {
                 continue;
             }
-            let has_half = !group.half_records.is_empty();
             let n = if n >= LARGE { self.longest(heap, table, n) } else { n };
             let last = table + u64::from(n - 1) * 32;
             if heap.index(last).is_none() {
@@ -2125,28 +2481,69 @@ impl State {
                 continue;
             }
             let needed = group.used_len as usize;
+            let table_epoch = list.table_epoch();
             if !has_half
                 && n >= LARGE
-                && let Some(first) = self.large_tables.get(&table).and_then(|made_list| {
-                    made_list
-                        .iter()
-                        .find(|(r, _)| {
-                            r.len() >= needed
-                                && r[..needed]
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(k, w)| *w == record(table, k as u32))
-                        })
-                        .map(|&(_, first)| first)
+                && let Some(idx) = self.large_tables.get(&table).and_then(|made_list| {
+                    made_list.iter().position(|lt| {
+                        lt.records.len() >= needed
+                            && lt.records[..needed]
+                                .iter()
+                                .enumerate()
+                                .all(|(k, w)| *w == record(table, k as u32))
+                    })
                 })
             {
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    match crate::descriptor::view(handle) {
-                        Some(view) => readable(list, u, &view),
-                        None => self.null_uav |= u.kind == ResourceType::Uav,
+                let (first, records_len, hit_ready) = {
+                    let lt = &self.large_tables.get(&table).unwrap()[idx];
+                    (
+                        lt.first,
+                        lt.records.len() as u32,
+                        once && lt.epoch == table_epoch && lt.ready.contains(&plan_id),
+                    )
+                };
+                if !hit_ready {
+                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        let ep = list.table_epoch();
+                        bind_cache.sync_epoch(ep);
+                        if bind_cache.has_direct(handle, u.kind) {
+                            continue;
+                        }
+                        match crate::descriptor::view(handle) {
+                            Some(view) => readable(list, u, &view),
+                            None => self.null_uav |= u.kind == ResourceType::Uav,
+                        }
+                        let after_ep = list.table_epoch();
+                        bind_cache.sync_epoch(after_ep);
+                        if after_ep == ep {
+                            bind_cache.push_direct(handle, u.kind);
+                        }
+                    }
+                    if once
+                        && let Some(lt) = self.large_tables.get_mut(&table).and_then(|v| v.get_mut(idx))
+                    {
+                        let epoch = list.table_epoch();
+                        if lt.epoch != epoch {
+                            lt.epoch = epoch;
+                            lt.ready.clear();
+                        }
+                        if lt.ready.len() < 16 && !lt.ready.contains(&plan_id) {
+                            lt.ready.push(plan_id);
+                        }
                     }
                 }
+                bind_cache.push_table(BoundTable {
+                    table,
+                    n,
+                    half_hash: 0,
+                    half_records: &[],
+                    first,
+                    verified_len: group.used_len,
+                    records_len,
+                    fresh_key: None,
+                    large_idx: Some(idx),
+                });
                 made.push((slot, first * 32));
                 continue;
             }
@@ -2157,31 +2554,48 @@ impl State {
                 }
                 (table, n, h.0, group.half_hash)
             };
-            let once = use_ready_once && !group.has_uav;
-            let table_epoch = list.table_epoch();
             if let Some(known) = self.fresh_tables.get(&key) {
                 let first = known.first;
-                if once && known.epoch == table_epoch && known.ready.contains(&plan_id) {
-                    made.push((slot, first * 32));
-                    continue;
-                }
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    match crate::descriptor::view(handle) {
-                        Some(view) => readable(list, u, &view),
-                        None => self.null_uav |= u.kind == ResourceType::Uav,
+                if !once || known.epoch != table_epoch || !known.ready.contains(&plan_id) {
+                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        let ep = list.table_epoch();
+                        bind_cache.sync_epoch(ep);
+                        if bind_cache.has_direct(handle, u.kind) {
+                            continue;
+                        }
+                        match crate::descriptor::view(handle) {
+                            Some(view) => readable(list, u, &view),
+                            None => self.null_uav |= u.kind == ResourceType::Uav,
+                        }
+                        let after_ep = list.table_epoch();
+                        bind_cache.sync_epoch(after_ep);
+                        if after_ep == ep {
+                            bind_cache.push_direct(handle, u.kind);
+                        }
+                    }
+                    if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                        let epoch = list.table_epoch();
+                        if known.epoch != epoch {
+                            known.epoch = epoch;
+                            known.ready.clear();
+                        }
+                        if known.ready.len() < 16 && !known.ready.contains(&plan_id) {
+                            known.ready.push(plan_id);
+                        }
                     }
                 }
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    let epoch = list.table_epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
-                        known.ready.clear();
-                    }
-                    if known.ready.len() < 16 && !known.ready.contains(&plan_id) {
-                        known.ready.push(plan_id);
-                    }
-                }
+                bind_cache.push_table(BoundTable {
+                    table,
+                    n,
+                    half_hash: group.half_hash,
+                    half_records: group.half_records.as_slice(),
+                    first,
+                    verified_len: n,
+                    records_len: n,
+                    fresh_key: Some(key),
+                    large_idx: None,
+                });
                 made.push((slot, first * 32));
                 continue;
             }
@@ -2204,13 +2618,30 @@ impl State {
                     ready: Few::default(),
                 },
             );
+            let mut created_large = None;
             if !has_half && n >= LARGE {
                 let records: Vec<[u32; 3]> = (0..n).map(|k| record(table, k)).collect();
-                self.large_tables
-                    .entry(table)
-                    .or_default()
-                    .push((records, first));
+                let list_vec = self.large_tables.entry(table).or_default();
+                let idx = list_vec.len();
+                list_vec.push(LargeTable {
+                    records,
+                    first,
+                    epoch: 0,
+                    ready: Few::default(),
+                });
+                created_large = Some(idx);
             }
+            bind_cache.push_table(BoundTable {
+                table,
+                n,
+                half_hash: group.half_hash,
+                half_records: group.half_records.as_slice(),
+                first,
+                verified_len: n,
+                records_len: n,
+                fresh_key: Some(key),
+                large_idx: created_large,
+            });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             if self.recording == 0 {
@@ -2300,6 +2731,19 @@ impl State {
                             host.make_null(index);
                         }
                     }
+                }
+            }
+            if once {
+                let done_epoch = list.table_epoch();
+                if let Some(known) = self.fresh_tables.get_mut(&key) {
+                    known.epoch = done_epoch;
+                    known.ready.push(plan_id);
+                }
+                if let Some(idx) = created_large
+                    && let Some(lt) = self.large_tables.get_mut(&table).and_then(|v| v.get_mut(idx))
+                {
+                    lt.epoch = done_epoch;
+                    lt.ready.push(plan_id);
                 }
             }
             made.push((slot, first * 32));
@@ -2392,11 +2836,10 @@ impl State {
             } else {
                 (vertices, first)
             };
-            list.flush_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false, false));
-        #[cfg(feature = "diagnostics")]
-        crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("draw {count}x{instances}"), false, true));
+            #[cfg(feature = "diagnostics")]
+            crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("draw {count}x{instances}"), false, true));
             list.flush_barriers();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -2496,11 +2939,10 @@ impl State {
         }
         let ran = !rects && self.prepare(list, true);
         if ran {
-            list.flush_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false, false));
-        #[cfg(feature = "diagnostics")]
-        crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("indexed {indices}x{instances}"), false, true));
+            #[cfg(feature = "diagnostics")]
+            crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("indexed {indices}x{instances}"), false, true));
             list.flush_barriers();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -2626,6 +3068,8 @@ impl State {
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.batch = None;
+        self.root_views.clear();
+        self.root_views_epoch = (0, 0, 0);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -3651,7 +4095,15 @@ mod table_stage_tests {
                 ready: Few::default(),
             },
         );
-        state.large_tables.insert(7, vec![(vec![[1, 2, 3]], 3)]);
+        state.large_tables.insert(
+            7,
+            vec![LargeTable {
+                records: vec![[1, 2, 3]],
+                first: 3,
+                epoch: 0,
+                ready: Few::default(),
+            }],
+        );
         state.longest_tables.insert(7, 64);
 
         state.host_state_lost(&list);
