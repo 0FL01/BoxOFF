@@ -7,6 +7,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod large;
+
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -766,6 +768,20 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// Whether a submission is still to be waited for and finished.
 pub(crate) fn has_in_flight() -> bool {
     matches!(HOST.get(), Some(Some(h)) if h.has_in_flight())
+}
+
+pub(crate) fn large_buffer_stats() -> ([u64; 2], [u64; 2], u64) {
+    large::stats()
+}
+
+/// Observability only: never wait behind a submitting thread to log memory.
+pub(crate) fn resource_backlog() -> Option<(u64, u64, usize, usize)> {
+    let flights = match HOST.get() {
+        Some(Some(h)) => h.in_flight.try_lock().ok()?.len(),
+        _ => 0,
+    };
+    let retired = RETIRED.try_lock().ok()?.len();
+    Some((STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire), flights, retired))
 }
 
 pub(crate) fn wait_in_flight_if_ready() {
@@ -1817,6 +1833,8 @@ struct Deferred {
     /// Recorded texture readbacks landed back into title memory after execution.
     texture_backs: Vec<crate::texback::Back>,
     uploads: Vec<ID3D12Resource>,
+    /// Oversized mappings, returned to their bounded size-class pool at reset.
+    large: large::Held,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -1869,6 +1887,7 @@ impl Deferred {
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.uploads.clear();
+        self.large.reset();
         self.kept.clear();
         self.bound.clear();
         self.kept_ptrs.clear();
@@ -5590,6 +5609,9 @@ impl HostList {
         let host = host()?;
         let len = len.max(1).checked_next_multiple_of(512)?;
         if len > READBACK_CHUNK {
+            if let Some((buffer, _, data)) = self.deferred().large.get(host, large::Kind::Readback, len) {
+                return Some((buffer, 0, data.cast_const()));
+            }
             let (buffer, data) = host.readback_buffer(len)?;
             name(&buffer, || format!("list readback {len:#x}"));
             self.deferred().uploads.push(buffer.clone());
@@ -5623,6 +5645,10 @@ impl HostList {
         len: u64,
         f: impl FnOnce(&ID3D12Resource, u64, u64, *mut u8) -> R,
     ) -> Option<R> {
+        let pooled = self.deferred().large.get(host, large::Kind::Upload, len);
+        if let Some((buffer, gpu, data)) = pooled {
+            return Some(f(&buffer, 0, gpu, data));
+        }
         let (buffer, data) = host.upload_buffer_host(len)?;
         name(&buffer, || format!("list scratch {len:#x}"));
         // SAFETY: a live buffer.

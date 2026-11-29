@@ -33,6 +33,10 @@ pub(crate) fn sub(counter: &AtomicU64, bytes: u64) {
 /// shared, unordered access; heaps of textures and of copies' tiles; and
 /// command lists alive.
 pub(crate) static BUFFERS: [[AtomicU64; 2]; 6] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 6];
+/// Cumulative allocations/releases, distinct from live counts (which can stay
+/// flat while buffers churn every frame).
+pub(crate) static BUFFER_MADE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static BUFFER_FREED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) static LISTS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts `resource` (`bytes`) as one of `kind` until it is destroyed.
@@ -69,6 +73,7 @@ pub(crate) fn track(
             let guard = unsafe { Box::from_raw(this.cast::<Guard>()) };
             sub(&BUFFERS[guard.kind][0], guard.bytes);
             sub(&BUFFERS[guard.kind][1], 1);
+            add(&BUFFER_FREED[guard.kind], 1);
         }
         left as u32
     }
@@ -93,6 +98,7 @@ pub(crate) fn track(
     }));
     add(&BUFFERS[kind][0], bytes);
     add(&BUFFERS[kind][1], 1);
+    add(&BUFFER_MADE[kind], 1);
     // SAFETY: a live resource and an object with the layout of an IUnknown,
     // whose first reference is dropped after.
     unsafe {
@@ -127,6 +133,13 @@ pub fn report() -> String {
     {
         use std::fmt::Write;
         let (vram_tiles, demoted, promoted) = crate::shadow::vram_tile_stats();
+        let made: [u64; 6] = std::array::from_fn(|i| BUFFER_MADE[i].load(Relaxed));
+        let freed: [u64; 6] = std::array::from_fn(|i| BUFFER_FREED[i].load(Relaxed));
+        let (large_made, large_reused, large_free) = crate::host::large_buffer_stats();
+        let _ = write!(line, ", buffer churn made {made:?} freed {freed:?}, oversized made {large_made:?} reused {large_reused:?} free {} MiB", mib(large_free));
+        if let Some((started, finished, flights, retired)) = crate::host::resource_backlog() {
+            let _ = write!(line, ", submissions {finished}/{started} complete, flights {flights}, retired {retired}");
+        }
         let _ = write!(
             line,
             ", texture staging {} MiB, snapshots {} MiB, vram tiles {} MiB (demoted {}, promoted {})",
