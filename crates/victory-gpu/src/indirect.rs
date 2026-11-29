@@ -885,14 +885,33 @@ pub(crate) fn record_gathers(
     let (Some(c), Ok(l2)) = (clamp(), l.cast::<ID3D12GraphicsCommandList2>()) else {
         return false;
     };
+    let active: Vec<&GatherSet> = sets.iter().filter(|s| s.records() > 0).collect();
+    if active.is_empty() {
+        return true;
+    }
     // SAFETY: a live buffer.
     let at = unsafe { budget.GetGPUVirtualAddress() };
+    if !at.is_multiple_of(4) {
+        return false;
+    }
     let zeros = [0u64, 4, 8].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
         Dest: at + offset,
         Value: 0,
     });
-    // SAFETY: an open list; the budget buffer is the list's own and common
-    // between its runs.
+    let mut pre_barriers = Vec::with_capacity(active.len() + 1);
+    pre_barriers.push(transition(
+        budget,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ));
+    for set in &active {
+        pre_barriers.push(transition(
+            &set.scratch,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ));
+    }
+    // SAFETY: an open prelude list; `budget` and each `set.scratch` belong to this list.
     unsafe {
         l.ResourceBarrier(&[transition(
             budget,
@@ -900,31 +919,55 @@ pub(crate) fn record_gathers(
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
         l2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-        l.ResourceBarrier(&[transition(
-            budget,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
+        l.ResourceBarrier(&pre_barriers);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRootUnorderedAccessView(4, at);
     }
     let mut all = true;
-    for set in sets.iter().filter(|s| s.records() > 0) {
-        all &= record_gather_as(
-            c,
-            l,
-            (&set.scratch, D3D12_RESOURCE_STATE_COMMON),
-            at,
-            &set.src,
-            set.table_gpu,
-            (set.kind, set.stride, set.records()),
-        );
+    let mut post_barriers = Vec::with_capacity(active.len() + 1);
+    for set in &active {
+        let records = set.records();
+        if validate_layout((set.kind, set.stride, records), 0, None).is_none()
+            || !set.table_gpu.is_multiple_of(4)
+        {
+            all = false;
+            continue;
+        }
+        // SAFETY: live buffers.
+        let (src_gpu, dst_gpu) = unsafe {
+            (
+                set.src.GetGPUVirtualAddress(),
+                set.scratch.GetGPUVirtualAddress(),
+            )
+        };
+        if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+            all = false;
+            continue;
+        }
+        let constants = [set.kind, set.stride, records, 0u32, 4u32, 0u32];
+        // SAFETY: compute root signature, PSO, and slot 4 bound above; independent scratch buffers.
+        unsafe {
+            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src_gpu);
+            l.SetComputeRootShaderResourceView(2, set.table_gpu);
+            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.Dispatch(records.div_ceil(64), 1, 1);
+        }
+        post_barriers.push(transition(
+            &set.scratch,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        ));
     }
+    post_barriers.push(transition(
+        budget,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    ));
     // SAFETY: as above.
     unsafe {
-        l.ResourceBarrier(&[transition(
-            budget,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COMMON,
-        )]);
+        l.ResourceBarrier(&post_barriers);
     }
     all
 }

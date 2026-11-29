@@ -4479,6 +4479,10 @@ impl HostList {
         run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
     }
 
+    pub(crate) fn gather_stop_prelude(&self) {
+        self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+
     fn gather_run_slot(
         &self,
         src: &ID3D12Resource,

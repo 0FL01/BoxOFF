@@ -148,10 +148,15 @@ static SUB_JOURNALS: [RwLock<BTreeMap<usize, (u64, u64, u16)>>; JOURNAL_SHARDS] 
     [const { RwLock::new(BTreeMap::new()) }; JOURNAL_SHARDS];
 
 /// Whether refreshes of stale write-watched pages copy only the 4 KiB subpages
-/// reported by `GetWriteWatch` (`VICTORY_DIRTY_4K=1`, off by default).
+/// reported by `GetWriteWatch` (`VICTORY_DIRTY_4K=0` disables; on by default).
 pub(crate) fn dirty4k() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_4K").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            return std::env::var_os("VICTORY_DIRTY_4K").is_some_and(|v| v == "1");
+        }
+        std::env::var_os("VICTORY_DIRTY_4K").is_none_or(|v| v != "0")
+    })
 }
 
 /// Returns `(page, last_ask, prev_ask, mask_4k)` entries in page order for

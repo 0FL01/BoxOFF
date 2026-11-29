@@ -695,12 +695,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }) {
             host.push(UAV_BARRIER);
         }
-        if count > 0 {
-            list.dispatch_runs_close();
-            with_state(this, |_, state| state.synced());
-        }
         let mut host = coalesce_barriers(host);
-        if host.iter().any(|b| b.kind == 2) {
+        let has_uav = host.iter().any(|b| b.kind == 2);
+        if has_uav {
+            list.dispatch_runs_close();
+            list.gather_close();
+            with_state(this, |_, state| state.synced());
             if elide && !list.take_uav_dirty() {
                 host.retain(|b| b.kind != 2);
                 UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1806,6 +1806,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.dispatch_runs_close();
+        list.gather_close();
         with_state(this, |_, state| state.synced());
     }
     #[cfg(not(windows))]
@@ -2259,14 +2260,95 @@ fn note_wait(this: This, address: u64, comparison: u32, reference: u64, bytes: u
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+#[cfg(windows)]
+fn enhanced_groups_need_uav(count: u32, groups: *const u8) -> (bool, bool) {
+    if groups.is_null() {
+        return (true, true);
+    }
+    // D3D12_BARRIER_ACCESS_UNORDERED_ACCESS (0x10)
+    // | D3D12_BARRIER_ACCESS_STREAM_OUTPUT (0x100)
+    // | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE (0x8000)
+    const ACCESS_UAV_MASK: u32 = 0x10 | 0x100 | 0x8000;
+    let mut needs_uav = false;
+    let mut closes_runs = false;
+    for g in 0..count as usize {
+        // SAFETY: title passes `count` 16-byte `D3D12_BARRIER_GROUP` entries.
+        let (ty, num, ptr) = unsafe {
+            let base = groups.add(g * 16);
+            let ty = base.cast::<u32>().read_unaligned();
+            let num = base.add(4).cast::<u32>().read_unaligned();
+            let ptr = base.add(8).cast::<*const u8>().read_unaligned();
+            (ty, num, ptr)
+        };
+        if num == 0 {
+            continue;
+        }
+        if ptr.is_null() {
+            return (true, true);
+        }
+        match ty {
+            0 => {
+                for i in 0..num as usize {
+                    // SAFETY: `num` 16-byte `D3D12_GLOBAL_BARRIER` entries; `AccessBefore` at +8.
+                    let access_before =
+                        unsafe { ptr.add(i * 16 + 8).cast::<u32>().read_unaligned() };
+                    if access_before == 0 || (access_before & ACCESS_UAV_MASK) != 0 {
+                        needs_uav = true;
+                        closes_runs = true;
+                        break;
+                    }
+                }
+            }
+            1 => {
+                if num == 1 {
+                    // SAFETY: single `D3D12_TEXTURE_BARRIER` entry; `AccessBefore` at +8.
+                    let access_before = unsafe { ptr.add(8).cast::<u32>().read_unaligned() };
+                    if access_before == 0 || (access_before & ACCESS_UAV_MASK) != 0 {
+                        needs_uav = true;
+                    }
+                } else {
+                    needs_uav = true;
+                }
+            }
+            2 => {
+                for i in 0..num as usize {
+                    // SAFETY: `num` 40-byte `D3D12_BUFFER_BARRIER` entries; `AccessBefore` at +8.
+                    let access_before =
+                        unsafe { ptr.add(i * 40 + 8).cast::<u32>().read_unaligned() };
+                    if access_before == 0 || (access_before & ACCESS_UAV_MASK) != 0 {
+                        needs_uav = true;
+                        closes_runs = true;
+                        break;
+                    }
+                }
+            }
+            _ => return (true, true),
+        }
+    }
+    (needs_uav, closes_runs)
+}
+
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
-        list.dispatch_runs_close();
-        with_state(this, |_, state| state.synced());
-        if !uav_elide() || list.take_uav_dirty() {
+        let elide = uav_elide();
+        let (needs_uav, closes_runs) = if elide {
+            enhanced_groups_need_uav(count, groups)
+        } else {
+            (true, true)
+        };
+        if closes_runs {
+            list.dispatch_runs_close();
+            list.gather_close();
+            with_state(this, |_, state| state.synced());
+        }
+        if !needs_uav {
+            UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if !elide || list.take_uav_dirty() {
             UAV_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             // SAFETY: the same layout; no resource named.
@@ -2279,7 +2361,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

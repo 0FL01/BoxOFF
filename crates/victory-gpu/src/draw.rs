@@ -1648,7 +1648,8 @@ impl State {
     /// a draw with them can modify indirect arguments for subsequent draws,
     /// closing list-prelude indirect gathering (`crate::indirect::gather`).
     fn may_store(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.writes_memory)
+        crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
+            .is_none_or(|p| p.writes_memory)
     }
 
     /// Runs a dispatch on the host.
@@ -1755,9 +1756,6 @@ impl State {
             .and_then(|s| s.shader.ambient)
             .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role, &made));
         let twin_ran = crate::twin::resolve(list);
-        if twin_ran {
-            list.mark_uav_dirty();
-        }
         if twin_ran | lit {
             self.host_state_lost(list);
         }
@@ -2316,7 +2314,10 @@ impl State {
             };
             list.count_work();
             list.dispatch_runs_close();
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(
+                list,
+                crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats),
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -2416,7 +2417,10 @@ impl State {
             };
             list.count_work();
             list.dispatch_runs_close();
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(
+                list,
+                crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats),
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -2520,8 +2524,8 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.writes_memory) {
             list.mark_uav_dirty();
-            list.gather_close();
-            self.batch = None;
+            list.gather_stop_prelude();
+            self.buffers_written();
         }
     }
 
@@ -2960,9 +2964,6 @@ impl State {
                 if has_twin || miss_role.is_some() {
                     unsettle_indirect(list);
                     let twin_ran = has_twin && crate::twin::resolve(list);
-                    if twin_ran {
-                        list.mark_uav_dirty();
-                    }
                     let lit = miss_role
                         .is_some_and(|role| self.ambient(list, p, role, &compute_made));
                     if twin_ran || lit {

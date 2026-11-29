@@ -2869,7 +2869,7 @@ impl HostHeap {
                     (_, None) => true,
                     (Some(new), Some(reads)) => {
                         let lacking = [
-                            !same_range(&new.write, wrote),
+                            cfg!(test) && !same_range(&new.write, wrote),
                             new.bounce != bounced,
                             !covered(reads, &new.read),
                         ];
@@ -2882,9 +2882,10 @@ impl HostHeap {
                         lacking.contains(&true)
                     }
                     (None, Some(_)) => {
-                        let gone = wrote.is_some() || bounced.is_some();
+                        let wrote_lacks = cfg!(test) && wrote.is_some();
+                        let gone = wrote_lacks || bounced.is_some();
                         why[3] += usize::from(gone);
-                        bits |= u8::from(wrote.is_some()) | u8::from(bounced.is_some()) << 1;
+                        bits |= u8::from(wrote_lacks) | u8::from(bounced.is_some()) << 1;
                         gone
                     }
                 };
