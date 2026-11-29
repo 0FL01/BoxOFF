@@ -126,14 +126,15 @@ pub fn report() -> String {
     #[cfg(windows)]
     {
         use std::fmt::Write;
-        let (vram_tiles, demoted) = crate::shadow::vram_tile_stats();
+        let (vram_tiles, demoted, promoted) = crate::shadow::vram_tile_stats();
         let _ = write!(
             line,
-            ", texture staging {} MiB, snapshots {} MiB, vram tiles {} MiB (demoted {})",
+            ", texture staging {} MiB, snapshots {} MiB, vram tiles {} MiB (demoted {}, promoted {})",
             mib(crate::texture::staged_bytes()),
             mib(crate::shadow::pool_bytes()),
             mib(vram_tiles),
             demoted,
+            promoted,
         );
         if let Some([local, system]) = crate::host::video_memory() {
             let _ = write!(

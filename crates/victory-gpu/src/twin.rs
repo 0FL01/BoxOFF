@@ -55,13 +55,72 @@ pub(crate) struct Twin {
     height: u32,
     /// Static descriptor pair index in [`Copier::views`]; returned on drop.
     slot: u32,
+    /// Cached 2-SRV dynamic slot pair in the active title [`HostHeap`], avoiding `SetDescriptorHeaps`.
+    heap_slot: std::sync::Mutex<Option<(std::sync::Weak<crate::descriptor::host::HostHeap>, u32)>>,
 }
 
 impl Drop for Twin {
     fn drop(&mut self) {
+        if let Some((weak, slot)) = self
+            .heap_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && let Some(hh) = weak.upgrade()
+        {
+            hh.release(slot, 2);
+        }
         if let Some(c) = COPIER.get().and_then(Option::as_ref) {
             c.free_slot(self.slot);
         }
+    }
+}
+
+impl Twin {
+    fn ensure_heap_srvs(
+        &self,
+        host: &Host,
+        hh: &std::sync::Arc<crate::descriptor::host::HostHeap>,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let mut cached = self.heap_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((weak, slot)) = cached.as_ref()
+            && std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(hh))
+        {
+            return Some(hh.gpu_handle(*slot));
+        }
+        if let Some((old_weak, old_slot)) = cached.take()
+            && let Some(old_hh) = old_weak.upgrade()
+        {
+            old_hh.release(old_slot, 2);
+        }
+        let slot = hh.dynamic(2)?;
+        // SAFETY: `slot` and `slot + 1` are newly reserved shader-visible SRV slots; `depth` and `stencil` are live.
+        unsafe {
+            for (i, (plane_res, format)) in [
+                (Some(&self.depth), self.depth_format),
+                (self.stencil.as_ref(), DXGI_FORMAT_R8_UINT),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = hh.shader_cpu_handle(slot + i as u32);
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                host.device
+                    .CreateShaderResourceView(plane_res, Some(&desc), at);
+            }
+        }
+        *cached = Some((std::sync::Arc::downgrade(hh), slot));
+        Some(hh.gpu_handle(slot))
     }
 }
 
@@ -182,6 +241,7 @@ pub(crate) fn make(texture: &ID3D12Resource) -> Option<Twin> {
         width: d.Width as u32,
         height: d.Height,
         slot,
+        heap_slot: std::sync::Mutex::new(None),
     };
     tracing::info!(
         width = twin.width,
@@ -285,17 +345,32 @@ pub(crate) fn note(resource: This, words: Option<&[u32; 10]>) {
     });
 }
 
-/// Whether any depth-stencil twin was written since the last [`resolve`].
+pub(crate) const PLANE_DEPTH: u8 = 1 << 0;
+pub(crate) const PLANE_STENCIL: u8 = 1 << 1;
+
+pub(crate) struct DirtyTwin {
+    resource_addr: usize,
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    planes: u8,
+}
+
+fn plane_mask(p: Plane) -> u8 {
+    match p {
+        Plane::Depth => PLANE_DEPTH,
+        Plane::Stencil => PLANE_STENCIL,
+    }
+}
+
+/// Whether any depth-stencil twin was written during the current dispatch bind.
 pub(crate) fn any_written() -> bool {
     WRITTEN_THREADS.load(Ordering::Relaxed) != 0 && WRITTEN.with(|w| !w.borrow().is_empty())
 }
 
-/// After a dispatch: copies the twins it wrote into their depth textures.
-/// True if anything was recorded (the list's pipeline, root signatures,
-/// heaps, targets, viewports and scissors then need setting again).
-pub(crate) fn resolve(list: &HostList) -> bool {
+/// Commits dispatch-staged `WRITTEN` twin planes into `list`'s deferred dirty set
+/// and bumps `list`'s table/target epochs so cached DSV/SRV checks re-evaluate.
+pub(crate) fn commit(list: &HostList) {
     if WRITTEN_THREADS.load(Ordering::Relaxed) == 0 {
-        return false;
+        return;
     }
     let mut stack = [(0usize, Plane::Depth); 16];
     let mut overflow = Vec::new();
@@ -319,18 +394,190 @@ pub(crate) fn resolve(list: &HostList) -> bool {
         &stack[..count]
     };
     if written.is_empty() {
+        return;
+    }
+    let mut added = false;
+    {
+        let mut dirty = list.dirty_twins().lock().unwrap_or_else(|e| e.into_inner());
+        for &(res_addr, plane) in written {
+            let resource = res_addr as This;
+            let Some(copy) = crate::resource::host_copy(resource) else {
+                continue;
+            };
+            if copy.twin.get().and_then(Option::as_ref).is_none() {
+                continue;
+            }
+            let mask = plane_mask(plane);
+            let key = std::sync::Arc::as_ptr(&copy) as usize;
+            if let Some(e) = dirty
+                .iter_mut()
+                .find(|e| std::sync::Arc::as_ptr(&e.copy) as usize == key)
+            {
+                e.planes |= mask;
+                e.resource_addr = res_addr;
+            } else {
+                dirty.push(DirtyTwin {
+                    resource_addr: res_addr,
+                    copy,
+                    planes: mask,
+                });
+            }
+            added = true;
+        }
+        list.set_has_dirty_twins(!dirty.is_empty());
+    }
+    if added {
+        list.changed_table_state();
+    }
+}
+
+fn find_key(resource: This) -> Option<usize> {
+    crate::resource::host_copy(resource).map(|c| std::sync::Arc::as_ptr(&c) as usize)
+}
+
+fn take_matching(list: &HostList, resource: This) -> Option<DirtyTwin> {
+    if !list.has_dirty_twins() {
+        return None;
+    }
+    let key = find_key(resource);
+    let res_addr = resource as usize;
+    let mut dirty = list.dirty_twins().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = dirty.iter().position(|e| {
+        key.map_or_else(
+            || e.resource_addr == res_addr,
+            |k| std::sync::Arc::as_ptr(&e.copy) as usize == k,
+        )
+    })?;
+    let entry = dirty.swap_remove(pos);
+    list.set_has_dirty_twins(!dirty.is_empty());
+    Some(entry)
+}
+
+/// Resolves any dirty twin planes of `resource` on `list`.
+pub(crate) fn resolve_resource(
+    list: &HostList,
+    resource: This,
+    active_heap: Option<&std::sync::Arc<crate::descriptor::host::HostHeap>>,
+) -> bool {
+    let Some(entry) = take_matching(list, resource) else {
+        return false;
+    };
+    copy_entry(list, &entry, active_heap)
+}
+
+/// Masks out `cleared_planes` on `ClearDepthStencilView` (whole mip 0 slice 0)
+/// and resolves only remaining dirty planes, skipping `copy_entry` when 0 remain.
+pub(crate) fn resolve_for_clear(
+    list: &HostList,
+    resource: This,
+    cleared_planes: u8,
+    active_heap: Option<&std::sync::Arc<crate::descriptor::host::HostHeap>>,
+) -> bool {
+    if !list.has_dirty_twins() {
         return false;
     }
-    let mut recorded = false;
-    for (idx, &(resource, _)) in written.iter().enumerate() {
-        if written[..idx].iter().any(|&(r, _)| r == resource) {
-            continue;
+    let key = find_key(resource);
+    let res_addr = resource as usize;
+    let remaining = {
+        let mut dirty = list.dirty_twins().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = dirty.iter().position(|e| {
+            key.map_or_else(
+                || e.resource_addr == res_addr,
+                |k| std::sync::Arc::as_ptr(&e.copy) as usize == k,
+            )
+        }) else {
+            return false;
+        };
+        dirty[pos].planes &= !cleared_planes;
+        let rem = dirty[pos].planes;
+        let entry = dirty.swap_remove(pos);
+        list.set_has_dirty_twins(!dirty.is_empty());
+        if rem == 0 {
+            return false;
         }
-        let depth = written.iter().any(|&e| e == (resource, Plane::Depth));
-        let stencil = written.iter().any(|&e| e == (resource, Plane::Stencil));
-        recorded |= copy(list, resource as This, depth, stencil);
+        DirtyTwin {
+            planes: rem,
+            ..entry
+        }
+    };
+    copy_entry(list, &remaining, active_heap)
+}
+
+/// Drops `resource`'s dirty twin planes without copying when wholly overwritten.
+pub(crate) fn discard_resource(list: &HostList, resource: This) {
+    let _ = take_matching(list, resource);
+}
+
+/// Flushes all remaining dirty twins on `list` using `active_heap` if bound.
+pub(crate) fn resolve_all_with_heap(
+    list: &HostList,
+    active_heap: Option<&std::sync::Arc<crate::descriptor::host::HostHeap>>,
+) -> bool {
+    if !list.has_dirty_twins() {
+        return false;
+    }
+    let entries = {
+        let mut dirty = list.dirty_twins().lock().unwrap_or_else(|e| e.into_inner());
+        list.set_has_dirty_twins(false);
+        std::mem::take(&mut *dirty)
+    };
+    let mut recorded = false;
+    for entry in &entries {
+        recorded |= copy_entry(list, entry, active_heap);
     }
     recorded
+}
+
+/// Flushes all remaining dirty twins at `HostList::close`.
+pub(crate) fn resolve_all(list: &HostList) -> bool {
+    resolve_all_with_heap(list, None)
+}
+
+/// Appends per-resource UAV barrier pointers for any active dirty twin planes of `resource`.
+pub(crate) fn push_uav_barriers(
+    list: &HostList,
+    resource: This,
+    mut push: impl FnMut(This) -> bool,
+) -> bool {
+    use windows::core::Interface;
+    if !list.has_dirty_twins() || resource.is_null() {
+        return true;
+    }
+    let key = find_key(resource);
+    let res_addr = resource as usize;
+    let found = {
+        let dirty = list.dirty_twins().lock().unwrap_or_else(|e| e.into_inner());
+        dirty
+            .iter()
+            .find(|e| {
+                key.map_or_else(
+                    || e.resource_addr == res_addr,
+                    |k| std::sync::Arc::as_ptr(&e.copy) as usize == k,
+                )
+            })
+            .map(|e| (e.copy.clone(), e.planes))
+    };
+    let Some((copy, planes)) = found else {
+        return true;
+    };
+    let Some(twin) = copy.twin.get().and_then(Option::as_ref) else {
+        return true;
+    };
+    if (planes & PLANE_DEPTH) != 0 {
+        list.keep(&twin.depth);
+        if !push(twin.depth.as_raw().cast_const().cast()) {
+            return false;
+        }
+    }
+    if (planes & PLANE_STENCIL) != 0
+        && let Some(s) = &twin.stencil
+    {
+        list.keep(s);
+        if !push(s.as_raw().cast_const().cast()) {
+            return false;
+        }
+    }
+    true
 }
 
 const SOURCE: &str = r#"
@@ -628,18 +875,26 @@ fn copier(host: &Host) -> Option<&'static Copier> {
         .as_ref()
 }
 
-/// Records the copy of `resource`'s twins (the planes asked) into it.
-fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
-    let (Some(host), Some(texture)) = (crate::host::host(), crate::resource::host_resource(resource)) else {
+/// Records the copy of `entry`'s dirty twin planes into its depth texture.
+fn copy_entry(
+    list: &HostList,
+    entry: &DirtyTwin,
+    active_heap: Option<&std::sync::Arc<crate::descriptor::host::HostHeap>>,
+) -> bool {
+    let Some(host) = crate::host::host() else {
         return false;
     };
-    let Some(twin) = crate::resource::depth_twin(resource) else {
+    let Some(twin) = entry.copy.twin.get().and_then(Option::as_ref) else {
         return false;
     };
     let Some(c) = copier(host) else {
         return false;
     };
-    let stencil = stencil && c.stencil_ref && twin.stencil.is_some();
+    let depth = (entry.planes & PLANE_DEPTH) != 0;
+    let stencil = (entry.planes & PLANE_STENCIL) != 0 && c.stencil_ref && twin.stencil.is_some();
+    if !depth && !stencil {
+        return false;
+    }
     let owned_pso;
     let pso: &ID3D12PipelineState =
         if let Some(fast) = c.pipeline(host, twin.dsv_format, depth, stencil) {
@@ -650,13 +905,18 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
         } else {
             return false;
         };
+    let texture = &entry.copy.texture;
+    let resource = entry.resource_addr as This;
     let l = &list.list;
     const DEPTH_WRITE: u32 = 0x10;
+    list.flush_indirect();
     list.flush_barriers();
-    crate::resource::note_written(resource, DEPTH_WRITE);
+    if crate::resource::host_copy(resource).is_some_and(|cur| std::sync::Arc::ptr_eq(&cur, &entry.copy)) {
+        crate::resource::note_written(resource, DEPTH_WRITE);
+    }
     let mut pre = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 3];
     let mut pre_len = 0usize;
-    if let Some((dsv_tex, before, after)) = list.transition(resource, DEPTH_WRITE) {
+    if let Some((dsv_tex, before, after)) = list.transition_copy(&entry.copy, DEPTH_WRITE) {
         pre[pre_len].write(crate::host::transition(
             dsv_tex,
             D3D12_RESOURCE_STATES(before as i32),
@@ -686,11 +946,23 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
     if stencil && let Some(s) = &twin.stencil {
         push_plane(s);
     }
-    let first = 2 * twin.slot;
+    let (table_gpu, switched_heap) = if let Some(hh) = active_heap
+        && let Some(gpu_handle) = twin.ensure_heap_srvs(host, hh)
+    {
+        list.keep(&hh.heap);
+        (gpu_handle, false)
+    } else {
+        let first = 2 * twin.slot;
+        (
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: c.gpu_start.ptr + u64::from(first) * u64::from(c.step),
+            },
+            true,
+        )
+    };
     // SAFETY: an open list; live textures; `pre[..pre_len]` and `post[..post_len]`
-    // are initialized above; `twin`'s SRVs were created at `first` in `c.views`.
+    // are initialized above; `table_gpu` points to 2 live SRVs in the bound heap.
     unsafe {
-        let gpu = c.gpu_start;
         if pre_len > 0 {
             l.ResourceBarrier(std::slice::from_raw_parts(pre.as_ptr().cast(), pre_len));
         }
@@ -704,15 +976,12 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
         };
         let dsv = host.dsv(texture, Some(&dsv_desc));
         l.OMSetRenderTargets(0, None, false, Some(&dsv));
-        l.SetDescriptorHeaps(&[Some(c.views.clone())]);
+        if switched_heap {
+            l.SetDescriptorHeaps(&[Some(c.views.clone())]);
+        }
         l.SetGraphicsRootSignature(&c.root);
         l.SetPipelineState(pso);
-        l.SetGraphicsRootDescriptorTable(
-            0,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + u64::from(first) * u64::from(c.step),
-            },
-        );
+        l.SetGraphicsRootDescriptorTable(0, table_gpu);
         l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         l.RSSetViewports(&[D3D12_VIEWPORT {
             Width: twin.width as f32,
@@ -731,11 +1000,13 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
             l.ResourceBarrier(std::slice::from_raw_parts(post.as_ptr().cast(), post_len));
         }
     }
+    list.keep(texture);
     if depth {
         list.keep(&twin.depth);
     }
     if stencil && let Some(s) = &twin.stencil {
         list.keep(s);
     }
+    list.note_twin_resolved(switched_heap);
     true
 }

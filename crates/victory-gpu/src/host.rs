@@ -1399,8 +1399,14 @@ pub(crate) struct HostList {
     /// Recording calls by the title that append non-mergeable work.
     title_calls: std::sync::atomic::AtomicU64,
     /// Pending single-record indirect execution held for coalescing.
-    indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
+    indirect_run: std::cell::RefCell<
+        Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>,
+    >,
     holding: std::sync::atomic::AtomicBool,
+    has_dirty_twins: std::sync::atomic::AtomicBool,
+    dirty_twins: Mutex<Vec<crate::twin::DirtyTwin>>,
+    twin_resolved: std::sync::atomic::AtomicBool,
+    twin_switched_heap: std::sync::atomic::AtomicBool,
     /// Dispatches and buffer copies recorded since the reset: what may have
     /// written indirect arguments (`crate::indirect` clamps hoisted before).
     writes: std::sync::atomic::AtomicU64,
@@ -2096,8 +2102,12 @@ impl Host {
                 copy_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 ambient_points: Mutex::default(),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
-                indirect_run: Mutex::default(),
+                indirect_run: std::cell::RefCell::new(None),
                 holding: std::sync::atomic::AtomicBool::new(false),
+                has_dirty_twins: std::sync::atomic::AtomicBool::new(false),
+                dirty_twins: Mutex::default(),
+                twin_resolved: std::sync::atomic::AtomicBool::new(false),
+                twin_switched_heap: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -2463,8 +2473,15 @@ impl Host {
         }
     }
 
+    /// Serializes against CPU submission preparation without draining in-flight
+    /// GPU or relay work.
+    pub(crate) fn lock_submitted_no_drain(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// No submission runs while the result lives: its title memory is not
     /// being read or written (a page remap waits here).
+    #[cfg(test)]
     pub(crate) fn hold_submissions(&self) -> std::sync::MutexGuard<'_, u64> {
         let guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
@@ -2555,8 +2572,9 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let each = false;
         if relay() && !each && let Ok(cmd) = list.list.cast::<ID3D12CommandList>() {
-            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
             relay_wait(WHY_MOST, |l| l.lists < late_most());
+            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let _order = self.lock_queue_order();
             let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
             *submitted += 1;
             // SAFETY: closed present copy command list.
@@ -2567,11 +2585,13 @@ impl Host {
             // SAFETY: `self.fence` is ours.
             if let Err(e) = unsafe { self.queue.Signal(&self.fence, fence_val) } {
                 tracing::warn!(error = %e, "host async present not signalled");
+                drop(_order);
                 drop(submitted);
                 self.wait_fence(fence_val);
                 FINISHED.fetch_max(this_submission, Ordering::AcqRel);
                 return this_submission;
             }
+            drop(_order);
             list.last_fence.store(fence_val, Ordering::Release);
             late_threads();
             let flight = Flight {
@@ -4061,6 +4081,9 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         self.flush_indirect();
+        if self.has_dirty_twins() {
+            crate::twin::resolve_all(self);
+        }
         self.textures_back();
         self.flush_barriers();
         // Gathered indirect scratch buffers leave INDIRECT_ARGUMENT back to
@@ -4155,6 +4178,10 @@ impl HostList {
         self.uav_dirty.store(UAV_DIRTY_ALL, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run() = None;
+        self.has_dirty_twins.store(false, Ordering::Relaxed);
+        self.dirty_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twin_resolved.store(false, Ordering::Relaxed);
+        self.twin_switched_heap.store(false, Ordering::Relaxed);
         self.title_calls.store(0, Ordering::Relaxed);
         self.changed_table_state();
         self.copy_epoch.store(next_epoch(), Ordering::Relaxed);
@@ -4347,11 +4374,45 @@ impl HostList {
 
     pub(crate) fn indirect_run(
         &self,
-    ) -> std::sync::MutexGuard<
+    ) -> std::cell::RefMut<
         '_,
         Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>,
     > {
-        self.indirect_run.lock().unwrap_or_else(|e| e.into_inner())
+        self.indirect_run.borrow_mut()
+    }
+
+    #[inline]
+    pub(crate) fn has_dirty_twins(&self) -> bool {
+        self.has_dirty_twins.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_has_dirty_twins(&self, dirty: bool) {
+        self.has_dirty_twins.store(dirty, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn dirty_twins(&self) -> &Mutex<Vec<crate::twin::DirtyTwin>> {
+        &self.dirty_twins
+    }
+
+    #[inline]
+    pub(crate) fn note_twin_resolved(&self, switched_heap: bool) {
+        if switched_heap {
+            self.twin_switched_heap.store(true, Ordering::Release);
+        }
+        self.twin_resolved.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn take_twin_resolved(&self) -> Option<bool> {
+        if !self.twin_resolved.load(Ordering::Acquire) {
+            return None;
+        }
+        if !self.twin_resolved.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(self.twin_switched_heap.swap(false, Ordering::AcqRel))
     }
 
     pub(crate) fn hold_indirect(&self) {
@@ -4530,6 +4591,39 @@ impl HostList {
                     o.get_mut().1 = wanted;
                     self.changed_transition_state(before, wanted);
                     Some((texture, before, wanted))
+                }
+            }
+        }
+    }
+
+    /// Like [`HostList::transition`], keyed directly by `&Arc<HostTexture>` so
+    /// deferred resolves remain valid even after the title releases its wrapper.
+    pub(crate) fn transition_copy<'a>(
+        &self,
+        copy: &'a std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<(&'a ID3D12Resource, u32, u32)> {
+        let wanted = legal_for(copy.flags, wanted);
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match states.map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((wanted, wanted, copy.clone()));
+                self.changed_something();
+                None
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let before = o.get().1;
+                if before == wanted
+                    || (is_combinable_read(before)
+                        && is_combinable_read(wanted)
+                        && (before & wanted) == wanted)
+                {
+                    None
+                } else {
+                    o.get_mut().1 = wanted;
+                    self.changed_transition_state(before, wanted);
+                    Some((&copy.texture, before, wanted))
                 }
             }
         }
@@ -4726,7 +4820,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if dred_on() {
+        if dred_on() || timing() {
             if step() {
                 let barrier = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -4741,12 +4835,14 @@ impl HostList {
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred_on() {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5179,12 +5275,15 @@ impl HostList {
             }
         }
         let recent = crate::draw::recent_gather_copies();
-        let Some(table) = self.scratch(u64::from(crate::indirect::RUN_MOST) * 8) else {
+        let most = gather.runs.last().map_or(crate::indirect::RUN_MIN, |r| {
+            (r.most() * 2).min(crate::indirect::RUN_MOST)
+        });
+        let Some(table) = self.scratch(u64::from(most) * 8) else {
             return None;
         };
         let (mut set, readable) = match gather.run_spare.pop() {
             Some((mut spare, readable)) => {
-                spare.reset_run(table);
+                spare.reset_run(table, most);
                 (spare, readable)
             }
             None => {
@@ -5197,6 +5296,7 @@ impl HostList {
                         Vec::with_capacity(crate::indirect::GATHER_SOURCES),
                         scratch,
                         table,
+                        most,
                     ),
                     false,
                 )

@@ -43,14 +43,22 @@ const SCALE_SPAN: usize = 0x68;
 /// a write that went in but whose page protection or instruction cache could
 /// not be settled, or only the scale taking of the two.
 pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
-    let kind = requested(
-        "VICTORY_UPSCALER",
-        "<kind> (decimal, 7 for FidelityFX)",
-        |s| s.parse::<u32>().ok(),
-    );
-    let scale = requested("VICTORY_FFX_SCALE", "<scale in (0, 1]>", |s| {
-        s.parse::<f32>().ok().filter(|s| *s > 0.0 && *s <= 1.0)
-    });
+    let kind = if victory_loader::resolution::asked_upscaler().is_some() {
+        None
+    } else {
+        requested(
+            "VICTORY_UPSCALER",
+            "<kind> (decimal, 7 for FidelityFX)",
+            |s| s.parse::<u32>().ok(),
+        )
+    };
+    let scale = if victory_loader::resolution::asked_ffx_scale().is_some() {
+        None
+    } else {
+        requested("VICTORY_FFX_SCALE", "<scale in (0, 1]>", |s| {
+            s.parse::<f32>().ok().filter(|s| *s > 0.0 && *s <= 1.0)
+        })
+    };
     // Everything asked for is found before anything is written.
     let picker = kind.map(|kind| kind.and_then(|kind| picker_patch(image, kind)));
     let scale = scale.map(|scale| scale.and_then(|scale| scale_patch(image, scale)));

@@ -1074,6 +1074,47 @@ impl State {
         }
     }
 
+    pub(crate) fn active_view_heap(
+        &self,
+    ) -> Option<std::sync::Arc<crate::descriptor::host::HostHeap>> {
+        let h = self.host_heaps[0];
+        (h != 0)
+            .then(|| crate::descriptor::heap(h as This).host_arc())
+            .flatten()
+    }
+
+    /// Minimal state restoration after [`crate::twin`] resolves on the same
+    /// [`HostList`] (`twin` never alters VBs, IB, blend factor, or stencil ref,
+    /// and preserves heaps + compute root state when `switched_heap == false`).
+    pub(crate) fn twin_state_lost(&mut self, list: &HostList, switched_heap: bool) {
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        self.host_const[0].clear();
+        self.host_root_views[0].clear();
+        if switched_heap {
+            self.host_heaps = [0; 2];
+            self.bound_bindless = None;
+            self.host_roots[1] = 0;
+            self.host_const[1].clear();
+            self.host_root_views[1].clear();
+        }
+        self.host_topology = 0;
+        self.host_targets = None;
+        self.targets_ensured = None;
+        if self.topology != 0 {
+            let _ = self.set_topology(list, self.topology);
+        }
+        if !self.fixed.viewports.is_empty() {
+            viewports(list, &self.fixed.viewports);
+        }
+        if !self.fixed.scissors.is_empty() {
+            scissors(list, &self.fixed.scissors);
+        }
+        if let Some((targets, depth)) = self.fixed.views.take() {
+            let _ = self.bind_targets_iter(list, targets.len(), targets.into_iter(), depth);
+        }
+    }
+
     /// Goes on in another host list, open: gives it the state set so far.
     pub(crate) fn continue_in(&mut self, list: &HostList) {
         // Making one refreshes what it names, which is each list's own work.
@@ -1713,6 +1754,13 @@ impl State {
     }
 
     fn prepare_with_pipeline(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
+        if list.has_dirty_twins() && self.depth != 0 {
+            let active_heap = self.active_view_heap();
+            crate::twin::resolve_resource(list, self.depth as This, active_heap.as_ref());
+            if let Some(switched_heap) = list.take_twin_resolved() {
+                self.twin_state_lost(list, switched_heap);
+            }
+        }
         if self.bind(list, p, false).is_none() {
             return false;
         }
@@ -1949,6 +1997,28 @@ impl State {
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<Few<(u8, u32), 16>> {
+        if let Some(switched_heap) = list.take_twin_resolved() {
+            self.twin_state_lost(list, switched_heap);
+        }
+        for _ in 0..2 {
+            let made = self.bind_once(list, p, compute);
+            if let Some(switched_heap) = list.take_twin_resolved() {
+                self.twin_state_lost(list, switched_heap);
+                if made.is_some() {
+                    continue;
+                }
+            }
+            return made;
+        }
+        unreachable!()
+    }
+
+    fn bind_once(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+    ) -> Option<Few<(u8, u32), 16>> {
         self.null_uav = false;
         let l = &list.list;
         let by_address = p.by_address;
@@ -2323,17 +2393,13 @@ impl State {
             self.buffers_written();
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        // Depth textures it wrote as images get what it wrote; then the
-        // title's state goes back on the list.
+        crate::twin::commit(list);
         let lit = p
             .stages
             .first()
             .and_then(|s| s.shader.ambient)
             .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role, &made));
-        let twin_ran = crate::twin::any_written() && crate::twin::resolve(list);
-        if twin_ran {
-            self.host_state_lost(list);
-        } else if lit {
+        if lit {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
             self.host_const[1].clear();
@@ -4167,6 +4233,7 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             if !joined {
                 let has_twin = crate::twin::any_written();
+                crate::twin::commit(list);
                 let miss_role = p
                     .stages
                     .first()
@@ -4174,12 +4241,7 @@ impl State {
                     .filter(|&role| role == crate::ambient::Role::Miss && crate::ambient::on());
                 if has_twin || miss_role.is_some() {
                     unsettle_indirect(list);
-                    let lit = miss_role
-                        .is_some_and(|role| self.ambient(list, p, role, &compute_made));
-                    let twin_ran = has_twin && crate::twin::resolve(list);
-                    if twin_ran {
-                        self.host_state_lost(list);
-                    } else if lit {
+                    if miss_role.is_some_and(|role| self.ambient(list, p, role, &compute_made)) {
                         self.host_pipeline = 0;
                         self.host_roots[1] = 0;
                         self.host_const[1].clear();

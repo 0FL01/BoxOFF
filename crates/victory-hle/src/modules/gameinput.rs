@@ -129,6 +129,18 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, motors: Motors);
 }
 
+impl<S: Source + ?Sized> Source for Box<S> {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        (**self).pad(slot)
+    }
+    fn keys(&mut self) -> Vec<KeyState> {
+        (**self).keys()
+    }
+    fn rumble(&mut self, slot: usize, motors: Motors) {
+        (**self).rumble(slot, motors);
+    }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -555,7 +567,43 @@ fn host() -> Box<dyn Source> {
     Box::new(Nothing)
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+fn configured_source() -> Box<dyn Source> {
+    if let Some(raw) = std::env::var_os("VICTORY_INPUT_REPLAY")
+        && !raw.is_empty()
+    {
+        let path = replay::resolve_host_path(&raw);
+        match replay::ReplayingSource::open_from_env(&path) {
+            Ok(src) => return Box::new(src),
+            Err(error) => {
+                tracing::error!(
+                    path = %path.display(),
+                    %error,
+                    "failed to open VICTORY_INPUT_REPLAY; falling back to host input"
+                );
+            }
+        }
+    }
+    let inner = host();
+    if let Some(raw) = std::env::var_os("VICTORY_INPUT_RECORD")
+        && !raw.is_empty()
+    {
+        let path = replay::resolve_host_path(&raw);
+        match replay::RecordingSource::open(inner, &path) {
+            Ok(src) => return Box::new(src),
+            Err((error, fallback)) => {
+                tracing::error!(
+                    path = %path.display(),
+                    %error,
+                    "failed to open VICTORY_INPUT_RECORD; continuing without recording"
+                );
+                return fallback;
+            }
+        }
+    }
+    inner
+}
+
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(configured_source()));
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1244,87 +1292,6 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-    /// 0.2 s that long after input starts, with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
-            let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = key_named(key.trim())?;
-                Some((
-                    Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                    vk,
-                ))
-            });
-            (Instant::now(), keys.collect())
-        });
-        let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-            .map(|&(_, vk)| vk)
-            .chain(asked())
-            .collect()
-    }
-
-    fn key_named(name: &str) -> Option<u8> {
-        Some(match name {
-            "Enter" => 0x0D,
-            "Esc" => 0x1B,
-            "Tab" => 0x09,
-            "Back" => 0x08,
-            "Up" => 0x26,
-            "Down" => 0x28,
-            "Left" => 0x25,
-            "Right" => 0x27,
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                k.as_bytes()[0].to_ascii_uppercase()
-            }
-            _ => return None,
-        })
-    }
-
-    /// Debugging aid: keys as in `VICTORY_KEYS`, one per line of the file
-    /// `VICTORY_KEYS_FILE`, each held for 0.2 s once its line is there.
-    fn asked() -> Option<u8> {
-        struct Asked {
-            looked: Instant,
-            done: usize,
-            held: Option<(Instant, u8)>,
-        }
-        static ASKED: LazyLock<std::sync::Mutex<Asked>> = LazyLock::new(|| {
-            std::sync::Mutex::new(Asked { looked: Instant::now(), done: 0, held: None })
-        });
-        static FILE: LazyLock<Option<std::ffi::OsString>> =
-            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE"));
-        let file = FILE.as_ref()?;
-        let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if let Some((since, vk)) = a.held {
-            let age = now - since;
-            if age < Duration::from_millis(200) {
-                return Some(vk);
-            }
-            if age < Duration::from_millis(600) {
-                return None;
-            }
-            a.held = None;
-        }
-        if now - a.looked < Duration::from_millis(100) {
-            return None;
-        }
-        a.looked = now;
-        let lines = std::fs::read_to_string(file).ok()?;
-        let name = lines.lines().nth(a.done)?.trim().to_owned();
-        a.done += 1;
-        tracing::info!(key = name, "a key was asked for");
-        a.held = key_named(&name).map(|vk| (now, vk));
-        a.held.map(|h| h.1)
-    }
-
     /// The foreground window is one of ours (the title's or our fallback).
     fn focused() -> bool {
         let mut process = 0;
@@ -1355,6 +1322,900 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+/// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
+/// 0.2 s that long after input starts, with or without focus. A key is a
+/// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
+/// `Left`, `Right`, `F9` (the stand-in pad's table maps them to buttons).
+fn scripted() -> Vec<u8> {
+    static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
+        let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
+        let keys = list.split(',').filter_map(|entry| {
+            let (at, key) = entry.split_once(':')?;
+            let vk = key_named(key.trim())?;
+            Some((
+                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
+                vk,
+            ))
+        });
+        (Instant::now(), keys.collect())
+    });
+    let (start, keys) = &*SCRIPT;
+    let now = start.elapsed();
+    keys.iter()
+        .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
+        .map(|&(_, vk)| vk)
+        .chain(asked())
+        .collect()
+}
+
+fn key_named(name: &str) -> Option<u8> {
+    Some(match name {
+        "Enter" => 0x0D,
+        "Esc" => 0x1B,
+        "Tab" => 0x09,
+        "Back" => 0x08,
+        "Up" => 0x26,
+        "Down" => 0x28,
+        "Left" => 0x25,
+        "Right" => 0x27,
+        "F9" => replay::F9_VK,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            k.as_bytes()[0].to_ascii_uppercase()
+        }
+        _ => return None,
+    })
+}
+
+/// Debugging aid: keys as in `VICTORY_KEYS`, one per line of the file
+/// `VICTORY_KEYS_FILE`, each held for 0.2 s once its line is there.
+fn asked() -> Option<u8> {
+    struct Asked {
+        looked: Instant,
+        done: usize,
+        held: Option<(Instant, u8)>,
+    }
+    static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(|| {
+        Mutex::new(Asked {
+            looked: Instant::now(),
+            done: 0,
+            held: None,
+        })
+    });
+    static FILE: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_KEYS_FILE")
+            .filter(|s| !s.is_empty())
+            .map(|raw| replay::resolve_host_path(&raw))
+    });
+    let file = FILE.as_ref()?;
+    let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((since, vk)) = a.held {
+        let age = now - since;
+        if age < Duration::from_millis(200) {
+            return Some(vk);
+        }
+        if age < Duration::from_millis(600) {
+            return None;
+        }
+        a.held = None;
+    }
+    if now - a.looked < Duration::from_millis(100) {
+        return None;
+    }
+    a.looked = now;
+    let lines = std::fs::read_to_string(file).ok()?;
+    let name = lines.lines().nth(a.done)?.trim().to_owned();
+    a.done += 1;
+    tracing::info!(key = name, "a key was asked for");
+    a.held = key_named(&name).map(|vk| (now, vk));
+    a.held.map(|h| h.1)
+}
+
+mod replay {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+    use std::path::{Path, PathBuf};
+    #[cfg(test)]
+    use std::sync::Arc;
+    #[cfg(test)]
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    use super::{KeyState, Motors, PADS, PadState, Source};
+
+    pub(super) const F9_VK: u8 = 0x78;
+    const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+    const GATE_CHECK_INTERVAL: Duration = Duration::from_millis(25);
+
+    /// Maps Linux absolute paths (`/home/...`, `/tmp/...`) to Wine's `Z:\...`
+    /// drive when running inside Proton/Wine (`cfg(windows)`), leaving Windows
+    /// drive paths (`C:\...`, `Z:\...`) and native host test paths unchanged.
+    pub(super) fn resolve_host_path(raw: &OsStr) -> PathBuf {
+        #[cfg(windows)]
+        if let Some(s) = raw.to_str()
+            && s.starts_with('/')
+            && !s.starts_with("//")
+        {
+            return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+        }
+        PathBuf::from(raw)
+    }
+
+    #[derive(Clone)]
+    pub(super) enum Clock {
+        Real(Instant),
+        #[cfg(test)]
+        Fake(Arc<AtomicU64>),
+    }
+
+    impl Clock {
+        pub(super) fn real() -> Self {
+            Self::Real(Instant::now())
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            match self {
+                Self::Real(start) => start.elapsed().as_millis() as u64,
+                #[cfg(test)]
+                Self::Fake(ms) => ms.load(std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+    }
+
+    pub(super) struct RecordingSource<S, W: Write = BufWriter<File>> {
+        inner: S,
+        clock: Clock,
+        last_pads: [Option<Option<PadState>>; PADS],
+        last_keys: Vec<KeyState>,
+        f9_down: bool,
+        bookmarks: u32,
+        last_flush_ms: u64,
+        dirty: bool,
+        line_buf: String,
+        writer: W,
+    }
+
+    impl RecordingSource<Box<dyn Source>, BufWriter<File>> {
+        pub(super) fn open(
+            inner: Box<dyn Source>,
+            path: &Path,
+        ) -> Result<Self, (std::io::Error, Box<dyn Source>)> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return Err((e, inner));
+            }
+            let file = match File::create(path) {
+                Ok(f) => f,
+                Err(e) => return Err((e, inner)),
+            };
+            tracing::info!(path = %path.display(), "input recording started");
+            Ok(Self::with_writer(inner, BufWriter::new(file), Clock::real()))
+        }
+    }
+
+    impl<S, W: Write> RecordingSource<S, W> {
+        pub(super) fn with_writer(inner: S, writer: W, clock: Clock) -> Self {
+            Self {
+                inner,
+                clock,
+                last_pads: [Some(None); PADS],
+                last_keys: Vec::new(),
+                f9_down: false,
+                bookmarks: 0,
+                last_flush_ms: 0,
+                dirty: false,
+                line_buf: String::with_capacity(192),
+                writer,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn into_writer(mut self) -> W {
+            let _ = self.writer.flush();
+            self.writer
+        }
+
+        fn write_line(&mut self, t_ms: u64, force_flush: bool) {
+            self.line_buf.push('\n');
+            if self.writer.write_all(self.line_buf.as_bytes()).is_ok() {
+                self.dirty = true;
+            }
+            self.line_buf.clear();
+            self.maybe_flush(t_ms, force_flush);
+        }
+
+        fn maybe_flush(&mut self, t_ms: u64, force: bool) {
+            if self.dirty
+                && (force || t_ms.saturating_sub(self.last_flush_ms) >= FLUSH_INTERVAL.as_millis() as u64)
+            {
+                let _ = self.writer.flush();
+                self.last_flush_ms = t_ms;
+                self.dirty = false;
+            }
+        }
+    }
+
+    impl<S: Source, W: Write + Send> Source for RecordingSource<S, W> {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let state = self.inner.pad(slot);
+            let t_ms = self.clock.elapsed_ms();
+            if slot < PADS && self.last_pads[slot] != Some(state) {
+                self.last_pads[slot] = Some(state);
+                self.line_buf.clear();
+                format_pad_line(&mut self.line_buf, t_ms, slot, state);
+                self.write_line(t_ms, false);
+            } else {
+                self.maybe_flush(t_ms, false);
+            }
+            state
+        }
+
+        fn keys(&mut self) -> Vec<KeyState> {
+            let mut keys = self.inner.keys();
+            let t_ms = self.clock.elapsed_ms();
+            let f9_now = keys.iter().any(|k| k.virtual_key == F9_VK);
+            keys.retain(|k| k.virtual_key != F9_VK);
+            if f9_now && !self.f9_down {
+                self.bookmarks += 1;
+                let name = format!("b{:02}", self.bookmarks);
+                self.line_buf.clear();
+                format_bookmark_line(&mut self.line_buf, t_ms, &name, "F9 pressed");
+                self.write_line(t_ms, true);
+                tracing::info!(t_ms, bookmark = %name, "input bookmark");
+            }
+            self.f9_down = f9_now;
+            if keys != self.last_keys {
+                self.last_keys.clone_from(&keys);
+                self.line_buf.clear();
+                format_keys_line(&mut self.line_buf, t_ms, &keys);
+                self.write_line(t_ms, false);
+            } else {
+                self.maybe_flush(t_ms, false);
+            }
+            keys
+        }
+
+        fn rumble(&mut self, slot: usize, motors: Motors) {
+            self.inner.rumble(slot, motors);
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct ReplayOptions {
+        pub(super) start_ms: Option<u64>,
+        pub(super) end_ms: Option<u64>,
+        pub(super) bookmark: Option<String>,
+        pub(super) gate_path: Option<PathBuf>,
+        pub(super) menu_skip: bool,
+        pub(super) loop_playback: bool,
+        pub(super) scripted_while_gated: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum ReplayKind {
+        Pad(usize, Option<PadState>),
+        Keys(Vec<KeyState>),
+        Bookmark(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct ReplayRecord {
+        t_ms: u64,
+        kind: ReplayKind,
+    }
+
+    pub(super) struct ReplayingSource {
+        clock: Clock,
+        started_at_ms: Option<u64>,
+        last_gate_check: Option<Instant>,
+        connected_slots: [bool; PADS],
+        initial_pads: [Option<PadState>; PADS],
+        initial_keys: Vec<KeyState>,
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        events: Vec<ReplayRecord>,
+        cursor: usize,
+        duration_ms: u64,
+        finished_logged: bool,
+        opts: ReplayOptions,
+    }
+
+    impl ReplayingSource {
+        pub(super) fn open_from_env(path: &Path) -> std::io::Result<Self> {
+            let env_u64 = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+            let env_flag = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+            let gate_path = std::env::var_os("VICTORY_INPUT_REPLAY_GATE")
+                .filter(|s| !s.is_empty())
+                .map(|raw| resolve_host_path(&raw))
+                .or_else(|| {
+                    env_flag("VICTORY_INPUT_AFTER_WORLD")
+                        .then(|| resolve_host_path(OsStr::new("/tmp/victory_replay.gate")))
+                });
+            let opts = ReplayOptions {
+                start_ms: env_u64("VICTORY_INPUT_START_MS"),
+                end_ms: env_u64("VICTORY_INPUT_END_MS"),
+                bookmark: std::env::var("VICTORY_INPUT_BOOKMARK")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                gate_path,
+                menu_skip: env_flag("VICTORY_INPUT_MENU_SKIP"),
+                loop_playback: env_flag("VICTORY_INPUT_LOOP"),
+                scripted_while_gated: true,
+            };
+            let file = File::open(path)?;
+            let src = Self::from_reader(BufReader::new(file), Clock::real(), opts)?;
+            tracing::info!(
+                path = %path.display(),
+                events = src.events.len(),
+                duration_ms = src.duration_ms,
+                gated = src.opts.gate_path.is_some(),
+                "input replay loaded"
+            );
+            Ok(src)
+        }
+
+        pub(super) fn from_reader<R: BufRead>(
+            reader: R,
+            clock: Clock,
+            opts: ReplayOptions,
+        ) -> std::io::Result<Self> {
+            let mut raw_records = Vec::new();
+            for line in reader.lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(rec) = parse_jsonl_line(trimmed) {
+                    raw_records.push(rec);
+                }
+            }
+            let bookmark_ms = opts.bookmark.as_deref().and_then(|target| {
+                let found = raw_records.iter().find_map(|r| match &r.kind {
+                    ReplayKind::Bookmark(name) if name == target => Some(r.t_ms),
+                    _ => None,
+                });
+                if found.is_none() {
+                    tracing::warn!(bookmark = target, "input replay bookmark not found; starting at 0");
+                }
+                found
+            });
+            let start_ms = opts.start_ms.or(bookmark_ms).unwrap_or(0);
+            let end_ms = opts.end_ms;
+
+            let mut initial_pads: [Option<PadState>; PADS] = [None; PADS];
+            let mut initial_keys: Vec<KeyState> = Vec::new();
+            let mut events = Vec::new();
+            for rec in raw_records {
+                if let Some(end) = end_ms
+                    && rec.t_ms > end
+                {
+                    break;
+                }
+                if rec.t_ms <= start_ms {
+                    match rec.kind {
+                        ReplayKind::Pad(slot, state) if slot < PADS => initial_pads[slot] = state,
+                        ReplayKind::Keys(k) => initial_keys = k,
+                        ReplayKind::Pad(_, _) | ReplayKind::Bookmark(_) => {}
+                    }
+                } else {
+                    match rec.kind {
+                        ReplayKind::Pad(_, _) | ReplayKind::Keys(_) => events.push(ReplayRecord {
+                            t_ms: rec.t_ms - start_ms,
+                            kind: rec.kind,
+                        }),
+                        ReplayKind::Bookmark(_) => {}
+                    }
+                }
+            }
+            let mut connected_slots = [false; PADS];
+            for (s, init) in initial_pads.iter().enumerate() {
+                if init.is_some() {
+                    connected_slots[s] = true;
+                }
+            }
+            for e in &events {
+                if let ReplayKind::Pad(s, Some(_)) = e.kind
+                    && s < PADS
+                {
+                    connected_slots[s] = true;
+                }
+            }
+            for s in 0..PADS {
+                if initial_pads[s].is_none() && connected_slots[s] {
+                    initial_pads[s] = Some(PadState::default());
+                }
+            }
+            let gated_pads: [Option<PadState>; PADS] =
+                std::array::from_fn(|s| connected_slots[s].then(PadState::default));
+            let duration_ms = end_ms
+                .map(|e| e.saturating_sub(start_ms))
+                .unwrap_or_else(|| events.last().map_or(0, |e| e.t_ms));
+            let gated = opts.gate_path.is_some();
+            let started_at_ms = (!gated).then(|| clock.elapsed_ms());
+            Ok(Self {
+                clock,
+                started_at_ms,
+                last_gate_check: None,
+                connected_slots,
+                initial_pads,
+                initial_keys: initial_keys.clone(),
+                pads: if gated { gated_pads } else { initial_pads },
+                keys: if gated { Vec::new() } else { initial_keys },
+                events,
+                cursor: 0,
+                duration_ms,
+                finished_logged: false,
+                opts,
+            })
+        }
+
+        fn gate_open(&mut self) -> bool {
+            let Some(gate) = &self.opts.gate_path else {
+                return true;
+            };
+            if matches!(self.clock, Clock::Real(_)) {
+                let now = Instant::now();
+                if self
+                    .last_gate_check
+                    .is_some_and(|last| now.duration_since(last) < GATE_CHECK_INTERVAL)
+                {
+                    return false;
+                }
+                self.last_gate_check = Some(now);
+            }
+            gate.exists()
+        }
+
+        fn advance(&mut self) -> bool {
+            let now_ms = self.clock.elapsed_ms();
+            let start_ms = match self.started_at_ms {
+                Some(s) => s,
+                None => {
+                    if !self.gate_open() {
+                        return false;
+                    }
+                    self.started_at_ms = Some(now_ms);
+                    self.pads = self.initial_pads;
+                    self.keys.clone_from(&self.initial_keys);
+                    self.cursor = 0;
+                    tracing::info!("input replay gate opened; starting playback at t=0");
+                    now_ms
+                }
+            };
+            let mut rel_ms = now_ms.saturating_sub(start_ms);
+            if self.opts.loop_playback && self.duration_ms > 0 && rel_ms > self.duration_ms {
+                while self.cursor < self.events.len() {
+                    self.apply_index(self.cursor);
+                    self.cursor += 1;
+                }
+                let wraps = rel_ms / self.duration_ms;
+                let new_start = start_ms + wraps * self.duration_ms;
+                self.started_at_ms = Some(new_start);
+                rel_ms = now_ms.saturating_sub(new_start);
+                self.pads = self.initial_pads;
+                self.keys.clone_from(&self.initial_keys);
+                self.cursor = 0;
+            }
+            while self.cursor < self.events.len() && self.events[self.cursor].t_ms <= rel_ms {
+                self.apply_index(self.cursor);
+                self.cursor += 1;
+            }
+            if !self.opts.loop_playback && self.cursor >= self.events.len() && rel_ms > self.duration_ms {
+                for slot in &mut self.pads {
+                    if slot.is_some() {
+                        *slot = Some(PadState::default());
+                    }
+                }
+                self.keys.clear();
+                if !self.finished_logged {
+                    self.finished_logged = true;
+                    tracing::info!(duration_ms = self.duration_ms, "input replay finished");
+                }
+            }
+            true
+        }
+
+        fn apply_index(&mut self, idx: usize) {
+            match &self.events[idx].kind {
+                ReplayKind::Pad(slot, state) if *slot < PADS => self.pads[*slot] = *state,
+                ReplayKind::Keys(keys) => self.keys.clone_from(keys),
+                ReplayKind::Pad(_, _) | ReplayKind::Bookmark(_) => {}
+            }
+        }
+
+        fn gated_keys(&self) -> Vec<KeyState> {
+            let mut down = if self.opts.scripted_while_gated {
+                super::scripted()
+            } else {
+                Vec::new()
+            };
+            if self.opts.menu_skip {
+                let phase = self.clock.elapsed_ms() % 2000;
+                if phase < 200 && !down.contains(&0x0D) {
+                    down.push(0x0D);
+                }
+            }
+            down.into_iter()
+                .filter(|&vk| vk != F9_VK)
+                .map(|vk| KeyState {
+                    virtual_key: vk,
+                    ..Default::default()
+                })
+                .collect()
+        }
+    }
+
+    impl Source for ReplayingSource {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if !self.advance() {
+                return self
+                    .connected_slots
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(false)
+                    .then(PadState::default);
+            }
+            self.pads.get(slot).copied().flatten()
+        }
+
+        fn keys(&mut self) -> Vec<KeyState> {
+            if !self.advance() {
+                return self.gated_keys();
+            }
+            self.keys.clone()
+        }
+
+        fn rumble(&mut self, _: usize, _: Motors) {}
+    }
+
+    fn push_f32(out: &mut String, v: f32) {
+        use std::fmt::Write as _;
+        let v = if !v.is_finite() || v == 0.0 { 0.0 } else { v };
+        let start = out.len();
+        let _ = write!(out, "{v}");
+        if !out[start..].contains('.') && !out[start..].contains('e') && !out[start..].contains('E') {
+            out.push_str(".0");
+        }
+    }
+
+    fn push_json_str(out: &mut String, s: &str) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    fn format_pad_line(out: &mut String, t_ms: u64, slot: usize, pad: Option<PadState>) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{{\"t_ms\":{t_ms},\"slot\":{slot},\"pad\":");
+        match pad {
+            Some(p) => {
+                let _ = write!(out, "{{\"b\":{},\"lt\":", p.buttons);
+                push_f32(out, p.left_trigger);
+                out.push_str(",\"rt\":");
+                push_f32(out, p.right_trigger);
+                out.push_str(",\"lx\":");
+                push_f32(out, p.left_x);
+                out.push_str(",\"ly\":");
+                push_f32(out, p.left_y);
+                out.push_str(",\"rx\":");
+                push_f32(out, p.right_x);
+                out.push_str(",\"ry\":");
+                push_f32(out, p.right_y);
+                out.push_str("}}");
+            }
+            None => out.push_str("null}"),
+        }
+    }
+
+    fn format_keys_line(out: &mut String, t_ms: u64, keys: &[KeyState]) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{{\"t_ms\":{t_ms},\"keys\":[");
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"sc\":{},\"cp\":{},\"vk\":{},\"dk\":{}}}",
+                k.scan_code, k.code_point, k.virtual_key, k.dead_key
+            );
+        }
+        out.push_str("]}");
+    }
+
+    fn format_bookmark_line(out: &mut String, t_ms: u64, bookmark: &str, note: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{{\"t_ms\":{t_ms},\"bookmark\":");
+        push_json_str(out, bookmark);
+        out.push_str(",\"note\":");
+        push_json_str(out, note);
+        out.push('}');
+    }
+
+    struct Json<'a>(&'a [u8], usize);
+
+    impl<'a> Json<'a> {
+        fn ws(&mut self) {
+            while self.1 < self.0.len() && self.0[self.1].is_ascii_whitespace() {
+                self.1 += 1;
+            }
+        }
+
+        fn peek(&mut self) -> Option<u8> {
+            self.ws();
+            self.0.get(self.1).copied()
+        }
+
+        fn eat(&mut self, b: u8) -> bool {
+            if self.peek() == Some(b) {
+                self.1 += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn eat_lit(&mut self, lit: &[u8]) -> bool {
+            self.ws();
+            if self.0[self.1..].starts_with(lit) {
+                self.1 += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+
+        fn str_val(&mut self) -> Option<String> {
+            if !self.eat(b'"') {
+                return None;
+            }
+            let mut out = String::new();
+            while self.1 < self.0.len() {
+                let b = self.0[self.1];
+                self.1 += 1;
+                match b {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let esc = *self.0.get(self.1)?;
+                        self.1 += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            _ => out.push(char::from(esc)),
+                        }
+                    }
+                    _ => {
+                        let ch_start = self.1 - 1;
+                        let s = std::str::from_utf8(&self.0[ch_start..]).ok()?;
+                        let ch = s.chars().next()?;
+                        self.1 = ch_start + ch.len_utf8();
+                        out.push(ch);
+                    }
+                }
+            }
+            None
+        }
+
+        fn num_token(&mut self) -> Option<&'a str> {
+            self.ws();
+            let start = self.1;
+            while self.1 < self.0.len() {
+                let b = self.0[self.1];
+                if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.1 += 1;
+                } else {
+                    break;
+                }
+            }
+            (self.1 > start).then(|| std::str::from_utf8(&self.0[start..self.1]).ok())?
+        }
+
+        fn u64_val(&mut self) -> Option<u64> {
+            self.num_token()?.parse().ok()
+        }
+
+        fn f32_val(&mut self) -> Option<f32> {
+            self.num_token()?.parse().ok()
+        }
+
+        fn bool_val(&mut self) -> Option<bool> {
+            if self.eat_lit(b"true") {
+                Some(true)
+            } else if self.eat_lit(b"false") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        fn skip_val(&mut self) -> Option<()> {
+            match self.peek()? {
+                b'"' => self.str_val().map(drop),
+                b'{' => {
+                    self.1 += 1;
+                    if self.eat(b'}') {
+                        return Some(());
+                    }
+                    loop {
+                        self.str_val()?;
+                        if !self.eat(b':') {
+                            return None;
+                        }
+                        self.skip_val()?;
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        return self.eat(b'}').then_some(());
+                    }
+                }
+                b'[' => {
+                    self.1 += 1;
+                    if self.eat(b']') {
+                        return Some(());
+                    }
+                    loop {
+                        self.skip_val()?;
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        return self.eat(b']').then_some(());
+                    }
+                }
+                b't' | b'f' => self.bool_val().map(drop),
+                b'n' => self.eat_lit(b"null").then_some(()),
+                _ => self.num_token().map(drop),
+            }
+        }
+
+        fn pad_val(&mut self) -> Option<Option<PadState>> {
+            if self.eat_lit(b"null") {
+                return Some(None);
+            }
+            if !self.eat(b'{') {
+                return None;
+            }
+            let mut pad = PadState::default();
+            if !self.eat(b'}') {
+                loop {
+                    let k = self.str_val()?;
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    match k.as_str() {
+                        "b" => pad.buttons = self.u64_val()? as u32,
+                        "lt" => pad.left_trigger = self.f32_val()?,
+                        "rt" => pad.right_trigger = self.f32_val()?,
+                        "lx" => pad.left_x = self.f32_val()?,
+                        "ly" => pad.left_y = self.f32_val()?,
+                        "rx" => pad.right_x = self.f32_val()?,
+                        "ry" => pad.right_y = self.f32_val()?,
+                        _ => self.skip_val()?,
+                    }
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if !self.eat(b'}') {
+                        return None;
+                    }
+                    break;
+                }
+            }
+            Some(Some(pad))
+        }
+
+        fn keys_val(&mut self) -> Option<Vec<KeyState>> {
+            if !self.eat(b'[') {
+                return None;
+            }
+            let mut out = Vec::new();
+            if self.eat(b']') {
+                return Some(out);
+            }
+            loop {
+                if !self.eat(b'{') {
+                    return None;
+                }
+                let mut key = KeyState::default();
+                if !self.eat(b'}') {
+                    loop {
+                        let k = self.str_val()?;
+                        if !self.eat(b':') {
+                            return None;
+                        }
+                        match k.as_str() {
+                            "sc" => key.scan_code = self.u64_val()? as u32,
+                            "cp" => key.code_point = self.u64_val()? as u32,
+                            "vk" => key.virtual_key = self.u64_val()? as u8,
+                            "dk" => key.dead_key = self.bool_val()?,
+                            _ => self.skip_val()?,
+                        }
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        if !self.eat(b'}') {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+                out.push(key);
+                if self.eat(b',') {
+                    continue;
+                }
+                if !self.eat(b']') {
+                    return None;
+                }
+                break;
+            }
+            Some(out)
+        }
+    }
+
+    fn parse_jsonl_line(line: &str) -> Option<ReplayRecord> {
+        let mut j = Json(line.as_bytes(), 0);
+        if !j.eat(b'{') {
+            return None;
+        }
+        let mut t_ms: Option<u64> = None;
+        let mut slot: Option<usize> = None;
+        let mut pad: Option<Option<PadState>> = None;
+        let mut keys: Option<Vec<KeyState>> = None;
+        let mut bookmark: Option<String> = None;
+        if !j.eat(b'}') {
+            loop {
+                let k = j.str_val()?;
+                if !j.eat(b':') {
+                    return None;
+                }
+                match k.as_str() {
+                    "t_ms" => t_ms = Some(j.u64_val()?),
+                    "slot" => slot = Some(j.u64_val()? as usize),
+                    "pad" => pad = Some(j.pad_val()?),
+                    "keys" => keys = Some(j.keys_val()?),
+                    "bookmark" => bookmark = Some(j.str_val()?),
+                    _ => j.skip_val()?,
+                }
+                if j.eat(b',') {
+                    continue;
+                }
+                if !j.eat(b'}') {
+                    return None;
+                }
+                break;
+            }
+        }
+        let t_ms = t_ms?;
+        let kind = if let Some(bm) = bookmark {
+            ReplayKind::Bookmark(bm)
+        } else if let (Some(slot), Some(pad)) = (slot, pad) {
+            ReplayKind::Pad(slot, pad)
+        } else if let Some(keys) = keys {
+            ReplayKind::Keys(keys)
+        } else {
+            return None;
+        };
+        Some(ReplayRecord { t_ms, kind })
     }
 }
 
@@ -1747,5 +2608,165 @@ mod tests {
             (1, Motors::default()),
         ];
         assert_eq!(host.lock().unwrap().rumble, expected);
+    }
+
+    #[test]
+    fn record_and_replay_round_trip_suppresses_deltas_and_strips_f9() {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let rec_clock = Arc::new(AtomicU64::new(0));
+        let mut recorder = replay::RecordingSource::with_writer(
+            Fake(Arc::clone(&host)),
+            Vec::<u8>::new(),
+            replay::Clock::Fake(Arc::clone(&rec_clock)),
+        );
+
+        let drive_pad = PadState {
+            buttons: A | LEFT_STICK,
+            left_trigger: 0.0,
+            right_trigger: 0.85,
+            left_x: 0.12,
+            left_y: 0.98,
+            right_x: -0.25,
+            right_y: 0.0,
+        };
+        host.lock().unwrap().pads[0] = Some(drive_pad);
+        rec_clock.store(100, Ordering::SeqCst);
+        assert_eq!(recorder.pad(0), Some(drive_pad));
+        assert_eq!(recorder.pad(1), None);
+        assert!(recorder.keys().is_empty());
+
+        // Identical poll at 120 ms emits no duplicate lines.
+        rec_clock.store(120, Ordering::SeqCst);
+        assert_eq!(recorder.pad(0), Some(drive_pad));
+        assert!(recorder.keys().is_empty());
+
+        // Press W + F9 at 250 ms: F9 triggers bookmark b01 and is stripped from title keys.
+        let w_key = key(b'W');
+        let f9_key = key(replay::F9_VK);
+        host.lock().unwrap().keys = vec![w_key, f9_key];
+        rec_clock.store(250, Ordering::SeqCst);
+        assert_eq!(recorder.keys(), vec![w_key]);
+
+        // Holding F9 at 270 ms does not emit a second bookmark.
+        rec_clock.store(270, Ordering::SeqCst);
+        assert_eq!(recorder.keys(), vec![w_key]);
+
+        // Release keys and update pad at 400 ms.
+        let brake_pad = PadState {
+            buttons: B,
+            left_trigger: 1.0,
+            ..Default::default()
+        };
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.pads[0] = Some(brake_pad);
+        }
+        rec_clock.store(400, Ordering::SeqCst);
+        assert_eq!(recorder.pad(0), Some(brake_pad));
+        assert!(recorder.keys().is_empty());
+
+        let jsonl = String::from_utf8(recorder.into_writer()).unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        // Exactly 5 events: pad@100, bookmark@250, keys(W)@250, pad@400, keys([])@400.
+        assert_eq!(lines.len(), 5, "unexpected recording lines:\n{jsonl}");
+        assert!(lines[1].contains("\"bookmark\":\"b01\""));
+        assert!(!jsonl.contains(&format!("\"vk\":{}", replay::F9_VK)));
+
+        // Full replay from t=0 reproduces the exact timeline and idles cleanly past end.
+        let rep_clock = Arc::new(AtomicU64::new(0));
+        let mut replayer = replay::ReplayingSource::from_reader(
+            std::io::Cursor::new(jsonl.as_bytes()),
+            replay::Clock::Fake(Arc::clone(&rep_clock)),
+            replay::ReplayOptions::default(),
+        )
+        .unwrap();
+
+        rep_clock.store(50, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0), Some(PadState::default()));
+        assert_eq!(replayer.pad(1), None);
+        assert!(replayer.keys().is_empty());
+
+        rep_clock.store(100, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0), Some(drive_pad));
+
+        rep_clock.store(260, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0), Some(drive_pad));
+        assert_eq!(replayer.keys(), vec![w_key]);
+
+        rep_clock.store(400, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0), Some(brake_pad));
+        assert!(replayer.keys().is_empty());
+
+        // Past end (500 ms > 400 ms): slot 0 stays connected with neutral PadState::default().
+        rep_clock.store(500, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0), Some(PadState::default()));
+        assert_eq!(replayer.pad(1), None);
+        assert!(replayer.keys().is_empty());
+
+        // Slice from bookmark "b01" (250 ms) to 400 ms carries forward `drive_pad` + `w_key` at t=0.
+        let slice_clock = Arc::new(AtomicU64::new(0));
+        let mut sliced = replay::ReplayingSource::from_reader(
+            std::io::Cursor::new(jsonl.as_bytes()),
+            replay::Clock::Fake(Arc::clone(&slice_clock)),
+            replay::ReplayOptions {
+                bookmark: Some("b01".to_owned()),
+                end_ms: Some(400),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sliced.pad(0), Some(drive_pad));
+        assert_eq!(sliced.keys(), vec![w_key]);
+        slice_clock.store(150, Ordering::SeqCst);
+        assert_eq!(sliced.pad(0), Some(brake_pad));
+        assert!(sliced.keys().is_empty());
+    }
+
+    #[test]
+    fn replay_gate_holds_clock_at_zero_and_pulses_menu_skip() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory_gameinput_gate_test_{}_{}",
+            std::process::id(),
+            now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gate = dir.join("world.gate");
+        let _ = std::fs::remove_file(&gate);
+
+        let jsonl = "{\"t_ms\":0,\"slot\":0,\"pad\":{\"b\":4,\"lt\":0.0,\"rt\":1.0,\"lx\":0.0,\"ly\":1.0,\"rx\":0.0,\"ry\":0.0}}\n\
+                     {\"t_ms\":500,\"slot\":0,\"pad\":{\"b\":8,\"lt\":1.0,\"rt\":0.0,\"lx\":0.0,\"ly\":0.0,\"rx\":0.0,\"ry\":0.0}}\n";
+        let clock = Arc::new(AtomicU64::new(100));
+        let mut replayer = replay::ReplayingSource::from_reader(
+            std::io::Cursor::new(jsonl.as_bytes()),
+            replay::Clock::Fake(Arc::clone(&clock)),
+            replay::ReplayOptions {
+                gate_path: Some(gate.clone()),
+                menu_skip: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Gate not yet present at 100 ms: slot 0 stays connected with neutral pad so the title
+        // never sees a controller hotplug/disconnect when the gate opens; menu_skip pulses Enter.
+        assert_eq!(replayer.pad(0), Some(PadState::default()));
+        assert_eq!(replayer.pad(1), None);
+        assert_eq!(replayer.keys().len(), 1);
+        assert_eq!(replayer.keys()[0].virtual_key, 0x0D);
+
+        // At 1500 ms (still gated): outside the 200 ms pulse window, keys are empty.
+        clock.store(1500, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0), Some(PadState::default()));
+        assert!(replayer.keys().is_empty());
+
+        // Touch gate at 5000 ms: t=0 latches at 5000 ms, so 5000 ms plays t_ms=0 and 5500 ms plays t_ms=500!
+        std::fs::write(&gate, b"1").unwrap();
+        clock.store(5000, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0).unwrap().buttons, A);
+        clock.store(5500, Ordering::SeqCst);
+        assert_eq!(replayer.pad(0).unwrap().buttons, B);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

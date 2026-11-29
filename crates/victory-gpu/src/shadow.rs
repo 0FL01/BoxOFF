@@ -4260,12 +4260,14 @@ static TILES: Mutex<TilePool> = Mutex::new(TilePool {
 
 static VRAM_TILES_BYTES: AtomicU64 = AtomicU64::new(0);
 static VRAM_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
+static VRAM_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// `(vram_tiles_bytes, demoted_tiles_count)` for memory diagnostics.
-pub(crate) fn vram_tile_stats() -> (u64, u64) {
+/// `(vram_tiles_bytes, demoted_tiles_count, promoted_tiles_count)` for memory diagnostics.
+pub(crate) fn vram_tile_stats() -> (u64, u64, u64) {
     (
         VRAM_TILES_BYTES.load(Ordering::Relaxed),
         VRAM_DEMOTIONS.load(Ordering::Relaxed),
+        VRAM_PROMOTIONS.load(Ordering::Relaxed),
     )
 }
 
@@ -4487,6 +4489,270 @@ fn new_tile(want_vram: bool) -> Option<Tile> {
     })
 }
 
+#[cfg(windows)]
+fn new_l1_tile_only() -> Option<Tile> {
+    let limit_mb = vram_tiles_limit_mb();
+    if limit_mb == 0 {
+        return None;
+    }
+    let completed = host().map_or(0, crate::host::Host::completed_fence);
+    {
+        let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(tile) = try_pop_existing_tile(&mut pool, completed, true) {
+            return Some(tile);
+        }
+        if (VRAM_TILES_BYTES.load(Ordering::Relaxed) >> 20) >= limit_mb {
+            return None;
+        }
+    }
+    let _serial = HEAP_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(tile) = try_pop_existing_tile(&mut pool, completed, true) {
+            return Some(tile);
+        }
+        if (VRAM_TILES_BYTES.load(Ordering::Relaxed) >> 20) >= limit_mb {
+            return None;
+        }
+    }
+    let made = alloc_tile_heap(true)?;
+    let mut pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+    let data = made.2;
+    let h = pool.heaps.len();
+    pool.heaps.push(made);
+    pool.l1_heaps += 1;
+    pool.l1_head = Some((h, 1));
+    crate::memstat::add(&crate::memstat::SHADOWS, PAGE as u64);
+    crate::memstat::add(&VRAM_TILES_BYTES, PAGE as u64);
+    Some(Tile {
+        data,
+        heap: h,
+        offset: 0,
+        vram: true,
+        used: 0,
+    })
+}
+
+#[cfg(windows)]
+unsafe fn copy_to_wc_page(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
+        // SAFETY: `src` (64 KiB WB tile) and `dst` (64 KiB aligned WC tile) are valid non-overlapping `PAGE`-byte mappings.
+        unsafe {
+            let mut off = 0usize;
+            while off < PAGE {
+                let v0 = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+                let v1 = _mm_loadu_si128(src.add(off + 16).cast::<__m128i>());
+                let v2 = _mm_loadu_si128(src.add(off + 32).cast::<__m128i>());
+                let v3 = _mm_loadu_si128(src.add(off + 48).cast::<__m128i>());
+                _mm_stream_si128(dst.add(off).cast::<__m128i>(), v0);
+                _mm_stream_si128(dst.add(off + 16).cast::<__m128i>(), v1);
+                _mm_stream_si128(dst.add(off + 32).cast::<__m128i>(), v2);
+                _mm_stream_si128(dst.add(off + 48).cast::<__m128i>(), v3);
+                off += 64;
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: `src` and `dst` span `PAGE` non-overlapping valid bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, PAGE);
+    }
+}
+
+#[cfg(windows)]
+fn promote_l0_tiles(frame: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if LAST.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    let limit_mb = vram_tiles_limit_mb();
+    if limit_mb == 0 || (VRAM_TILES_BYTES.load(Ordering::Relaxed) >> 20) >= limit_mb {
+        return;
+    }
+    let Some(host) = host() else { return };
+    if !host.gpu_upload {
+        return;
+    }
+    let can_alloc_heap = crate::host::video_memory().is_none_or(|[local, _]| {
+        local.1 == 0 || local.0.saturating_add(vram_headroom_bytes(local.1)) <= local.1
+    });
+    if !can_alloc_heap {
+        let pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        let has_free = !pool.free_l1.free.is_empty()
+            || !pool.free_l1.pending.is_empty()
+            || pool.l1_head.is_some_and(|(_, used)| used < POOL_TILES);
+        if !has_free {
+            return;
+        }
+    }
+    const BATCH_MOST: usize = 512;
+    let mut batches: Vec<(Arc<Shadow>, Vec<u32>)> = Vec::new();
+    let mut total = 0usize;
+    for shadow in sparse_all() {
+        if total >= BATCH_MOST {
+            break;
+        }
+        if shadow.gone.load(Ordering::Relaxed) || shadow.pending_len.load(Ordering::Relaxed) != 0 {
+            continue;
+        }
+        let Some(s) = &shadow.sparse else { continue };
+        if s.of.is_some() {
+            continue;
+        }
+        let start = shadow.start as usize;
+        let mut cands: Vec<(u32, u64)> = {
+            let card_owned = shadow.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+            let tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            tiles
+                .iter()
+                .filter(|&(&at, t)| {
+                    if t.vram || s.is_l0_pinned(at) || s.has_before(at) {
+                        return false;
+                    }
+                    let lo = start + at as usize * PAGE;
+                    card_owned.overlapping(lo, lo + PAGE).next().is_none()
+                })
+                .map(|(&at, t)| (at, t.used))
+                .collect()
+        };
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_unstable_by_key(|&(at, _)| at);
+        let mut gone_until = 0usize;
+        cands.retain(|&(at, _)| {
+            let address = start + at as usize * PAGE;
+            if address < gone_until {
+                return false;
+            }
+            if let Some(end) = unmapped(address) {
+                gone_until = end;
+                return false;
+            }
+            true
+        });
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_unstable_by_key(|&(_, used)| std::cmp::Reverse(used));
+        cands.truncate(BATCH_MOST - total);
+        total += cands.len();
+        batches.push((shadow, cands.into_iter().map(|(at, _)| at).collect()));
+    }
+    if total == 0 {
+        return;
+    }
+    let mut l1_pool = Vec::with_capacity(total);
+    for _ in 0..total {
+        let Some(t) = new_l1_tile_only() else {
+            break;
+        };
+        l1_pool.push(t);
+    }
+    if l1_pool.is_empty() {
+        return;
+    }
+    let mut retired = Vec::with_capacity(l1_pool.len());
+    {
+        let _submitted = host.lock_submitted_no_drain();
+        let mut copied_any = false;
+        let mut remapped_batches: Vec<(Arc<Shadow>, Vec<(u32, Tile)>)> = Vec::new();
+        for (shadow, cands) in batches {
+            if l1_pool.is_empty() {
+                break;
+            }
+            if shadow.gone.load(Ordering::Relaxed)
+                || !shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            {
+                continue;
+            }
+            let Some(s) = &shadow.sparse else { continue };
+            let start = shadow.start as usize;
+            let mut remapped = Vec::new();
+            {
+                let card_owned = shadow.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+                for at in cands {
+                    let Some(mut l1_tile) = l1_pool.pop() else {
+                        break;
+                    };
+                    let lo = start + at as usize * PAGE;
+                    let card_free = card_owned.overlapping(lo, lo + PAGE).next().is_none();
+                    match tiles.get_mut(&at) {
+                        Some(cur)
+                            if card_free
+                                && !cur.vram
+                                && !s.is_l0_pinned(at)
+                                && !s.has_before(at) =>
+                        {
+                            let old = *cur;
+                            // SAFETY: `lock_submitted_no_drain` prevents concurrent CPU tile
+                            // updates; read-only (`!l0_pinned`, `!has_before`, `!card_owned`)
+                            // tiles are not written by in-flight shaders, `UpdateTileMappings`
+                            // orders after already-queued GPU work, and `old` retires past
+                            // `in_flight_fence`.
+                            unsafe {
+                                copy_to_wc_page(old.data as *const u8, l1_tile.data as *mut u8);
+                            }
+                            copied_any = true;
+                            l1_tile.used = old.used;
+                            *cur = l1_tile;
+                            remapped.push((at, l1_tile));
+                            retired.push(old);
+                        }
+                        _ => l1_pool.push(l1_tile),
+                    }
+                }
+            }
+            if !remapped.is_empty() {
+                remapped_batches.push((shadow, remapped));
+            }
+        }
+        if copied_any {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: orders streaming WC stores before `UpdateTileMappings` exposes the L1 pages to GPU.
+            unsafe {
+                core::arch::x86_64::_mm_sfence();
+            }
+        }
+        for (shadow, remapped) in remapped_batches {
+            VRAM_PROMOTIONS.fetch_add(remapped.len() as u64, Ordering::Relaxed);
+            map_tiles(&shadow.buffer, &remapped);
+            if let Some(s) = &shadow.sparse {
+                for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    let shift = ((alias.start - shadow.start) / PAGE as u64) as u32;
+                    let shifted: Vec<(u32, Tile)> = remapped
+                        .iter()
+                        .filter(|&&(at, _)| at >= shift)
+                        .map(|&(at, t)| (at - shift, t))
+                        .collect();
+                    if !shifted.is_empty() {
+                        map_tiles(&alias.buffer, &shifted);
+                    }
+                }
+            }
+        }
+    }
+    if !l1_pool.is_empty() {
+        drop(RetiredTiles {
+            fence: 0,
+            tiles: l1_pool,
+        });
+    }
+    if !retired.is_empty() {
+        let fence = crate::host::in_flight_fence()
+            .max(crate::host::finished_fence())
+            .saturating_add(8);
+        crate::host::retire(RetiredTiles {
+            fence,
+            tiles: retired,
+        });
+    }
+}
+
 /// Which tiles are given back (`VICTORY_SWEEP_TILES`): 0 none, 1 those
 /// nothing has asked about for 120 frames, 2 those nothing has asked about
 /// for 600 frames AND whose title memory is no longer there.
@@ -4540,6 +4806,10 @@ fn take_and_unmap<T>(
 /// Gives back the tiles nothing has asked about for some frames: what
 /// viewed them is gone. At the present of `frame`.
 pub(crate) fn sweep(frame: u64) {
+    #[cfg(windows)]
+    if frame.is_multiple_of(32) {
+        promote_l0_tiles(frame);
+    }
     const EVERY: u64 = 32;
     let mode = sweeps();
     if !frame.is_multiple_of(EVERY) || mode == 0 {

@@ -1227,6 +1227,13 @@ impl HostHeap {
             ptr: start + u64::from(index) * u64::from(self.step),
         }
     }
+
+    /// Direct CPU descriptor handle for `index` in the shader-visible heap.
+    pub(crate) fn shader_cpu_handle(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + index as usize * self.step as usize,
+        }
+    }
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {

@@ -264,7 +264,14 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let committed = dir.join(format!("v{number}"));
+    std::fs::rename(&staged, &committed)?;
+    tracing::info!(
+        container = name,
+        version = number,
+        path = %committed.display(),
+        "game save committed"
+    );
     step();
     Ok(())
 }

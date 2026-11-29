@@ -929,16 +929,18 @@ impl GatherSet {
         }
     }
 
-    /// A set of one run inside a list ([`gather_runs`]): `RUN_MOST` slots,
+    /// A set of one run inside a list ([`gather_runs`]): `most` slots,
     /// its 8-byte table initialized to "no record" (`0xff`) until later calls
     /// take slots.
     pub(crate) fn new_run(
         sources: Vec<(u64, ID3D12Resource, u64)>,
         scratch: ID3D12Resource,
         (table_gpu, table): (u64, *mut u8),
+        most: u32,
     ) -> Self {
-        // SAFETY: the table holds `RUN_MOST` 8-byte entries of upload memory.
-        unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 8) };
+        let most = most.clamp(RUN_MIN, RUN_MOST);
+        // SAFETY: the table holds `most` 8-byte entries of upload memory.
+        unsafe { std::ptr::write_bytes(table, 0xff, most as usize * 8) };
         // SAFETY: live D3D12 buffer resource.
         let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
         Self {
@@ -947,12 +949,16 @@ impl GatherSet {
             scratch_gpu,
             table_gpu,
             table: table as usize,
-            most: RUN_MOST,
-            cap: RUN_MOST * GATHER_STRIDE,
+            most,
+            cap: most * GATHER_STRIDE,
             next_dst: 0,
             fixed_sources: true,
             slots: Default::default(),
         }
+    }
+
+    pub(crate) fn most(&self) -> u32 {
+        self.most
     }
 
     pub(crate) fn records(&self) -> u32 {
@@ -981,11 +987,14 @@ impl GatherSet {
         self.slots.clear();
     }
 
-    pub(crate) fn reset_run(&mut self, (table_gpu, table): (u64, *mut u8)) {
-        // SAFETY: the table holds `RUN_MOST` 8-byte entries of upload memory.
-        unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 8) };
+    pub(crate) fn reset_run(&mut self, (table_gpu, table): (u64, *mut u8), most: u32) {
+        let most = most.clamp(RUN_MIN, RUN_MOST);
+        // SAFETY: the table holds `most` 8-byte entries of upload memory.
+        unsafe { std::ptr::write_bytes(table, 0xff, most as usize * 8) };
         self.table_gpu = table_gpu;
         self.table = table as usize;
+        self.most = most;
+        self.cap = most * GATHER_STRIDE;
         self.next_dst = 0;
         self.fixed_sources = true;
         self.slots.clear();
@@ -1039,7 +1048,8 @@ impl GatherSet {
     }
 }
 
-/// The slots of a run's set ([`gather_runs`]): 8 groups of 64 threads.
+/// Initial and maximum slots of a run's set ([`gather_runs`]): 1..=8 groups of 64 threads.
+pub(crate) const RUN_MIN: u32 = 64;
 pub(crate) const RUN_MOST: u32 = 512;
 pub(crate) static GATHER_RUN_STATS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -1094,14 +1104,14 @@ pub(crate) fn record_run(
         emit_pre_clamp_barriers(l, list7, &set.scratch, before, taken);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstant(0, RUN_MOST, 0);
+        l.SetComputeRoot32BitConstant(0, set.most, 0);
         for (i, &gpu) in srcs.iter().enumerate() {
             l.SetComputeRootShaderResourceView((1 + i) as u32, gpu);
         }
         l.SetComputeRootShaderResourceView(9, set.table_gpu);
         l.SetComputeRootUnorderedAccessView(10, dst_gpu);
         l.SetComputeRootUnorderedAccessView(11, budget);
-        l.Dispatch(RUN_MOST.div_ceil(64), 1, 1);
+        l.Dispatch(set.most.div_ceil(64), 1, 1);
         l.ResourceBarrier(&[after]);
     }
     true

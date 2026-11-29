@@ -769,15 +769,35 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             let mut null_uav = false;
             let mut has_tex_uav = false;
             let mut buf_after_states = 0u32;
+            let has_dirty_twins = list.has_dirty_twins();
+            let active_heap = has_dirty_twins.then(|| state.active_view_heap()).flatten();
             for b in barriers {
                 if b.kind == 2 && b.first.is_null() {
                     null_uav = true;
                     push_host(*b);
                     continue;
                 }
+                if has_dirty_twins && b.kind == 0 && (b.flags & 1) == 0 && !b.first.is_null() {
+                    let wanted = crate::host::texture_state(b.last as u32);
+                    if (wanted & (0x20 | 0x40 | 0x80 | 0x800 | 0x2000)) != 0 {
+                        crate::twin::resolve_resource(list, b.first, active_heap.as_ref());
+                    }
+                }
                 if let Some(hb) = host_barrier(list, b) {
                     if hb.kind == 2 && !hb.first.is_null() {
                         has_tex_uav = true;
+                        if has_dirty_twins {
+                            crate::twin::push_uav_barriers(list, b.first, |ptr| {
+                                push_host(Barrier {
+                                    kind: 2,
+                                    flags: 0,
+                                    first: ptr,
+                                    second: 0,
+                                    last: 0,
+                                });
+                                true
+                            });
+                        }
                     }
                     push_host(hb);
                     continue;
@@ -917,6 +937,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     unsafe { l7.Barrier(&[group]) };
                 }
             }
+            if let Some(switched_heap) = list.take_twin_resolved() {
+                state.twin_state_lost(list, switched_heap);
+            }
         });
     }
     0
@@ -926,6 +949,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     if !resource.is_null() {
+        if list.has_dirty_twins() {
+            crate::twin::resolve_resource(list, resource, None);
+        }
         crate::resource::note_written(resource, state);
     }
     list.queue_transition(resource, state);
@@ -985,6 +1011,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 return;
             }
             list.count_work();
+            if dst != src && list.has_dirty_twins() {
+                crate::twin::discard_resource(list, dst);
+            }
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
@@ -996,6 +1025,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            if let Some(switched_heap) = list.take_twin_resolved() {
+                state.twin_state_lost(list, switched_heap);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1671,6 +1703,28 @@ extern "system" fn clear_rtv(
     let _ = (this, handle, color, count, rects);
 }
 
+#[cfg(windows)]
+fn dsv_covers_mip0_slice0(
+    desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    match desc {
+        None => true,
+        Some(d) if d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D => {
+            // SAFETY: `ViewDimension == TEXTURE2D` selects `Texture2D`.
+            unsafe { d.Anonymous.Texture2D.MipSlice == 0 }
+        }
+        Some(d) if d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: `ViewDimension == TEXTURE2DARRAY` selects `Texture2DArray`.
+            unsafe {
+                let a = d.Anonymous.Texture2DArray;
+                a.MipSlice == 0 && a.FirstArraySlice == 0 && a.ArraySize > 0
+            }
+        }
+        _ => false,
+    }
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -1683,11 +1737,8 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
-    {
+    with_state(this, |list, state| {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let Some(list) = host_list(this) else {
-            return;
-        };
         list.count_work();
         let Some(record) = crate::descriptor::dsv_record(handle) else {
             return;
@@ -1702,16 +1753,35 @@ extern "system" fn clear_dsv(
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
+        let dsv_desc = record.depth_desc();
+        if list.has_dirty_twins() {
+            let cleared_planes = if rects.is_none() && dsv_covers_mip0_slice0(dsv_desc.as_ref()) {
+                let ro = dsv_desc.as_ref().map_or(0, |d| d.Flags.0 as u8 & 0b11);
+                (flags as u8 & 0b11) & !ro
+            } else {
+                0
+            };
+            let active_heap = state.active_view_heap();
+            crate::twin::resolve_for_clear(
+                list,
+                record.resource,
+                cleared_planes,
+                active_heap.as_ref(),
+            );
+        }
         const DEPTH_WRITE: u32 = 0x10;
-        ensure_state(&list, record.resource, DEPTH_WRITE);
+        ensure_state(list, record.resource, DEPTH_WRITE);
         list.flush_barriers();
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(texture, dsv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
-    }
+        if let Some(switched_heap) = list.take_twin_resolved() {
+            state.twin_state_lost(list, switched_heap);
+        }
+    });
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
@@ -2659,6 +2729,21 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             list.close_runs_on_sync(true);
             with_state_held(this, |_, state| state.synced());
         }
+        if list.has_dirty_twins() && (scan.access_after & (0x20 | 0x100 | 0x800 | 0x2000)) != 0 {
+            with_state_held(this, |list, state| {
+                let active_heap = state.active_view_heap();
+                if scan.tex_all_resolved && scan.tex_len > 0 {
+                    for &r in &scan.tex_res[..scan.tex_len] {
+                        crate::twin::resolve_resource(list, r, active_heap.as_ref());
+                    }
+                } else {
+                    crate::twin::resolve_all_with_heap(list, active_heap.as_ref());
+                }
+                if let Some(switched_heap) = list.take_twin_resolved() {
+                    state.twin_state_lost(list, switched_heap);
+                }
+            });
+        }
         if !scan.needs_buf && !scan.needs_tex {
             UAV_BARRIERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -2667,14 +2752,29 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         if elide && !scan.needs_buf && scan.needs_tex && scan.tex_all_resolved && scan.tex_len > 0 {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             use windows::core::Interface;
-            let mut host_bars = [UAV_BARRIER; 8];
+            let mut host_bars = [UAV_BARRIER; 24];
             let mut n = 0usize;
             let mut all_ok = true;
             for &r in &scan.tex_res[..scan.tex_len] {
                 if let Some(h) = crate::resource::host_resource(r) {
+                    if n >= host_bars.len() {
+                        all_ok = false;
+                        break;
+                    }
                     list.keep(h);
                     host_bars[n].first = h.as_raw().cast_const().cast();
                     n += 1;
+                    if !crate::twin::push_uav_barriers(list, r, |ptr| {
+                        if n >= host_bars.len() {
+                            return false;
+                        }
+                        host_bars[n].first = ptr;
+                        n += 1;
+                        true
+                    }) {
+                        all_ok = false;
+                        break;
+                    }
                 } else {
                     all_ok = false;
                     break;

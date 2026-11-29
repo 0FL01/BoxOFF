@@ -319,10 +319,12 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    let mut pool_check_patched = false;
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            pool_check_patched = true;
         }
     }
     if let Some(s) = asked_render_scale() {
@@ -333,6 +335,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+        if !pool_check_patched {
+            asked.push((&POOL_CHECK, pool_check_code(), format!("upscaler {kind}")));
+        }
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
