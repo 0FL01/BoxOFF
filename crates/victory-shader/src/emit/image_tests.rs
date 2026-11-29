@@ -306,6 +306,18 @@ fn f(x: f32) -> u32 {
     x.to_bits()
 }
 
+#[test]
+fn image_resinfo_returns_zero_depth_for_a_2d_view() {
+    let host = Host::new(false).expect("hardware adapter for resinfo regression");
+    let pixels = [[0.0; 4]; 6];
+    let result = run(&host, mimg("image_get_resinfo", 15), &[],
+        (View::Texture(3, 2, &pixels), View::RawUav((LANES * 4) as u32)),
+        point(false), &[[0; ADDR]; LANES]).expect("resinfo dispatch");
+    for (lane, dimensions) in result.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*dimensions, [3, 2, 0, 1], "lane {lane}");
+    }
+}
+
 /// f16 bits of a power of two or 0 (the gradients below).
 fn h(x: f32) -> u32 {
     let b = x.to_bits();

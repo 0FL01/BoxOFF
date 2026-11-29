@@ -1442,12 +1442,13 @@ impl<'a> Lower<'a> {
             // other half of a wave64.
             let in_half = |i: &Inst| {
                 i.name().starts_with("ds_swizzle")
+                    || matches!(i.name(), "ds_permute_b32" | "ds_bpermute_b32")
                     || implicit_derivatives(i.name())
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
             };
             let whole = |i: &Inst| {
                 let n = i.name();
-                n.contains("permute")
+                (n.contains("permute") && !matches!(n, "ds_permute_b32" | "ds_bpermute_b32"))
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     // Its derivatives are the quad's.
@@ -4536,6 +4537,10 @@ impl<'a> Lower<'a> {
             111,
             &[],
         );
+        self.lane_bit_at(at, lane, lo, hi)
+    }
+
+    fn lane_bit_at(&mut self, at: usize, lane: V, lo: V, hi: Option<V>) -> V {
         let (k31, k32, one, z) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -5529,6 +5534,20 @@ impl<'a> Lower<'a> {
             let r = if mesh_quad || self.helpers_read(quad) {
                 let pattern = (offset & 0x8000 != 0).then_some(offset as u8);
                 self.quad_pick(x, src, pattern)
+            } else if self.s.threads.is_some() && !self.console_cf {
+                // Absent or EXEC-masked compute source lanes return zero. Do
+                // not read an inactive DXIL lane (its value is undefined).
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let i32t = self.s.t.i32;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let lo = self.s.m.extract(c, ballot, 0);
+                let hi = (self.s.wave_size == Some(64)).then(|| self.s.m.extract(c, ballot, 1));
+                let active = self.lane_bit_at(c, src, lo, hi);
+                let safe = self.s.m.select(c, active, src, lane);
+                let read = self.read_lane(x, safe);
+                let zero = self.s.m.i32(0);
+                self.s.m.select(c, active, read, zero)
             } else {
                 self.read_lane(x, src)
             };
@@ -5536,29 +5555,90 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if name == "ds_bpermute_b32" {
-            // Each lane reads the data of the lane it names (times 4): 0 if
-            // that one does not run this.
+        if name == "ds_permute_b32" {
+            // RDNA2 scatter: each 32-lane half independently picks the highest
+            // active sender targeting each destination (zero if no sender).
             self.cross_lane(false)?;
-            if self.split {
-                return Err("a lane permutation in a wave64 program split in halves");
+            let addr = self.vgprs(inst, addr.as_ref().ok_or("a scatter address")?, 1)?[0];
+            let data = self.vgprs(inst, data.first().ok_or("scatter data")?, 1)?[0];
+            let (by, two, k32, zero) = (self.s.m.i32(offset), self.s.m.i32(2), self.s.m.i32(32), self.s.m.i32(0));
+            let bytes = self.s.m.bin(c, Bin::Add, addr, by);
+            let target = self.s.m.bin(c, Bin::LShr, bytes, two);
+            let lane = self.lane_index();
+            let half = self.s.m.bin(c, Bin::And, lane, k32);
+            let upper = self.s.m.cmp(c, pred::NE, half, zero);
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = |l: &mut Self, test: V| {
+                let vote = l.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[test]);
+                let lo = l.s.m.extract(c, vote, 0);
+                if l.s.wave_size == Some(64) {
+                    let hi = l.s.m.extract(c, vote, 1);
+                    l.s.m.select(c, upper, hi, lo)
+                } else { lo }
+            };
+            let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let mut senders = ballot(self, on);
+            let ones = self.s.m.i32(u32::MAX);
+            for bit in 0..5 {
+                let mask = self.s.m.i32(1 << bit);
+                let target_bit = self.s.m.bin(c, Bin::And, target, mask);
+                let set = self.s.m.cmp(c, pred::NE, target_bit, zero);
+                let votes = ballot(self, set);
+                let inverse = self.s.m.bin(c, Bin::Xor, votes, ones);
+                let lane_bit = self.s.m.bin(c, Bin::And, lane, mask);
+                let take_set = self.s.m.cmp(c, pred::NE, lane_bit, zero);
+                let matching = self.s.m.select(c, take_set, votes, inverse);
+                senders = self.s.m.bin(c, Bin::And, senders, matching);
             }
+            let leading = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[senders]);
+            let last = self.s.m.i32(31);
+            let winner = self.s.m.bin(c, Bin::Sub, last, leading);
+            let winner = self.s.m.bin(c, Bin::Or, half, winner);
+            let any = self.s.m.cmp(c, pred::NE, senders, zero);
+            let safe = self.s.m.select(c, any, winner, lane);
+            let value = self.read_lane(data, safe);
+            let result = self.s.m.select(c, any, value, zero);
+            self.write(inst, Reg::V(dst_reg.ok_or("a scatter result")?), result, guard);
+            return Ok(());
+        }
+        if name == "ds_bpermute_b32" {
+            // RDNA2 gather is half-local even in wave64; a nonparticipating
+            // source (EXEC or host divergence) supplies zero, not undef.
+            self.cross_lane(false)?;
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permutation address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("permutation data")?, 1)?[0];
             let (by, two, last) = (
                 self.s.m.i32(offset),
                 self.s.m.i32(2),
-                self.s.m.i32(self.wave() - 1),
+                self.s.m.i32(31),
             );
             let at = self.s.m.bin(c, Bin::Add, at, by);
             let at = self.s.m.bin(c, Bin::LShr, at, two);
-            let src = self.s.m.bin(c, Bin::And, at, last);
+            let bit = self.s.m.bin(c, Bin::And, at, last);
+            let lane = self.lane_index();
+            let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let vote = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let lo = self.s.m.extract(c, vote, 0);
             let z = self.s.m.i32(0);
-            let x = match guard {
-                Some(g) => self.s.m.select(c, g, x, z),
-                None => x,
+            let (src, mask) = if self.s.wave_size == Some(64) {
+                let k32 = self.s.m.i32(32);
+                let half = self.s.m.bin(c, Bin::And, lane, k32);
+                let upper = self.s.m.cmp(c, pred::NE, half, z);
+                let hi = self.s.m.extract(c, vote, 1);
+                (self.s.m.bin(c, Bin::Or, half, bit), self.s.m.select(c, upper, hi, lo))
+            } else {
+                (bit, lo)
             };
-            let r = self.read_lane(x, src);
+            let shifted = self.s.m.bin(c, Bin::LShr, mask, bit);
+            let one = self.s.m.i32(1);
+            let active = self.s.m.bin(c, Bin::And, shifted, one);
+            let active = self.s.m.cmp(c, pred::NE, active, z);
+            let safe = self.s.m.select(c, active, src, lane);
+            let read = self.read_lane(x, safe);
+            let r = self.s.m.select(c, active, read, z);
             let reg = dst_reg.ok_or("a permutation result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -6356,7 +6436,7 @@ impl<'a> Lower<'a> {
         }
         let m = &mut self.s.m;
         let _ = m;
-        let (r, carry): (V, Option<V>) = match name {
+        let (r, scc_value): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
             "s_cmov_b32" | "s_cmovk_i32" => {
@@ -6400,18 +6480,30 @@ impl<'a> Lower<'a> {
                     src32(self, 1)?
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
-                let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                let overflow = if name == "s_add_u32" {
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let br = self.s.m.bin(c, Bin::Xor, b, r);
+                    let signs = self.s.m.bin(c, Bin::And, ar, br);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, signs, zero)
                 };
-                (r, carry)
+                (r, Some(overflow))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let overflow = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, signs, zero)
+                };
+                (r, Some(overflow))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6586,7 +6678,7 @@ impl<'a> Lower<'a> {
         };
         self.set(lo, Val::I32(r));
         if let Some(scc) = scc {
-            let val = match carry {
+            let val = match scc_value {
                 Some(k) => Val::Bit(k),
                 None if matches!(
                     name,
@@ -9241,16 +9333,14 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
-                let make_inf = {
-                    let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
-                    self.s.m.bin(c, Bin::Or, t, q_nan)
-                };
+                let make_inf = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
+                let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);
@@ -12379,8 +12469,8 @@ impl<'a> Lower<'a> {
         };
         if op == 72 {
             // Width, height, depth or layers, levels (per dmask) of the level
-            // in the first address: DXIL's dimensions; a channel DXIL leaves
-            // out reads 1 (UAVs: one level).
+            // in the first address: non-cube unused extents read zero; a UAV
+            // reports one level. Keep the console's explicit cube face count.
             let h = self.handle(site, src, false, props)?;
             let mip = if uav || matches!(kind, 3 | 8) {
                 self.s.m.undef(self.s.t.i32)
@@ -12406,8 +12496,10 @@ impl<'a> Lower<'a> {
                     // GCN3 §12.16 / RDNA3 §10.1 / LLPC / RADV / gfx1031:
                     // cubemap resinfo reports face count (6), not 1.
                     self.s.m.i32(6)
-                } else if ch == 3 && uav || !present[ch as usize] {
+                } else if ch == 3 && uav {
                     one
+                } else if !present[ch as usize] {
+                    self.s.m.i32(0)
                 } else {
                     self.s.m.extract(c, d, ch)
                 };

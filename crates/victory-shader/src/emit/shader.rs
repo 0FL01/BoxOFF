@@ -547,38 +547,34 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
-    /// Aligns unused components in packed pixel-shader input registers to the
-    /// interpolation mode used by active siblings in the same register.
-    fn align_packed_pixel_inputs(&mut self) {
-        if !self.pixel {
-            return;
-        }
+    /// A packed signature row has one interpolation mode. Integer/front-face
+    /// elements force constant; otherwise a used element supplies the mode of
+    /// unread siblings. Also applies to the producer's non-pixel outputs.
+    fn align_packed_interpolation(&mut self) {
         // Reading a per-vertex value with attributeAtVertex needs a
         // constant input, even when the source declaration was smooth.
         // D3D requires all components packed into the same register to
         // share a mode, including the ones the shader never reads.
-        for index in 0..self.inputs.len() {
-            let unused = &self.inputs[index];
-            if unused.kind != 0 || unused.usage != 0 || unused.row.is_none() {
+        let elems = if self.pixel { &mut self.inputs } else { &mut self.outputs };
+        for index in 0..elems.len() {
+            let elem = &elems[index];
+            if elem.interp == 0 || elem.row.is_none() {
                 continue;
             }
-            let mut modes = self
-                .inputs
-                .iter()
-                .filter(|e| e.row == unused.row && e.usage != 0)
-                .map(|e| e.interp);
-            if let Some(mode) = modes.next()
-                && (mode == 1 || unused.comp == 9)
-                && modes.all(|other| other == mode)
-            {
-                self.inputs[index].interp = mode;
+            if elems.iter().any(|e| e.row == elem.row && e.interp != 0 && (e.kind == 13 || e.comp != 9)) {
+                elems[index].interp = 1;
+            } else if elem.usage == 0
+                && let Some(mode) = elems.iter()
+                    .find(|e| e.row == elem.row && e.interp != 0 && e.usage != 0)
+                    .map(|e| e.interp) {
+                elems[index].interp = mode;
             }
         }
     }
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
-        self.align_packed_pixel_inputs();
+        self.align_packed_interpolation();
         let compute = self.threads.is_some() && self.mesh.is_none() && !self.rectangles;
         if (!self.root_uavs.is_empty() || self.write_marks.is_some()) && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
@@ -1155,11 +1151,28 @@ mod tests {
         ];
         let b = s.entry;
         s.m.terminate(b, Term::Ret);
-        s.align_packed_pixel_inputs();
+        s.align_packed_interpolation();
         assert_eq!(s.inputs[0].interp, 1);
         assert_eq!(s.inputs[1].interp, 1);
         let dxil = s.finish();
         assert!(!dxil.is_empty());
+    }
+
+    #[test]
+    fn packed_integer_rows_force_constant_for_used_float_siblings_and_outputs() {
+        let elem = |name: &str, kind, comp, interp, col| SigElement {
+            name: name.into(), index: 0, kind, comp, interp, row: Some(7), col,
+            cols: 1, usage: 1, half: false,
+        };
+        for pixel in [true, false] {
+            let mut s = Shader::new(pixel);
+            let elems = vec![elem("TEXCOORD", 0, 9, 2, 0), elem("INDEX", 0, 5, 1, 1)];
+            if pixel { s.inputs = elems } else { s.outputs = elems }
+            s.align_packed_interpolation();
+            let elems = if pixel { &s.inputs } else { &s.outputs };
+            assert_eq!(elems[0].interp, 1, "pixel={pixel}");
+            assert_eq!(elems[1].interp, 1);
+        }
     }
 
     #[test]

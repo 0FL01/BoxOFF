@@ -122,7 +122,6 @@ ds_or_rtn_b64
 ds_or_src2_b32
 ds_or_src2_b64
 ds_ordered_count
-ds_permute_b32
 ds_read_addtid_b32
 ds_read_i16
 ds_read_i8
