@@ -338,9 +338,24 @@ using the existing configuration and one persistent prefix/profile.
   upgrading it fixed the separate vs_5_1 dependency problem, not this Vulkan fault.
   The fault also occurred before MangoHud was enabled. No GPU/memory algorithm
   or title executable was patched for these tests.
+- The final (fourth) approved run used the matched vkd3d-proton 3.2 DLL pair
+  `2576c0b4adfae4a76d4c89d8cf5ec4f5ca795cff` from installed Proton Experimental,
+  retaining Proton 11.0 Wine and the same prefix/profile. It passed that mesh
+  pipeline crash site and created further 3D pipelines, then exited **5**, not 3:
+  a title null write at `+0x23cf683`, called from `+0x2215c35` / `+0x2215eca`.
+  Follow-up **offline** inspection matches the existing loader watchdog hook's
+  exact fault/caller offsets and byte signatures (`hooks.rs`). This is the title's
+  deliberate watchdog termination after no main-thread progress, not evidence of
+  a new arbitrary memory-corruption bug. The underlying long stall is unresolved.
+  `VICTORY_NO_WATCHDOG=1` already offers a build/byte-checked compatibility hook;
+  it was not enabled in those runs. Disarming it will not cure a real deadlock.
+- Both original Proton 11 DLLs and the new matched pair were retained externally.
+  The interrupted post-run pinned-runtime HLE check did **not** finish and is not
+  additional passing evidence. The later Linux/RDNA2 goal owns the next no-game
+  stack/prewarm checks; any new game launch requires fresh explicit approval.
 
 Logs, input recordings and game-only screenshots are outside the source tree,
 under the local `BOXON_INPUT_DIR` in `smoke-*` directories. Menu/loading FPS is
 not reported as gameplay performance. In-world walking/aim/fire/vehicles,
 subjective sensitivity, map/phone semantics and gameplay replay remain unverified
-until the graphics-runtime blocker is removed.
+until a separately approved run reaches a valid, controllable world frame.

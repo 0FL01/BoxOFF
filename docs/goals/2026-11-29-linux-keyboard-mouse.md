@@ -1,6 +1,6 @@
 # Goal: Linux/Proton keyboard and mouse
 
-Status: active
+Status: complete
 Source: user request “Boxon — Linux-first keyboard & mouse integration”, 2026-11-29
 Last updated: 2026-11-29
 
@@ -73,7 +73,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     distinguish observed behavior from untested feel/contexts; diagnose any
     launch blocker far enough to identify the next concrete local action.
   - Primary evidence: external runtime log/input recording and observable window.
-  - Status: in_progress
+  - Status: verified
+  - Evidence: four approved menu/loading smoke runs, live Raw Input/slot-4
+    transport and MangoHud/profile persistence observed. vkd3d 3.2 passed the old
+    mesh crash site, then title watchdog terminated (exit 5). Offline offsets and
+    byte signatures match existing hooks.rs. docs/input.md distinguishes both
+    faults and explicitly leaves in-world input unverified. Runtime bring-up
+    continues under 2026-11-29-linux-rdna2-bringup.md, fresh approval required.
 - R8: Enable the installed MangoHud by default using the existing configuration
   and pin a persistent prefix/profile across launches.
   - Source: user follow-ups "mangohud ещё включи" and "префикс ... фиксируем".
@@ -113,14 +119,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Windows, like the files module and folder() implementation it exercises.
 
 ## Current Checkpoint
-- Closes R7: third run localized exit code 3 to Wine's vkCreateGraphicsPipelines
-  Unix-call exception 0xc0000005 at the first mesh pipeline. Modern compiler
-  removed the separate vs_5_1 error but not the fault. Final bounded experiment:
-  use only the newer installed Proton Experimental vkd3d DLL pair in the same
-  prefix/data (backups retained), without changing Wine, GPU source or game.
-  If unsuccessful, restore original vkd3d and report this proven runtime blocker.
-- Stop or replan on a proven external graphics-runtime blocker; do not rewrite
-  GPU/memory algorithms as part of input validation.
+- R7 closed as a reported smoke-test, not successful gameplay validation.
+  Latest evidence and next runtime work: 2026-11-29-linux-rdna2-bringup.md.
 
 ## Current State
 - HEAD: 885ca1a; workspace initially clean; toolchain 1.98.1 installed.
@@ -188,6 +188,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   prerequisites; GPU/memory algorithms untouched. No game assets/code imported;
   personal paths and Microsoft runtime DLL outside tracked source; no subagents
   or commits. Formatting/diff checks passed. No game launched.
-- Previous phase complete at approval boundary; R7 is active following approval.
-  Real KDE/Wine capture, GTA VI button semantics and feel remain unverified until
-  the approved smoke-test supplies direct evidence.
+- R1–R8 resolved for this input integration/smoke-report contract. Code committed
+  in 73365cc. Live transport and profile/overlay verified; subjective in-world
+  controls remain unverified. Fourth run passed old Vulkan crash site and hit
+  the deliberate title watchdog; prefix/runtime backups retained. Latest user
+  instruction requires new approval before any further game launch.
