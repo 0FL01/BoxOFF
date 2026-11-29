@@ -45,6 +45,14 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! The alpha-light volume and the accumulated reflection history are separate
+//! outputs: guarding a ray miss does not guard either of them. Optional
+//! `VICTORY_AMBIENT_ALPHA=<multiple>` and `VICTORY_REFLECT_MOST=<multiple>`
+//! bound them after their last writer, relative to the room estimate. Adapted
+//! from BrayanOfficiel/VIctory-linux patch 24 (16ebc914fa83), after
+//! KyleS98/VIctory-Neo a6e85c6 and ubiquitarianism/leonida ce55bf1c/915f7654
+//! (GPL-3.0-or-later). Both are off unless explicitly set.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
@@ -85,6 +93,10 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Last writer of the light on transparent surfaces and particles.
+    Alpha,
+    /// Packed reflection history, downstream of miss and screen-space resolve.
+    History,
 }
 
 /// The program's part in this, by its name in the container.
@@ -96,18 +108,22 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
-    } else if is_miss(container) {
+    } else if is_variant(container, b"CS_RayMiss_") {
         Some(Role::Miss)
+    } else if is_variant(container, b"CS_SpatialFilterAlpha_") {
+        Some(Role::Alpha)
+    } else if is_variant(container, b"CS_UpdateHistory_") {
+        Some(Role::History)
     } else {
         None
     }
 }
 
-/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
-fn is_miss(container: &[u8]) -> bool {
-    const NAME: &[u8] = b"CS_RayMiss_";
-    container.windows(NAME.len() + 9).any(|w| {
-        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+/// A basename and eight hex digits of a variant's hash. SGD5 namespaces live
+/// outside the container; only the basename is present at pipeline creation.
+fn is_variant(container: &[u8], name: &[u8]) -> bool {
+    container.windows(name.len() + 9).any(|w| {
+        w.starts_with(name) && w[name.len()..name.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[name.len() + 8] == b'_'
     })
 }
 
@@ -119,6 +135,10 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Final alpha-light volume and packed R9G9B9E5 reflection history. Confirmed
+/// against the used title containers, not guessed from the resource format.
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+pub(crate) const HISTORY: (u8, u32) = (1, 40);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -233,6 +253,20 @@ fn air() -> f32 {
         }
         Err(_) => 1.5,
     })
+}
+
+fn guard_multiple(value: &str) -> f32 {
+    value.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| guard_multiple(&std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default()))
+}
+
+fn reflect_most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| guard_multiple(&std::env::var("VICTORY_REFLECT_MOST").unwrap_or_default()))
 }
 
 /// Strength and radius of the creases' shade.
@@ -491,7 +525,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(FILL)
+#if defined(RAISE) || defined(FILL) || defined(HISTORY)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -503,6 +537,28 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+#endif
+
+#ifdef HISTORY
+RWTexture2D<uint> kept : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_history(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    kept.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 c = unpack(kept[at.xy]);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    float3 room = cells[CELLS].rgb;
+    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
+    // This variant uses level for the cap; `once` keeps its original meaning
+    // in the other variants (do not reuse the donor's last root constant).
+    float cap = level * max(dot(room, LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    kept[at.xy] = pack(c);
 }
 #endif
 
@@ -651,6 +707,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    history: ID3D12PipelineState,
     fill: [ID3D12PipelineState; 2],
     #[allow(dead_code)]
     cells: ID3D12Resource,
@@ -731,6 +788,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let history = pipeline("HISTORY", s!("guard_history"))?;
     let fill = [pipeline("FILL", s!("fill"))?, pipeline("FILL\n#define VOLUME", s!("fill"))?];
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let cells = made(CELL_BYTES)?;
@@ -747,6 +805,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        history,
         fill,
         cells,
         cells_gpu,
@@ -931,6 +990,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (level, constant) = match (role, set(), specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
+        (Role::Alpha, Set::Estimate(_), _) if alpha() > 0.0 => (0.0, 0.0),
+        (Role::History, Set::Estimate(_), _) if reflect_most() > 0.0 => (reflect_most(), 0.0),
+        (Role::Alpha | Role::History, _, _) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
@@ -947,7 +1009,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     static SAID: AtomicU32 = AtomicU32::new(0);
-    if SAID.load(Ordering::Relaxed) < 5 && SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+    // One line per role: a few early Radiance/Air calls must not consume the
+    // entire log budget and hide whether Resolve/Alpha/History ever ran.
+    let bit = 1 << role as u32;
+    if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
     }
     let [strength, radius] = shade();
@@ -960,7 +1025,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     list.flush_barriers();
@@ -1007,7 +1072,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 list.clear_ambient_points();
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run_last(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(16)),
+            Role::Air | Role::Alpha => run_last(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(16)),
+            Role::History => run_last(&pass.history, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
                     let _ = list.match_or_set_ambient_points(points_key);
@@ -1076,6 +1142,19 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_UpdateHistory_e877ef6e_Wrapped.."), Some(Role::History));
+        assert_eq!(role(b"CS_UpdateHistory_unrelated"), None);
+        assert_eq!(role(b"..indirect_light_probes:CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
+    }
+
+    #[test]
+    fn optional_guard_multiples() {
+        for value in ["", "off", "0", "-1", "nan", "inf"] {
+            assert_eq!(guard_multiple(value), 0.0);
+        }
+        assert_eq!(guard_multiple(" 4 "), 4.0);
+        assert_eq!(guard_multiple("0.5"), 0.5);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

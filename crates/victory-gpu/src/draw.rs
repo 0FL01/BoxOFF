@@ -1445,7 +1445,7 @@ impl State {
         made: &[(u8, u32)],
     ) -> bool {
         use crate::ambient::{
-            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views,
+            AIR, ALPHA, DEPTH, HISTORY, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -1509,6 +1509,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Alpha => ALPHA,
+            Role::History => HISTORY,
         };
         fn stencil_view(view: Option<View>) -> bool {
             let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
@@ -1659,7 +1661,7 @@ impl State {
                     }
                     plain
                 }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Alpha | Role::History => image,
         };
         let (Some((of, image, _)), Some((seen, depth, depth_key))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -1668,7 +1670,7 @@ impl State {
             }
             return false;
         };
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::History) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let sizes = match role {
             Role::Miss => {
@@ -1690,7 +1692,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4073,13 +4075,20 @@ impl State {
             }
         };
         use crate::indirect::merge;
+        let ambient_role = (kind == DISPATCH && crate::ambient::on())
+            .then(|| p.stages.first().and_then(|s| s.shader.ambient))
+            .flatten();
         let call = merge::Call {
             calls: list.title_calls(),
             rebinds: self.rebinds(),
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
-            alone: rects_indirect || (!inline && crate::indirect::hoist_mode() == 2),
+            // A post-dispatch helper belongs between executions, never after
+            // a merged/held run. The same roles follow direct and indirect work.
+            alone: ambient_role.is_some()
+                || rects_indirect
+                || (!inline && crate::indirect::hoist_mode() == 2),
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -4259,14 +4268,9 @@ impl State {
             if !joined {
                 let has_twin = crate::twin::any_written();
                 crate::twin::commit(list);
-                let miss_role = p
-                    .stages
-                    .first()
-                    .and_then(|s| s.shader.ambient)
-                    .filter(|&role| role == crate::ambient::Role::Miss && crate::ambient::on());
-                if has_twin || miss_role.is_some() {
+                if has_twin || ambient_role.is_some() {
                     unsettle_indirect(list);
-                    if miss_role.is_some_and(|role| self.ambient(list, p, role, &compute_made)) {
+                    if ambient_role.is_some_and(|role| self.ambient(list, p, role, &compute_made)) {
                         self.host_pipeline = 0;
                         self.host_roots[1] = 0;
                         self.host_const[1].clear();
