@@ -204,6 +204,8 @@ pub(crate) fn view(twin: &Twin, words: Option<&[u32; 10]>, at: D3D12_CPU_DESCRIP
     Some(texture.clone())
 }
 
+static WRITTEN_THREADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 thread_local! {
     /// Twins the dispatch being recorded writes: title resource, plane.
     static WRITTEN: RefCell<Vec<(usize, Plane)>> = const { RefCell::new(Vec::new()) };
@@ -211,11 +213,15 @@ thread_local! {
 
 /// A dispatch is about to bind its views.
 pub(crate) fn begin() {
+    if WRITTEN_THREADS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     WRITTEN.with(|w| {
         let mut w = w.borrow_mut();
         if !w.is_empty() {
             once!("a draw wrote a depth texture as an image: not copied to it");
             w.clear();
+            WRITTEN_THREADS.fetch_sub(1, Ordering::Relaxed);
         }
     });
 }
@@ -226,22 +232,38 @@ pub(crate) fn note(resource: This, words: Option<&[u32; 10]>) {
     let entry = (resource as usize, plane_of(words));
     WRITTEN.with(|w| {
         let mut w = w.borrow_mut();
+        let was_empty = w.is_empty();
         if !w.contains(&entry) {
             w.push(entry);
+            if was_empty {
+                WRITTEN_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     });
 }
 
 /// Whether any depth-stencil twin was written since the last [`resolve`].
 pub(crate) fn any_written() -> bool {
-    WRITTEN.with(|w| !w.borrow().is_empty())
+    WRITTEN_THREADS.load(Ordering::Relaxed) != 0 && WRITTEN.with(|w| !w.borrow().is_empty())
 }
 
 /// After a dispatch: copies the twins it wrote into their depth textures.
 /// True if anything was recorded (the list's pipeline, root signatures,
 /// heaps, targets, viewports and scissors then need setting again).
 pub(crate) fn resolve(list: &HostList) -> bool {
-    let written = WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    if WRITTEN_THREADS.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let written = WRITTEN.with(|w| {
+        let taken = std::mem::take(&mut *w.borrow_mut());
+        if !taken.is_empty() {
+            WRITTEN_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
+        taken
+    });
+    if written.is_empty() {
+        return false;
+    }
     let mut recorded = false;
     let mut done: Vec<usize> = Vec::new();
     for &(resource, _) in &written {
@@ -498,6 +520,7 @@ fn copy(list: &HostList, resource: This, depth: bool, stencil: bool) -> bool {
     let l = &list.list;
     const DEPTH_WRITE: u32 = 0x10;
     crate::list::ensure_state(list, resource, DEPTH_WRITE);
+    list.flush_barriers();
     let planes: Vec<&ID3D12Resource> = std::iter::once(&twin.depth).chain(twin.stencil.as_ref()).collect();
     let barriers = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
         planes

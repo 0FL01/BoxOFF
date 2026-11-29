@@ -263,6 +263,7 @@ fn snap(list: &crate::host::HostList, text: &str, target: usize) {
         return;
     };
     crate::list::ensure_state(list, resource, 0x800);
+    list.flush_barriers();
     if let Some((buffer, footprint)) = read_back(&host.device, &list.list, texture) {
         snaps.1.push((name.to_owned(), buffer, footprint));
     }

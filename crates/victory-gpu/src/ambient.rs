@@ -644,6 +644,7 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RADIANCE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
@@ -651,6 +652,8 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Host depth copy identity `(ptr, written_stamp)` for deduplicating `place`+`gather`.
+    pub(crate) depth_key: Option<(usize, u64)>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -796,6 +799,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
+    list.flush_barriers();
+    let rad_gen = RADIANCE_GEN.load(Ordering::Relaxed);
+    let points_key = views
+        .depth_key
+        .map(|(ptr, wr)| (rad_gen, ptr, wr, views.depth_size));
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -816,21 +824,23 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                RADIANCE_GEN.fetch_add(1, Ordering::Relaxed);
+                list.clear_ambient_points();
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant == 0.0 && !list.match_or_set_ambient_points(points_key) {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                if !list.match_or_set_ambient_points(points_key) {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

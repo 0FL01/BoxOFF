@@ -592,6 +592,7 @@ pub(crate) struct HostPipeline {
     pub(crate) writes_memory: bool,
     pub(crate) writes_buffer: bool,
     pub(crate) writes_texture: bool,
+    pub(crate) writes_depth_stencil: bool,
     pub(crate) stage_spans: crate::draw::StageSpans,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
@@ -854,12 +855,17 @@ impl HostPipeline {
                 writes_memory,
                 writes_buffer,
                 writes_texture,
+                writes_depth_stencil: false,
                 stage_spans,
             });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let writes_depth_stencil = g.depth_bounds
+            || (g.depth.DepthEnable.as_bool()
+                && g.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO)
+            || (g.depth.StencilEnable.as_bool() && g.depth.StencilWriteMask != 0);
         let state = g.describe();
         let depth_with_bounds = g.depth_with_bounds(host);
         if mesh.is_some() {
@@ -907,6 +913,7 @@ impl HostPipeline {
                 writes_memory,
                 writes_buffer,
                 writes_texture,
+                writes_depth_stencil,
                 stage_spans,
             });
         }
@@ -1084,6 +1091,7 @@ impl HostPipeline {
             writes_memory,
             writes_buffer,
             writes_texture,
+            writes_depth_stencil,
             stage_spans,
         })
     }

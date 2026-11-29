@@ -849,6 +849,7 @@ struct Resource {
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) flags: u32,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// What the driver allocates for it (counted in [`crate::memstat`]).
     pub(crate) bytes: u64,
@@ -1455,10 +1456,12 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: host.map(|(texture, slot, skip, common)| {
+            // SAFETY: live D3D12 texture resource.
+            let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
             let state = if common {
                 0
             } else {
-                crate::host::legal_state(&texture, crate::host::texture_state(state))
+                crate::host::legal_for(flags, crate::host::texture_state(state))
             };
             let bytes = allocation_bytes(&texture);
             crate::memstat::add(&crate::memstat::HOST_TEXTURES, bytes);
@@ -1467,6 +1470,7 @@ fn hand_out_resource(
             census(&texture, bytes as i64);
             std::sync::Arc::new(HostTexture {
                 texture,
+                flags,
                 bytes,
                 slot,
                 skip,

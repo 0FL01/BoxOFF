@@ -1649,12 +1649,16 @@ pub(crate) mod tests {
                 )
                 .expect("create host texture");
         }
+        let resource = resource.unwrap();
+        // SAFETY: live D3D12 resource.
+        let flags = unsafe { resource.GetDesc() }.Flags.0 as u32;
         let copy = Arc::new(HostTexture {
             slot: None,
             skip: 0,
             written: Default::default(),
             twin: Default::default(),
-            texture: resource.unwrap(),
+            texture: resource,
+            flags,
             state: AtomicU32::new(D3D12_RESOURCE_STATE_COMMON.0 as u32),
             bytes: 0,
         });

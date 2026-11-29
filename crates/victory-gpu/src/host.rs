@@ -1206,8 +1206,12 @@ mod tests {
                     )
                 }
                 .unwrap();
+                let texture = texture.unwrap();
+                // SAFETY: live D3D12 resource.
+                let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
                 std::sync::Arc::new(crate::resource::HostTexture {
-                    texture: texture.unwrap(),
+                    texture,
+                    flags,
                     state: std::sync::atomic::AtomicU32::new(0),
                     bytes: 0,
                     slot: None,
@@ -1294,7 +1298,8 @@ pub(crate) struct HostList {
     /// submission, in `prelude`. Holding the copies keeps every texture the
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
-    states: Mutex<States>,
+    states: Mutex<TextureStates>,
+    pending_barriers: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// What the title's list held for this recording, if the title reset or
@@ -1320,6 +1325,12 @@ pub(crate) struct HostList {
     last_fence: std::sync::atomic::AtomicU64,
     /// Monotonic change epoch bumped on reset/state transitions/deferred copies.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped only on reset, deferred buffer copies, or mid-list
+    /// texture state transitions (not first-use `Vacant` insertions).
+    table_epoch: std::sync::atomic::AtomicU64,
+    /// Last `(radiance_gen, depth_ptr, depth_written, depth_size)` populated by
+    /// `ambient::after` (`place` + `gather`) on this list since reset.
+    ambient_points: Mutex<Option<(u64, usize, u64, [u32; 2])>>,
     /// Recording calls by the title that append non-mergeable work.
     title_calls: std::sync::atomic::AtomicU64,
     /// Pending single-record indirect execution held for coalescing.
@@ -1363,6 +1374,20 @@ struct ClampChunks {
     at: u64,
     barrier: bool,
     bound: bool,
+}
+
+const TEXTURE_READ_BITS: u32 = 0x20 | 0x40 | 0x80 | 0x800;
+
+#[inline]
+const fn is_combinable_read(state: u32) -> bool {
+    state != 0 && (state & !TEXTURE_READ_BITS) == 0
+}
+
+#[derive(Default)]
+struct TextureStates {
+    map: States,
+    /// Pending `(raw ID3D12Resource ptr, before_or_u32_max_for_uav, after)` barriers.
+    pending: Vec<(usize, u32, u32)>,
 }
 
 pub(crate) const UAV_DIRTY_BUF: u8 = 1;
@@ -1956,6 +1981,7 @@ impl Host {
                 scratch: Mutex::default(),
                 readbacks: Mutex::default(),
                 states: Mutex::default(),
+                pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 prelude: (prelude_allocator, prelude),
                 kept: Mutex::default(),
                 work: Mutex::default(),
@@ -1970,6 +1996,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 last_fence: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                table_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                ambient_points: Mutex::default(),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -3703,27 +3731,32 @@ impl HostList {
     }
 
     fn settle_copy(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_state(&copy.texture, wanted);
+        use windows::core::Interface;
+        let wanted = legal_for(copy.flags, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+        match states.map.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                drop(states);
-                if before != wanted {
-                    self.changed_something();
-                    // SAFETY: an open list and a live host texture whose state changed.
-                    unsafe {
-                        self.list.ResourceBarrier(&[transition(
-                            &copy.texture,
-                            D3D12_RESOURCE_STATES(before as i32),
-                            D3D12_RESOURCE_STATES(wanted as i32),
-                        )]);
-                    }
+                let before = o.get().1;
+                if before == wanted
+                    || (is_combinable_read(before)
+                        && is_combinable_read(wanted)
+                        && (before & wanted) == wanted)
+                {
+                    return;
                 }
+                o.get_mut().1 = wanted;
+                self.changed_table_state();
+                Self::push_pending_transition(
+                    &mut states.pending,
+                    &self.pending_barriers,
+                    copy.texture.as_raw() as usize,
+                    before,
+                    wanted,
+                );
             }
         }
     }
@@ -3731,8 +3764,11 @@ impl HostList {
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
-        for target in wanted {
+        for target in &wanted {
             self.settle_copy(&target.copy, COPY_SOURCE);
+        }
+        self.flush_barriers();
+        for target in wanted {
             if let Some(back) = crate::texback::record(&self.list, target) {
                 self.deferred().texture_backs.push(back);
             }
@@ -3742,6 +3778,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         self.flush_indirect();
         self.textures_back();
+        self.flush_barriers();
         // Gathered indirect scratch buffers leave INDIRECT_ARGUMENT back to
         // COMMON at list end so the next recording starts from COMMON.
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
@@ -3832,7 +3869,9 @@ impl HostList {
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run() = None;
         self.title_calls.store(0, Ordering::Relaxed);
-        self.changed_something();
+        self.changed_table_state();
+        self.clear_ambient_points();
+        self.pending_barriers.store(false, Ordering::Relaxed);
         {
             let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
             chunks.used = 0;
@@ -3842,10 +3881,11 @@ impl HostList {
         }
         {
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-            states.clear();
-            if states.capacity() > 256 {
-                states.shrink_to(64);
+            states.map.clear();
+            if states.map.capacity() > 256 {
+                states.map.shrink_to(64);
             }
+            states.pending.clear();
         }
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
@@ -3914,8 +3954,37 @@ impl HostList {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
+    pub(crate) fn changed_table_state(&self) {
+        let ep = next_epoch();
+        self.epoch.store(ep, Ordering::Relaxed);
+        self.table_epoch.store(ep, Ordering::Relaxed);
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn table_epoch(&self) -> u64 {
+        self.table_epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn clear_ambient_points(&self) {
+        *self.ambient_points.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn match_or_set_ambient_points(
+        &self,
+        key: Option<(u64, usize, u64, [u32; 2])>,
+    ) -> bool {
+        let Some(k) = key else {
+            return false;
+        };
+        let mut cur = self.ambient_points.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == Some(k) {
+            return true;
+        }
+        *cur = Some(k);
+        false
     }
 
     pub(crate) fn title_call(&self) {
@@ -3941,6 +4010,7 @@ impl HostList {
             && let Some(held) = held.take()
         {
             self.holding.store(false, Ordering::Relaxed);
+            self.flush_barriers();
             held.record(&self.list, run);
         }
     }
@@ -3958,32 +4028,173 @@ impl HostList {
         self.holding.store(true, Ordering::Relaxed);
     }
 
+    fn push_pending_transition(
+        pending: &mut Vec<(usize, u32, u32)>,
+        flag: &std::sync::atomic::AtomicBool,
+        raw_ptr: usize,
+        before: u32,
+        after: u32,
+    ) {
+        if before == after {
+            return;
+        }
+        for idx in (0..pending.len()).rev() {
+            if pending[idx].1 == u32::MAX {
+                break;
+            }
+            if pending[idx].0 == raw_ptr {
+                let prev_before = pending[idx].1;
+                if prev_before != after {
+                    pending[idx].2 = after;
+                } else if (prev_before & 0x8) != 0 {
+                    pending[idx].1 = u32::MAX;
+                    pending[idx].2 = 0;
+                } else {
+                    pending.remove(idx);
+                    if pending.is_empty() {
+                        flag.store(false, Ordering::Release);
+                    }
+                }
+                return;
+            }
+        }
+        pending.push((raw_ptr, before, after));
+        flag.store(true, Ordering::Release);
+    }
+
+    /// Queues a host texture transition into `states.pending` (coalescing
+    /// intra-draw transitions and skipping compatible read states).
+    pub(crate) fn queue_transition(&self, resource: crate::object::This, wanted: u32) {
+        use windows::core::Interface;
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return;
+        };
+        let wanted = legal_for(copy.flags, wanted);
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match states.map.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((wanted, wanted, copy));
+                self.changed_something();
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let before = o.get().1;
+                if before == wanted
+                    || (is_combinable_read(before)
+                        && is_combinable_read(wanted)
+                        && (before & wanted) == wanted)
+                {
+                    return;
+                }
+                o.get_mut().1 = wanted;
+                self.changed_table_state();
+                let raw_ptr = copy.texture.as_raw() as usize;
+                Self::push_pending_transition(
+                    &mut states.pending,
+                    &self.pending_barriers,
+                    raw_ptr,
+                    before,
+                    wanted,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn flush_barriers(&self) {
+        if !self.pending_barriers.load(Ordering::Acquire) {
+            return;
+        }
+        let make_barrier = |(raw_ptr, before, after): (usize, u32, u32)| -> D3D12_RESOURCE_BARRIER {
+            if before == u32::MAX {
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: `states.map` keeps the `ID3D12Resource` alive until `reset()`.
+                            pResource: unsafe { std::mem::transmute_copy(&raw_ptr) },
+                        }),
+                    },
+                }
+            } else {
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            // SAFETY: `states.map` keeps the `ID3D12Resource` alive until `reset()`.
+                            pResource: unsafe { std::mem::transmute_copy(&raw_ptr) },
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATES(before as i32),
+                            StateAfter: D3D12_RESOURCE_STATES(after as i32),
+                        }),
+                    },
+                }
+            }
+        };
+        let mut small = [(0usize, 0u32, 0u32); 32];
+        let mut overflow: Option<Vec<(usize, u32, u32)>> = None;
+        let len = {
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            self.pending_barriers.store(false, Ordering::Release);
+            let n = states.pending.len();
+            if n == 0 {
+                return;
+            }
+            if n <= 32 {
+                small[..n].copy_from_slice(&states.pending);
+                states.pending.clear();
+            } else {
+                overflow = Some(states.pending.drain(..).collect());
+            }
+            n
+        };
+        if let Some(entries) = overflow {
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = entries.into_iter().map(make_barrier).collect();
+            // SAFETY: open list and live resources.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        } else {
+            let mut stack = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 32];
+            for (i, &e) in small[..len].iter().enumerate() {
+                stack[i].write(make_barrier(e));
+            }
+            // SAFETY: `0..len` initialized above; open list and live resources.
+            unsafe {
+                let slice = std::slice::from_raw_parts(stack.as_ptr().cast(), len);
+                self.list.ResourceBarrier(slice);
+            }
+        }
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
-    /// The list's first use of a texture records nothing: its prelude brings
-    /// the texture there at submission.
+    /// list: the host texture, the state it leaves, and the legal state it
+    /// enters, if that is a change.
     pub(crate) fn transition(
         &self,
         resource: crate::object::This,
         wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
+    ) -> Option<(&'static ID3D12Resource, u32, u32)> {
         let texture = crate::resource::host_resource(resource)?;
         let copy = crate::resource::host_copy(resource)?;
-        let wanted = legal_state(texture, wanted);
+        let wanted = legal_for(copy.flags, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.map.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
-                    self.changed_something();
-                    Some((texture, before))
-                } else {
+                let before = o.get().1;
+                if before == wanted
+                    || (is_combinable_read(before)
+                        && is_combinable_read(wanted)
+                        && (before & wanted) == wanted)
+                {
                     None
+                } else {
+                    o.get_mut().1 = wanted;
+                    self.changed_table_state();
+                    Some((texture, before, wanted))
                 }
             }
         }
@@ -3999,6 +4210,7 @@ impl HostList {
     ) {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states
+            .map
             .entry(std::sync::Arc::as_ptr(copy) as usize)
             .or_insert_with(|| (wanted, wanted, copy.clone()));
     }
@@ -4032,8 +4244,19 @@ impl HostList {
         }
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let post_barriers: Vec<D3D12_RESOURCE_BARRIER> = states
+            .map
             .values()
             .filter_map(|(first, last, copy)| {
+                if first == last {
+                    let cur = copy.state.load(Ordering::Relaxed);
+                    if cur == *first
+                        || (is_combinable_read(cur)
+                            && is_combinable_read(*first)
+                            && (cur & *first) == *first)
+                    {
+                        return None;
+                    }
+                }
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 (real != *first).then(|| {
                     transition(
@@ -4254,7 +4477,7 @@ impl HostList {
         deferred.gpu_written.clear();
         deferred.filled.clear();
         drop(deferred);
-        self.changed_something();
+        self.changed_table_state();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -4556,6 +4779,7 @@ impl HostList {
             D3D12_RESOURCE_STATE_COMMON
         };
         self.flush_indirect();
+        self.flush_barriers();
         let taken = if crate::list::uav_elide() {
             self.take_uav_dirty_for_global(true, false)
         } else {
@@ -6090,7 +6314,7 @@ impl Early {
             if late {
                 for list in runs {
                     let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
-                    used.extend(states.values().map(|s| std::sync::Arc::as_ptr(&s.2) as usize));
+                    used.extend(states.map.values().map(|s| std::sync::Arc::as_ptr(&s.2) as usize));
                 }
             }
             let due: Vec<(

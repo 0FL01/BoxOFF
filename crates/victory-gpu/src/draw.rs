@@ -308,8 +308,11 @@ pub(crate) struct State {
     null_uav: bool,
     /// State-changing root/IA bindings since reset (`CONSTANTS` = 0, `OTHERS` = 1).
     rebinds: [u64; 2],
-    /// Last root constants set on the host list, per stage (`[graphics, compute]`).
-    host_const: [Option<(u32, [u32; 64], u32)>; 2],
+    /// Last root constants set on the host list, per bind point (`[graphics, compute]`):
+    /// `(param, values, dwords)` keyed per stage parameter so VS+PS / MS+PS do not thrash.
+    host_const: [Few<(u32, Option<[u32; 64]>, u32), 4>; 2],
+    /// Last `(heap_ptr, writes_memory)` deferred on the active host list.
+    bound_bindless: Option<(usize, bool)>,
     /// Last root views set on the host list, per stage: `(param, kind, gpu)`.
     host_root_views: [Few<(u32, u8, u64), 16>; 2],
     /// Last vertex buffers bound to slots `0..count` on the host list.
@@ -748,7 +751,9 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
-        self.host_const = [None, None];
+        self.bound_bindless = None;
+        self.host_const[0].clear();
+        self.host_const[1].clear();
         self.host_root_views[0].clear();
         self.host_root_views[1].clear();
         self.host_vbs.1 = 0;
@@ -1028,8 +1033,10 @@ impl State {
             // SAFETY: an open list and a shader-visible heap.
             unsafe { list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]) };
             self.host_heaps = OURS_BOUND;
+            self.bound_bindless = None;
             self.host_roots = [0; 2];
-            self.host_const = [None, None];
+            self.host_const[0].clear();
+            self.host_const[1].clear();
             self.host_root_views[0].clear();
             self.host_root_views[1].clear();
         }
@@ -1097,10 +1104,14 @@ impl State {
                 Some(m) => m.1,
                 None => self.user_value(true, slot, RootType::Table, 0),
             };
-            let host = crate::resource::host_resource(resource as This)?;
+            let copy = crate::resource::host_copy(resource as This)?;
             // SAFETY: a live resource.
-            let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            let desc = unsafe { copy.texture.GetDesc() };
+            let key = (
+                std::sync::Arc::as_ptr(&copy) as usize,
+                copy.written.load(Ordering::Relaxed),
+            );
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32), Some(key)))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -1148,7 +1159,7 @@ impl State {
                     kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords))
                 })
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
-                .find(|(desc, _)| fits(desc))
+                .find(|(desc, _, _)| fits(desc))
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
@@ -1167,20 +1178,20 @@ impl State {
         };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let size = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| {
                     depth_like(d) && size == Some((d.Width, d.Height))
                 })
             }),
             Role::Miss => usual_depth(MISS_DEPTH)
-                .filter(|(d, _)| {
-                    image.as_ref().is_some_and(|(i, _)| {
+                .filter(|(d, _, _)| {
+                    image.as_ref().is_some_and(|(i, _, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1
                             && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
                     })
                 })
                 .or_else(|| {
-                    let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                    let half = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                     scan(ResourceType::Srv, &|d| {
                         use windows::Win32::Graphics::Dxgi::Common::{
                             DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
@@ -1205,7 +1216,7 @@ impl State {
                         DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
                         DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
                     };
-                    let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                    let (w, h) = image.as_ref().map(|(d, _, _)| (d.Width, d.Height))?;
                     let Some(Root::Table(table)) = self.roots_ref(true).first() else {
                         return None;
                     };
@@ -1227,18 +1238,22 @@ impl State {
                         let View::Shader(resource, _) = view else {
                             continue;
                         };
-                        let Some(host) = crate::resource::host_resource(resource as This) else {
+                        let Some(copy) = crate::resource::host_copy(resource as This) else {
                             continue;
                         };
                         // SAFETY: a live resource.
-                        let d = unsafe { host.GetDesc() };
+                        let d = unsafe { copy.texture.GetDesc() };
                         let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                             && d.Width.abs_diff(w * 2) <= 1
                             && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
                         if !fits {
                             continue;
                         }
-                        let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                        let key = (
+                            std::sync::Arc::as_ptr(&copy) as usize,
+                            copy.written.load(Ordering::Relaxed),
+                        );
+                        let found = (d, heap.gpu_handle((start + offset * 4) / 32), Some(key));
                         match d.Format {
                             DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
                                 return Some(found);
@@ -1255,7 +1270,7 @@ impl State {
                 }),
             Role::Radiance | Role::Air => image,
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, _)), Some((seen, depth, depth_key))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -1297,6 +1312,7 @@ impl State {
             &Views {
                 image,
                 depth,
+                depth_key,
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
                 depth_size: [seen.Width as u32, seen.Height],
@@ -1427,11 +1443,17 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
+        const DEPTH_READ_SRV: u32 = 0x20 | 0x40 | 0x80;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
-            crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
+            let depth_state = if p.writes_depth_stencil {
+                DEPTH_WRITE
+            } else {
+                DEPTH_READ_SRV
+            };
+            crate::list::ensure_state(list, self.depth as This, depth_state);
         }
         true
     }
@@ -1488,8 +1510,10 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
+            self.bound_bindless = None;
             self.host_roots = [0; 2];
-            self.host_const = [None, None];
+            self.host_const[0].clear();
+            self.host_const[1].clear();
             self.host_root_views[0].clear();
             self.host_root_views[1].clear();
         }
@@ -1505,7 +1529,7 @@ impl State {
                 }
             }
             self.host_roots[cidx] = root;
-            self.host_const[cidx] = None;
+            self.host_const[cidx].clear();
             self.host_root_views[cidx].clear();
         }
         // By host object: a title pipeline released and another made at its
@@ -1526,7 +1550,20 @@ impl State {
             && let Some(host_heap) = crate::descriptor::heap(self.heaps[0] as This).host_arc()
         {
             host_heap.prepare_bindless_record(list);
-            list.defer_bindless(&host_heap, p.writes_memory);
+            let hptr = std::sync::Arc::as_ptr(&host_heap) as usize;
+            let need_defer = match self.bound_bindless {
+                Some((prev_ptr, prev_writes)) => {
+                    prev_ptr != hptr || (p.writes_memory && !prev_writes)
+                }
+                None => true,
+            };
+            if need_defer {
+                list.defer_bindless(&host_heap, p.writes_memory);
+                let prev_w = self
+                    .bound_bindless
+                    .is_some_and(|(prev_ptr, w)| prev_ptr == hptr && w);
+                self.bound_bindless = Some((hptr, prev_w || p.writes_memory));
+            }
         }
         let mut last_made = Few::default();
         for stage in &p.stages {
@@ -1581,11 +1618,26 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                let hit = matches!(
-                    self.host_const[cidx],
-                    Some((p_prev, ref prev, d_prev))
-                        if p_prev == param && d_prev == dwords && prev[..dwords as usize] == stack[..dwords as usize]
-                );
+                let hit = if let Some(slot) = self.host_const[cidx]
+                    .iter_mut()
+                    .find(|(p_prev, _, _)| *p_prev == param)
+                {
+                    if slot.2 == dwords
+                        && slot
+                            .1
+                            .as_ref()
+                            .is_some_and(|prev| prev[..dwords as usize] == stack[..dwords as usize])
+                    {
+                        true
+                    } else {
+                        slot.1 = Some(stack);
+                        slot.2 = dwords;
+                        false
+                    }
+                } else {
+                    self.host_const[cidx].push((param, Some(stack), dwords));
+                    false
+                };
                 if !hit {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
@@ -1600,7 +1652,6 @@ impl State {
                             );
                         }
                     }
-                    self.host_const[cidx] = Some((param, stack, dwords));
                 }
             }
             for (views, kind) in [
@@ -1649,8 +1700,13 @@ impl State {
                     .flatten()
                     .and_then(|h| h.stride_table_resource());
                 if let Some((gpu, resource)) = table {
-                    list.keep(&resource);
-                    self.bind_root_view_cached(l, compute, 1, param, gpu);
+                    let already = self.host_root_views[cidx]
+                        .iter()
+                        .any(|(p, k, g)| *p == param && *k == 1 && *g == gpu);
+                    if !already {
+                        list.keep(&resource);
+                        self.bind_root_view_cached(l, compute, 1, param, gpu);
+                    }
                 } else {
                     once!("a shader reads the runtime stride table without a host view heap");
                     note_null_root("no view heap for runtime stride table", 0, None);
@@ -1743,6 +1799,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        list.flush_barriers();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true, false));
         #[cfg(feature = "diagnostics")]
@@ -1750,7 +1807,7 @@ impl State {
         if let (Some((param, index, _)), Some(most)) = (limit, most) {
             // SAFETY: an open list; a dword of the program's user data.
             unsafe { list.list.SetComputeRoot32BitConstant(param, most, index) };
-            self.host_const[1] = None;
+            self.host_const[1].clear();
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x.min(MAX_GROUPS), y, z) };
@@ -1762,7 +1819,7 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, at, index);
                     list.list.Dispatch((x - at).min(MAX_GROUPS), y, z);
                 }
-                self.host_const[1] = None;
+                self.host_const[1].clear();
                 at += MAX_GROUPS;
             }
         }
@@ -1780,7 +1837,7 @@ impl State {
             .first()
             .and_then(|s| s.shader.ambient)
             .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role, &made));
-        let twin_ran = crate::twin::resolve(list);
+        let twin_ran = crate::twin::any_written() && crate::twin::resolve(list);
         if twin_ran | lit {
             self.host_state_lost(list);
         }
@@ -1907,10 +1964,12 @@ impl State {
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
+                    list.flush_barriers();
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false, false));
         #[cfg(feature = "diagnostics")]
         crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("mesh {x}x{y}x{z}"), false, true));
+                    list.flush_barriers();
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     list.count_work();
@@ -2099,9 +2158,10 @@ impl State {
                 (table, n, h.0, group.half_hash)
             };
             let once = use_ready_once && !group.has_uav;
+            let table_epoch = list.table_epoch();
             if let Some(known) = self.fresh_tables.get(&key) {
                 let first = known.first;
-                if once && known.epoch == list.epoch() && known.ready.contains(&plan_id) {
+                if once && known.epoch == table_epoch && known.ready.contains(&plan_id) {
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -2113,7 +2173,7 @@ impl State {
                     }
                 }
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    let epoch = list.epoch();
+                    let epoch = list.table_epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
@@ -2332,10 +2392,12 @@ impl State {
             } else {
                 (vertices, first)
             };
+            list.flush_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false, false));
         #[cfg(feature = "diagnostics")]
         crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("draw {count}x{instances}"), false, true));
+            list.flush_barriers();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2434,10 +2496,12 @@ impl State {
         }
         let ran = !rects && self.prepare(list, true);
         if ran {
+            list.flush_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false, false));
         #[cfg(feature = "diagnostics")]
         crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("indexed {indices}x{instances}"), false, true));
+            list.flush_barriers();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2502,9 +2566,10 @@ impl State {
             shadow.refresh(list, v.address, u64::from(v.size));
             if !invalidated {
                 unsettle_indirect(list);
+                list.flush_barriers();
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
-                self.host_const[1] = None;
+                self.host_const[1].clear();
                 self.host_root_views[1].clear();
                 invalidated = true;
             }
@@ -2521,9 +2586,10 @@ impl State {
         }
         if !invalidated {
             unsettle_indirect(list);
+            list.flush_barriers();
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
-            self.host_const[1] = None;
+            self.host_const[1].clear();
             self.host_root_views[1].clear();
         }
         // The clamped records (`crate::indirect::bound`'s scratch, from 0).
@@ -2532,7 +2598,7 @@ impl State {
         let records = crate::rects::records(list, host, bounded, from, stride, max)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        self.host_const[1] = None;
+        self.host_const[1].clear();
         self.host_root_views[1].clear();
         Some((records, views))
     }
@@ -2595,11 +2661,12 @@ impl State {
         }
         self.batch = None;
         unsettle_indirect(list);
+        list.flush_barriers();
         let (mut table, scratch) =
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        self.host_const[1] = None;
+        self.host_const[1].clear();
         self.host_root_views[1].clear();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
@@ -2715,7 +2782,7 @@ impl State {
                     }
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
-                    self.host_const[1] = None;
+                    self.host_const[1].clear();
                     self.host_root_views[1].clear();
                 }
                 Some((scratch, at, stride, recorded))
@@ -2769,6 +2836,7 @@ impl State {
             None => {
                 args.refresh(list, arguments, len);
                 unsettle_indirect(list);
+                list.flush_barriers();
                 // Bounded first: the clamp binds a compute pipeline of its own and
                 // copies clamped active records into a scratch buffer at offset 0.
                 #[cfg(feature = "diagnostics")]
@@ -2790,7 +2858,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
-                self.host_const[1] = None;
+                self.host_const[1].clear();
                 self.host_root_views[1].clear();
                 (bounded, 0, stride, true)
             }
@@ -2901,6 +2969,7 @@ impl State {
                 }
                 return false;
             }
+            list.flush_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(
@@ -2921,6 +2990,7 @@ impl State {
                     true,
                 )
             });
+            list.flush_barriers();
             let epoch = list.epoch();
             if joining && call.single && !call.alone {
                 *list.indirect_run() = Some((

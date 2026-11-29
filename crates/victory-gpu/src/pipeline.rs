@@ -330,16 +330,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     });
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = victory_shader::container_programs(&c).unwrap_or_default();
-    let (writes_buffer, writes_texture) = if programs.is_empty() {
-        (true, true)
-    } else {
-        programs.iter().fold((false, false), |(wb, wt), p| {
-            let (b, t) = memory_writes(p);
-            (wb || b, wt || t)
-        })
-    };
-    let writes_memory = writes_buffer || writes_texture;
-    let (used, native_heap) = programs
+    let ((writes_buffer, writes_texture), used, native_heap) = programs
         .into_iter()
         .find(|p| {
             matches!(
@@ -348,11 +339,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
             )
         })
         .map(|p| {
+            let mw = memory_writes(&p);
             let rh = p.layout.iter().any(|rp| rp.root == RootType::ResourceHeap)
                 || p.used.iter().any(|u| u.root == RootType::ResourceHeap);
-            (p.used, rh)
+            (mw, p.used, rh)
         })
-        .unwrap_or_default();
+        .unwrap_or(((true, true), Vec::new(), false));
+    let writes_memory = writes_buffer || writes_texture;
     let by_address = host.user_data.iter().any(|u| u.root == RootType::MEMORY);
     let tables = crate::draw::TablePlan::new(&used, &host.half_views);
     Ok(Translated {
@@ -369,8 +362,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 
 /// Whether a native program may write buffer memory and/or texture memory:
 /// buffer, flat, or global stores/atomics mark `writes_buffer`; `Mimg`
-/// stores/atomics mark `writes_texture`; unknown code or non-VS indirect
-/// jumps mark both.
+/// stores/atomics mark `writes_texture`; undecodable or unknown opcodes mark
+/// both (note `victory-shader` already rejects indirect `s_setpc_b64` jumps
+/// and drops `s_swappc_b64` as a no-op across all stages).
 #[cfg(windows)]
 fn memory_writes(program: &victory_shader::NativeProgram) -> (bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
@@ -393,10 +387,7 @@ fn memory_writes(program: &victory_shader::NativeProgram) -> (bool, bool) {
                 }
             }
             Encoding::Sop1 => {
-                if name.is_none_or(|n| {
-                    n == "s_setpc_b64"
-                        || (n == "s_swappc_b64" && program.stage != victory_shader::HwStage::Vs)
-                }) {
+                if name.is_none() {
                     return (true, true);
                 }
             }

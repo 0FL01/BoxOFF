@@ -312,6 +312,7 @@ fn clamp_into(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> bool {
+    list.flush_barriers();
     let before = list.indirect_state(dst);
     let taken = if crate::list::uav_elide() {
         list.take_uav_dirty_for_global(true, false)
