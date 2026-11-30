@@ -336,11 +336,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Primary evidence: correlated profiles/resource series, targeted regressions,
     bounded isolated comparisons, commit IDs and morning report.
   - Status: in_progress
-  - Evidence: same-session continuation every 20 min through 09:00 scheduled;
-    no new agents. Morning stop/report scheduled. First local prototype replaces
-    byte-at-a-time changed-block merge in the measured copy-back hot path;
-    existing scalar-parity matrix passes natively and under Proton. Game benefit
-    and memory reduction are not yet claimed.
+  - Evidence: same-session continuation every20 min through09:00 scheduled;
+    no new agents. Tested/pushed SIMD merge deb2d95 reduces measured copy-back
+    CPU cost; metadata batching79c35db preserves owner/dual guards, passes31
+    Windows checks and old/new/reverse runtime control gates. Native allocation
+    component shows about64 MiB less metadata per2M owners; whole-game physical
+    savings/FPS remain workload-confounded. Separate marks/sweep negatives and
+    coherent basic control are recorded; overnight reporting remains pending.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -506,6 +508,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   matched gameplay images/input and memory/copy cost with new marked034400.
   If no same phase within600 s, record the comparison limit; do not infer an
   emitter defect or extend again. All other settings fixed, SWEEP0/card unchanged.
+  Metadata fix79c35db is pushed. New release/diag marks-off configs and exact
+  target/key checks now pass; the immutable marks-off-world600 arm is active
+  with this same executable. Await automatic completion; no concurrent build/run.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -517,14 +522,19 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Keep atomic tested commits/pushes and update this checkpoint after each result.
 
 ## Current State
+- Source79c35db includes tested, runtime-validated descriptor-vector retirement;
+  no uncommitted source. Last reverse old run035154 confirms record-count return
+  but no FPS improvement; physical-memory limits are stated above. Active next
+  evidence is the bounded marks-off-world600 phase/control comparison, not more
+  eviction policy or an emission bisect.
 - Latest world-control032404 verifies basic camera and locomotion in a coherent
   jail room through the existing keyboard-to-pad/recording pipeline.55 resource /
   50 nonbusy snapshot samples: active886 MiB, free0; PSS10161.5 MiB last/peak,
   swap0; tileheaps3264 MiB,51790/52224 assigned; textures8883→7697 MiB,
   upload2738→1092 MiB; driver local11752/system4209 MiB last. Captures/prompts
   add overhead: no controlled FPS ratio. SWEEP2033110 now confirms eligible tile
-  returns without proving a physical-memory win. Next is the scoped existing
-  descriptor-vector retirement prototype described above, with sweep back off.
+  returns without proving a physical-memory win. Descriptor-vector retirement is
+  now79c35db; sweep is back off for the current isolated marks comparison.
 - Latest baseline: 55 resource/58 OS samples; final tile heaps 3840 MiB,
   assigned 60931/61440 slots, zero idle heaps. Host textures 9388 peak →6667 MiB
   final, upload 2352 peak →1622 MiB final; retirement backlog drains as well as
