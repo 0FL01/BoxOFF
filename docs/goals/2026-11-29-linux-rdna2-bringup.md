@@ -66,7 +66,7 @@ state; earlier closed rounds below remain historical evidence. No experiment is 
 
 ## Current checkpoint
 
-See the [architecture checkpoint](2026-11-30-gpu-memory-architecture.md#current-checkpoint).
+See the [architecture closeout](2026-11-30-gpu-memory-architecture.md#latest-round-closeout).
 The [round closeout](linux-rdna2-bringup/performance-rd.md#current-checkpoint)
 documents the previous round. Open outcomes remain open.
 

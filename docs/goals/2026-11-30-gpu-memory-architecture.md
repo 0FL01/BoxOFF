@@ -26,6 +26,14 @@ statement is [RAM/VRAM residency and coherence](../memory-residency.md).
   streams. This exercises the default-off sampler but does not qualify a
   stationary-room decomposition or a new gameplay baseline. Source builds
   and raw evidence are separate from the last accepted game measurement.
+- Final rebased release source `2230513`, on top of upstream `5db82c3` and
+  `6307b37`: `cargo xwin build --release --target x86_64-pc-windows-msvc -p
+  victory` passed. `target/x86_64-pc-windows-msvc/release/victory.exe` SHA-256
+  `d59ad6fd04dc78d719816ce45df01601cf5042743164936d43874a7720d791ea`;
+  frozen EXE/PDB and build log in `$w/final-rebased.GWUN5A/`. Six final
+  sparse/D3D12 regression gates passed (`$w/closure-gates.5drDYL/`). No new
+  gameplay run was made after closeout; the accepted FPS above belongs to a
+  different, separately frozen EXE.
 - The detached scoped owner and one-tile legacy mirror bridge, the checked
   vkd3d source patch and DLL manifest, and the unexecuted Host/driver gates are
   preserved in `$HOME/.local/share/boxon/research/physical-residency-closeout.LAMmnK/`
@@ -312,14 +320,14 @@ matched game evidence qualifies a replacement.
   samples and descriptor tables 4.27%. Host execute/wait is still the largest
   unresolved frame-time bucket, not a GPU timestamp. See `$w/production-offline/`.
 
-## Active VPM checkpoint
+## VPM design and gate history
 
 **Durable architectural problem:** [RAM/VRAM residency and coherence](../memory-residency.md).
 The sustained 30+ rendered FPS objective requires addressing both redundant
 synchronization and actual locality/capacity costs. VPM and native Vulkan are
 candidate implementation paths, not predetermined solutions. The linked problem
 statement preserves the evidence and completion criteria across R&D rounds;
-this checkpoint continues to own execution and experiment status.
+the latest round closeout above owns execution and experiment status.
 
 Use one persistent physical-owner manager. A stable physical allocation and
 range, not guest VA, identifies bytes; aliases and GPU bindings have independent
@@ -620,9 +628,9 @@ stopped.
 - R3 — Implement and review confirmed improvements, commit/push accepted changes
   to main, build the current production executable, and preserve measured gains,
   failures, bottlenecks and reproducible next actions across sessions.
-  Status: closeout foundation only. No validated title placement or FPS
-  optimization was adopted. Production and opt-in experimental evidence are
-  separated above.
+  Status: verified for the retained foundation and rebased release build only.
+  No validated title placement or FPS optimization was adopted. Production
+  and opt-in experimental evidence are separated above.
 - R4 — All subsequent game launches must be silent **through the mixer**, with
   volume0 for both the loading audio process and its replacement on transition
   to the3D world (user follow-up,2026-11-30). Preserve audio of other applications;
