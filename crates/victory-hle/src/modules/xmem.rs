@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use windows_sys::Win32::Foundation::{
@@ -997,6 +997,8 @@ const HOLD_SHIFT: usize = 20; // 1 MiB stripe per shard
 
 /// A section handle, its persistent whole mapping, and per-page commit/write-generation state.
 struct Section {
+    /// Never reused, including while a freed page's physical owner is retained.
+    id: u64,
     handle: HANDLE,
     persistent: OnceLock<Option<MappedBase>>,
     size: usize,
@@ -1007,6 +1009,8 @@ struct Section {
     /// Base address when a whole reservation is backed by a placed L0 heap (`0` = none).
     placed: AtomicUsize,
 }
+
+static NEXT_SECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Bytes of the physical-page sections alive (reserved; committed as
 /// mapped or written).
@@ -1110,6 +1114,9 @@ impl Section {
     fn new(handle: HANDLE, size: usize) -> Section {
         let pages = size.div_ceil(PAGE);
         Section {
+            id: NEXT_SECTION_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("physical section identity exhausted"),
             handle,
             persistent: OnceLock::new(),
             size,
@@ -1637,11 +1644,15 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         let number = unsafe { *pages.add(i) };
-        if physical.pages.remove(&number).is_some() {
-            physical.free.push(number);
-        }
+        free_page_number(&mut physical, number);
     }
     1
+}
+
+fn free_page_number(physical: &mut Physical, number: usize) {
+    if physical.pages.remove(&number).is_some() {
+        physical.free.push(number);
+    }
 }
 
 pub(crate) fn parse_persistent_views(value: Option<&std::ffi::OsStr>) -> bool {
@@ -1964,6 +1975,135 @@ fn write_physical_inner(
 /// Registers [`va_generation_digest`] as the GPU crate's page-generation oracle.
 pub fn register_page_gen_oracle() {
     victory_gpu::set_page_gen_oracle(va_generation_digest);
+}
+
+/// Registers the opt-in physical-owner foundation without capturing any pages.
+pub fn register_physical_page_capture() {
+    victory_gpu::set_physical_page_capture(capture_physical_page);
+}
+
+/// A byte identity, independent of subsequent VA remaps and page-number reuse.
+/// The persistent mapping belongs to `section`; no short `View` survives a call.
+struct CapturedPhysicalPage {
+    section: Arc<Section>,
+    index: usize,
+}
+
+/// Completes write publication even if the bounded merge callback unwinds.
+struct CapturedPageAccess {
+    view: Option<View>,
+    section: Arc<Section>,
+    index: usize,
+    write: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observes completed real notifications on this test's callback thread.
+    static CAPTURED_PAGE_NOTIFICATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for CapturedPageAccess {
+    fn drop(&mut self) {
+        if self.write {
+            self.section.bump_range(self.index, 1);
+        }
+        // Notification must never run while holding a section range.
+        drop(self.view.take());
+        if self.write {
+            victory_gpu::title_physical_page_written(self.section.handle as usize, self.index);
+            #[cfg(test)]
+            CAPTURED_PAGE_NOTIFICATIONS.with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+// SAFETY: the retained Section and captured index name the same committed page
+// after VA remap/free/reuse; Section IDs never repeat. Each access holds one
+// short View, calls the callback once or not at all, and its RAII guard publishes
+// writes only after the callback, releases the View, then notifies current aliases
+// on both normal return and unwind. Read access never publishes a write.
+unsafe impl victory_gpu::PhysicalPageBacking for CapturedPhysicalPage {
+    fn identity(&self) -> victory_gpu::PhysicalPageIdentity {
+        victory_gpu::PhysicalPageIdentity {
+            section: self.section.id,
+            index: self.index,
+        }
+    }
+
+    unsafe fn access(
+        &self,
+        mode: victory_gpu::PhysicalPageAccess,
+        access: &mut dyn FnMut(*mut u8),
+    ) -> bool {
+        let Some(view) = View::persistent_owned(self.section.clone(), self.index, 1) else {
+            return false;
+        };
+        let mut held = CapturedPageAccess {
+            view: Some(view),
+            section: self.section.clone(),
+            index: self.index,
+            write: mode == victory_gpu::PhysicalPageAccess::ReadWrite,
+        };
+        let ptr = held
+            .view
+            .as_mut()
+            .expect("owned view")
+            .bytes_at(0, PAGE)
+            .as_mut_ptr();
+        access(ptr);
+        true
+    }
+}
+
+/// Captures only an ordinary full page with exactly one indexed title alias.
+/// All identity lookup happens under PHYSICAL; mapping/commit and later byte
+/// access happen after releasing it. A concurrent remap cannot retarget `slice`.
+pub fn capture_physical_page(
+    at: usize,
+) -> Option<Arc<dyn victory_gpu::PhysicalPageBacking + Send + Sync>> {
+    if at == 0
+        || !at.is_multiple_of(PAGE)
+        || at >= TITLE_MEMORY_CEILING
+        || victory_gpu::port_placed::on()
+    {
+        return None;
+    }
+    let end = at.checked_add(PAGE)?;
+    let slice = {
+        let physical = physical_read();
+        let (&base, (len, first)) = physical.views.range(..=at).next_back()?;
+        if end > base.checked_add(*len)?
+            || first.section.placed.load(Ordering::Acquire) != 0
+            || physical
+                .whole
+                .iter()
+                .any(|(_, _, section)| Arc::ptr_eq(section, &first.section))
+        {
+            return None;
+        }
+        let index = first.index.checked_add((at - base) / PAGE)?;
+        let key = (Arc::as_ptr(&first.section) as usize, index);
+        let shown = physical.view_pages.get(&key)?;
+        if shown.as_slice() != [at] {
+            return None;
+        }
+        Slice {
+            section: first.section.clone(),
+            index,
+        }
+    };
+    // Resolve and commit the owned mapping before publishing an allocation
+    // owner. Never retain this holding range across a future GPU wait.
+    drop(View::persistent_owned(
+        slice.section.clone(),
+        slice.index,
+        1,
+    )?);
+    Some(Arc::new(CapturedPhysicalPage {
+        section: slice.section,
+        index: slice.index,
+    }))
 }
 
 /// Folded write generation for `[addr, addr + len)` across mapped physical-page
@@ -3306,6 +3446,297 @@ mod tests {
         );
         assert!(!reservation.is_null());
         (pages, reservation)
+    }
+
+    fn owned_test_capture(
+        at: *mut c_void,
+    ) -> Arc<dyn victory_gpu::PhysicalPageBacking + Send + Sync> {
+        assert!(
+            !victory_gpu::port_placed::on(),
+            "physical-owner tests require PORT_PLACED off"
+        );
+        capture_physical_page(at as usize).expect("ordinary single-alias page")
+    }
+
+    fn owned_test_reservation() -> *mut c_void {
+        let va = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!va.is_null());
+        va
+    }
+
+    fn owned_test_read(owner: &dyn victory_gpu::PhysicalPageBacking) -> u8 {
+        let mut byte = 0;
+        // SAFETY: the callback only reads the first byte during this access.
+        unsafe {
+            assert!(
+                owner.access(victory_gpu::PhysicalPageAccess::Read, &mut |ptr| {
+                    byte = ptr.read();
+                })
+            );
+        }
+        byte
+    }
+
+    fn owned_test_write(owner: &dyn victory_gpu::PhysicalPageBacking, byte: u8) {
+        // SAFETY: the callback writes only the first byte during this access.
+        unsafe {
+            assert!(
+                owner.access(victory_gpu::PhysicalPageAccess::ReadWrite, &mut |ptr| {
+                    ptr.write(byte);
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn physical_owner_lands_in_captured_index_after_va_remap() {
+        let (a, va) = pages_and_reservation(2);
+        let b = allocate(1);
+        assert_eq!(XMemMapPhysicalPages(va, 2, a.as_ptr()), va);
+        let second = va.wrapping_byte_add(PAGE);
+        assert!(write_physical(&a, PAGE, &[0x31]));
+        assert!(write_physical(&b, 0, &[0x52]));
+        let owner = owned_test_capture(second);
+        assert_eq!(owner.identity().index, 1);
+        assert_eq!(XMemMapPhysicalPages(second, 1, b.as_ptr()), second);
+        assert_eq!(
+            owned_test_read(&*owner),
+            0x31,
+            "source does not follow guest VA"
+        );
+        owned_test_write(&*owner, 0x73);
+        assert_eq!(page_bytes(a[1])[0], 0x73);
+        assert_eq!(page_bytes(b[0])[0], 0x52, "new VA backing stays untouched");
+        // SAFETY: `second` now maps B, still committed and readable.
+        assert_eq!(unsafe { second.cast::<u8>().read() }, 0x52);
+        assert_eq!(XMemMapPhysicalPages(va, 2, std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_owner_survives_free_and_page_number_reuse() {
+        let (a, va) = pages_and_reservation(1);
+        let replacement = allocate(1);
+        assert_eq!(XMemMapPhysicalPages(va, 1, a.as_ptr()), va);
+        assert!(write_physical(&a, 0, &[0x19]));
+        assert!(write_physical(&replacement, 0, &[0x2a]));
+        let owner = owned_test_capture(va);
+        let old_identity = owner.identity();
+        {
+            // Exercise the allocator's real free/reuse operations atomically;
+            // parallel tests must not consume this particular freed number.
+            let mut physical = physical();
+            let new_slice = physical.pages.get(&replacement[0]).unwrap().clone();
+            free_page_number(&mut physical, a[0]);
+            assert_eq!(take_page_number(&mut physical), a[0]);
+            physical.pages.insert(a[0], new_slice);
+            free_page_number(&mut physical, replacement[0]);
+        }
+        assert_eq!(XMemMapPhysicalPages(va, 1, a.as_ptr()), va);
+        let new_owner = owned_test_capture(va);
+        assert_ne!(old_identity.section, new_owner.identity().section);
+        owned_test_write(&*owner, 0x3b);
+        assert_eq!(
+            owned_test_read(&*owner),
+            0x3b,
+            "freed old bytes are still retained"
+        );
+        assert_eq!(
+            owned_test_read(&*new_owner),
+            0x2a,
+            "reused number is another Section"
+        );
+        assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(1, a.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_owner_reads_do_not_publish_writes_or_retain_holding_ranges() {
+        let (pages, va) = pages_and_reservation(1);
+        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
+        let slice = slice_of(pages[0]);
+        let epoch = || slice.section.generation[slice.index].load(Ordering::Acquire);
+        let before = epoch();
+        let owner = owned_test_capture(va);
+        assert_eq!(epoch(), before, "capture only prepares a mapping");
+        let other = View::persistent(&slice, 1).expect("capture does not keep its View");
+        let mut called = false;
+        // SAFETY: this callback would not access memory; contention must prevent it.
+        assert!(!unsafe {
+            owner.access(victory_gpu::PhysicalPageAccess::ReadWrite, &mut |_| {
+                called = true
+            })
+        });
+        assert!(!called);
+        assert_eq!(epoch(), before, "failed access publishes nothing");
+        drop(other);
+        assert_eq!(owned_test_read(&*owner), 0);
+        assert_eq!(epoch(), before);
+        // SAFETY: bounded write; physical generation is inspected before publication.
+        unsafe {
+            assert!(
+                owner.access(victory_gpu::PhysicalPageAccess::ReadWrite, &mut |ptr| {
+                    ptr.write(0x4c);
+                    assert_eq!(epoch(), before, "generation is bumped after bytes");
+                })
+            );
+        }
+        assert_eq!(epoch(), before + 1);
+        assert_eq!(owned_test_read(&*owner), 0x4c);
+        assert_eq!(epoch(), before + 1, "reads never bump the write epoch");
+        assert!(
+            View::persistent(&slice, 1).is_some(),
+            "access released its View"
+        );
+        assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_owner_callback_unwind_publishes_write_and_releases_view() {
+        let (pages, va) = pages_and_reservation(1);
+        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
+        let owner = owned_test_capture(va);
+        let slice = slice_of(pages[0]);
+        let before = slice.section.generation[slice.index].load(Ordering::Acquire);
+        let notified = CAPTURED_PAGE_NOTIFICATIONS.with(|count| count.get());
+        let mut callback_reached = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: only the first byte is written, and no pointer escapes
+            // when the bounded callback deliberately unwinds.
+            unsafe {
+                owner.access(victory_gpu::PhysicalPageAccess::ReadWrite, &mut |ptr| {
+                    ptr.write(0x6e);
+                    assert_eq!(
+                        slice.section.generation[slice.index].load(Ordering::Acquire),
+                        before,
+                    );
+                    assert!(
+                        View::persistent(&slice, 1).is_none(),
+                        "callback holds its View"
+                    );
+                    callback_reached = true;
+                    panic!("intentional physical-owner callback unwind");
+                });
+            }
+        }));
+        assert!(result.is_err());
+        assert!(
+            callback_reached,
+            "callback checks completed before the deliberate panic"
+        );
+        assert_eq!(
+            slice.section.generation[slice.index].load(Ordering::Acquire),
+            before + 1
+        );
+        assert_eq!(
+            CAPTURED_PAGE_NOTIFICATIONS.with(|count| count.get()),
+            notified + 1
+        );
+        assert!(
+            View::persistent(&slice, 1).is_some(),
+            "unwind released the View"
+        );
+        assert_eq!(
+            owned_test_read(&*owner),
+            0x6e,
+            "second access succeeds after unwind"
+        );
+        assert_eq!(
+            slice.section.generation[slice.index].load(Ordering::Acquire),
+            before + 1
+        );
+        assert_eq!(
+            CAPTURED_PAGE_NOTIFICATIONS.with(|count| count.get()),
+            notified + 1
+        );
+        assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_owner_capture_rejects_holes_unaligned_pages_and_multiple_aliases() {
+        let (pages, va) = pages_and_reservation(1);
+        let alias = owned_test_reservation();
+        assert!(
+            capture_physical_page(va as usize).is_none(),
+            "placeholder is a hole"
+        );
+        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
+        let owner = owned_test_capture(va);
+        assert!(capture_physical_page(va as usize + 1).is_none());
+        assert_eq!(XMemMapPhysicalPages(alias, 1, pages.as_ptr()), alias);
+        assert!(capture_physical_page(va as usize).is_none());
+        assert!(capture_physical_page(alias as usize).is_none());
+        // A new alias after capture sees writes to the original physical owner.
+        owned_test_write(&*owner, 0x5d);
+        // SAFETY: both title views are committed and readable.
+        unsafe {
+            assert_eq!(va.cast::<u8>().read(), 0x5d);
+            assert_eq!(alias.cast::<u8>().read(), 0x5d);
+        }
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
+        assert!(capture_physical_page(va as usize).is_none());
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_owner_capture_rejects_whole_section_even_at_an_ordinary_alias() {
+        assert!(
+            !victory_gpu::port_placed::on(),
+            "physical-owner tests require PORT_PLACED off"
+        );
+        let mut pages = vec![0usize; MIN_WHOLE_RESERVATION / PAGE];
+        let mut count = pages.len();
+        assert_eq!(
+            allocate_physical_pages_with_cap(0, &mut count, pages.as_mut_ptr(), None),
+            1
+        );
+        let va = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            MIN_WHOLE_RESERVATION,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!va.is_null());
+        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
+        let section = slice_of(pages[0]).section;
+        assert!(
+            physical_read()
+                .whole
+                .iter()
+                .any(|(_, _, s)| Arc::ptr_eq(s, &section))
+        );
+        assert!(capture_physical_page(va as usize).is_none());
+        let alias = owned_test_reservation();
+        assert_eq!(XMemMapPhysicalPages(alias, 1, pages.as_ptr()), alias);
+        assert!(
+            capture_physical_page(alias as usize).is_none(),
+            "Section is whole elsewhere"
+        );
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        {
+            // Test-only removal permits cleanup despite the existing whole-unmap shortcut.
+            let mut physical = physical();
+            physical.whole.retain(|(base, _, _)| *base != va as usize);
+            physical
+                .whole_owners
+                .remove(&(Arc::as_ptr(&section) as usize));
+            for page in &pages {
+                physical.bound.remove(page);
+            }
+        }
+        assert_eq!(XMemMapPhysicalPages(va, pages.len(), std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 
     /// Unmapping part of a run leaves the range as several host

@@ -1700,6 +1700,30 @@ fn view_guard() -> bool {
 }
 
 impl Views {
+    /// Records identity even when alias guarding is disabled. The optional
+    /// returned addresses are only for the existing bounded guard policy;
+    /// physical-write invalidation uses the complete reverse index instead.
+    fn publish(
+        &mut self,
+        at: usize,
+        len: usize,
+        section: usize,
+        offset: u64,
+        guard_aliases: bool,
+    ) -> Vec<usize> {
+        self.forget(at, len);
+        self.by_addr.insert(at, (len, section, offset));
+        let mut others = Vec::new();
+        for k in 0..len / BLOCK {
+            let shown = self.pages.entry((section, offset / BLOCK as u64 + k as u64)).or_default();
+            if guard_aliases && shown.len() < MANY_VIEWS {
+                others.extend_from_slice(shown);
+            }
+            shown.push(at + k * BLOCK);
+        }
+        others
+    }
+
     /// Forgets the views overlapping `[at, at + len)`, whole.
     fn forget(&mut self, at: usize, len: usize) {
         let end = at.saturating_add(len);
@@ -1753,25 +1777,19 @@ fn aliases(at: usize) -> Vec<usize> {
 /// The runtime mapped a view at `[at, at + len)` of the bytes from `offset`
 /// on of the physical-page section `section`. The view is writable, so the
 /// same pages guarded at another view are opened: their copies check them
-/// again, which also guards the new view with them.
+/// again, which also guards the new view with them. Identity registration is
+/// independent of `view_guard`, so physical-owner writes can notify aliases
+/// even when alias guarding is disabled.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    if !view_guard() || len == 0 || !at.is_multiple_of(BLOCK) || !offset.is_multiple_of(BLOCK as u64) {
+    if len == 0 || !at.is_multiple_of(BLOCK) || !offset.is_multiple_of(BLOCK as u64) {
         return;
     }
-    let mut others = Vec::new();
-    {
+    let guard_aliases = view_guard();
+    let others = {
         let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
         let views = views.get_or_insert_with(Views::default);
-        views.forget(at, len);
-        views.by_addr.insert(at, (len, section, offset));
-        for k in 0..len / BLOCK {
-            let shown = views.pages.entry((section, offset / BLOCK as u64 + k as u64)).or_default();
-            if shown.len() < MANY_VIEWS {
-                others.extend_from_slice(shown);
-            }
-            shown.push(at + k * BLOCK);
-        }
-    }
+        views.publish(at, len, section, offset, guard_aliases)
+    };
     if !others.is_empty() {
         let mut g = guards_mut();
         for a in others {
@@ -2981,6 +2999,42 @@ pub fn title_memory_written(at: usize, len: usize) {
     }
 }
 
+/// The runtime finished writing one 64 KiB page through a retained physical
+/// owner. `section_handle` and `page_index` identify that owner's section and
+/// page, not whichever page a former guest VA maps now. The caller must retain
+/// the section owner through this call so its handle cannot be recycled.
+///
+/// Invalidates every alias registered at the index snapshot, without the
+/// `MANY_VIEWS` guard-policy cutoff. A mapping published after that snapshot
+/// must still complete its normal remap invalidation before consumers use it.
+/// This is cache invalidation, not a mapping lease, protection change, or DMA
+/// synchronization. No PHYSICAL lock or page-generation oracle is consulted.
+pub fn physical_page_written(section_handle: usize, page_index: usize) {
+    physical_page_written_in(&VIEWS, section_handle, page_index, title_memory_written);
+}
+
+/// Shared by production and targeted CPU-index tests. Snapshot under VIEWS,
+/// then release it before journal/epoch/texture invalidation (or test callback).
+/// Never resolve the physical key again through any of the returned VAs.
+fn physical_page_written_in(
+    index: &RwLock<Option<Views>>,
+    section_handle: usize,
+    page_index: usize,
+    mut written: impl FnMut(usize, usize),
+) {
+    let shown = {
+        let views = index.read().unwrap_or_else(|e| e.into_inner());
+        views
+            .as_ref()
+            .and_then(|views| views.pages.get(&(section_handle, page_index as u64)))
+            .cloned()
+            .unwrap_or_default()
+    };
+    for at in shown {
+        written(at, BLOCK);
+    }
+}
+
 /// Opens a guarded block at `at` (or returns `true` if another thread already
 /// made it read-write). Called both by our own VEH handler and by
 /// `host::safe_copy`'s VEH handler on write faults.
@@ -3115,6 +3169,127 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn physical_page_write_uses_retained_key_after_guest_va_reuse() {
+        const SECTION: usize = 0x5150;
+        const OTHER_SECTION: usize = 0x5151;
+        const PAGE_INDEX: usize = 3;
+        const OLD: usize = 0x4200_1000_0000;
+        const ALIAS: usize = OLD + 4 * BLOCK;
+        const NEIGHBOR: usize = OLD + 8 * BLOCK;
+        let index = RwLock::new(Some(Views::default()));
+        {
+            let mut views = index.write().unwrap();
+            let views = views.as_mut().unwrap();
+            let offset = (PAGE_INDEX * BLOCK) as u64;
+            let _ = views.publish(OLD, BLOCK, SECTION, offset, false);
+            let _ = views.publish(ALIAS, BLOCK, SECTION, offset, false);
+            let _ = views.publish(NEIGHBOR, BLOCK, SECTION, offset + BLOCK as u64, false);
+            // The original numeric VA now names a different physical owner.
+            let _ = views.publish(OLD, BLOCK, OTHER_SECTION, offset, false);
+        }
+        let before = block_epoch(ALIAS);
+        let mut invalidated = Vec::new();
+        physical_page_written_in(&index, SECTION, PAGE_INDEX, |at, len| {
+            invalidated.push((at, len));
+            title_memory_written(at, len);
+        });
+        assert_eq!(invalidated, [(ALIAS, BLOCK)]);
+        assert_ne!(block_epoch(ALIAS), before);
+        // Exact callback coverage, rather than unchanged epoch assertions:
+        // configured coarse epoch buckets may conservatively cover neighbors.
+        let page = ALIAS / PAGE;
+        let journal = journal_read_range(page, page + 1);
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].0, page);
+        journal_clear_range(page, page + 1);
+    }
+
+    #[test]
+    fn physical_page_write_invalidates_more_than_many_views_without_guards() {
+        const SECTION: usize = 0x5160;
+        const PAGE_INDEX: usize = 7;
+        const BASE: usize = 0x4300_1800_0000;
+        let aliases: Vec<usize> = (0..MANY_VIEWS + 7).map(|i| BASE + i * 2 * BLOCK).collect();
+        let index = RwLock::new(Some(Views::default()));
+        {
+            let mut views = index.write().unwrap();
+            let views = views.as_mut().unwrap();
+            for &at in &aliases {
+                // Same production insertion with alias guarding disabled:
+                // registration and physical notification must still work.
+                assert!(views.publish(at, BLOCK, SECTION, (PAGE_INDEX * BLOCK) as u64, false).is_empty());
+            }
+        }
+        let before: Vec<u64> = aliases.iter().map(|&at| block_epoch(at)).collect();
+        let mut invalidated = Vec::new();
+        physical_page_written_in(&index, SECTION, PAGE_INDEX, |at, len| {
+            assert_eq!(len, BLOCK);
+            invalidated.push(at);
+            title_memory_written(at, len);
+        });
+        assert_eq!(invalidated, aliases, "MANY_VIEWS limits guarding, not invalidation");
+        for (&at, epoch) in aliases.iter().zip(before) {
+            assert_ne!(block_epoch(at), epoch);
+            let page = at / PAGE;
+            let journal = journal_read_range(page, page + 1);
+            assert_eq!(journal.len(), 1);
+            assert_eq!(journal[0].0, page);
+            journal_clear_range(page, page + 1);
+        }
+    }
+
+    #[test]
+    fn physical_page_write_releases_index_before_interleaved_publication() {
+        const SECTION: usize = 0x5170;
+        const OTHER_SECTION: usize = 0x5171;
+        const PAGE_INDEX: usize = 2;
+        const FIRST: usize = 0x4400_2000_0000;
+        const SECOND: usize = FIRST + 2 * BLOCK;
+        const LATE: usize = FIRST + 4 * BLOCK;
+        let index = RwLock::new(Some(Views::default()));
+        let offset = (PAGE_INDEX * BLOCK) as u64;
+        {
+            let mut views = index.write().unwrap();
+            let views = views.as_mut().unwrap();
+            let _ = views.publish(FIRST, BLOCK, SECTION, offset, false);
+            // Publication before the snapshot must be included in this call.
+            let _ = views.publish(SECOND, BLOCK, SECTION, offset, false);
+        }
+        let mut invalidated = Vec::new();
+        physical_page_written_in(&index, SECTION, PAGE_INDEX, |at, len| {
+            assert_eq!(len, BLOCK);
+            // Fail instead of deadlocking if invalidation retains VIEWS.
+            let mut views = index.try_write().expect("VIEWS must be released before invalidation");
+            let views = views.as_mut().unwrap();
+            if invalidated.is_empty() {
+                let _ = views.publish(LATE, BLOCK, SECTION, offset, false);
+                let _ = views.publish(FIRST, BLOCK, OTHER_SECTION, offset, false);
+            }
+            invalidated.push(at);
+        });
+        assert_eq!(invalidated, [FIRST, SECOND], "use the stable alias snapshot");
+        let mut next = Vec::new();
+        physical_page_written_in(&index, SECTION, PAGE_INDEX, |at, _| next.push(at));
+        assert_eq!(next, [SECOND, LATE], "next notification uses the newly published index");
+        // The late alias is not retroactively covered by the first snapshot;
+        // its publisher still owes normal remap invalidation before first use.
+    }
+
+    #[test]
+    fn physical_page_write_missing_key_does_not_invalidate_other_owners() {
+        const SECTION: usize = 0x5180;
+        let index = RwLock::new(None);
+        physical_page_written_in(&index, SECTION, 0, |_, _| panic!("empty index"));
+        {
+            let mut views = index.write().unwrap();
+            let views = views.insert(Views::default());
+            let _ = views.publish(0x4500_2800_0000, BLOCK, SECTION, BLOCK as u64, false);
+            let _ = views.publish(0x4500_2802_0000, BLOCK, SECTION + 1, 0, false);
+        }
+        physical_page_written_in(&index, SECTION, 0, |_, _| panic!("wrong physical key"));
+    }
 
     /// Two views of the same two physical pages, told as the runtime tells
     /// them: the two addresses.

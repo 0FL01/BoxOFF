@@ -19,6 +19,13 @@ Last updated: 2026-11-30
   to main, build the current production executable, and preserve measured gains,
   failures, bottlenecks and reproducible next actions across sessions.
   Status: in_progress. No new optimization accepted yet.
+- R4 — All subsequent game launches must be silent **through the mixer**, with
+  volume0 for both the loading audio process and its replacement on transition
+  to the3D world (user follow-up,2026-11-30). Preserve audio of other applications;
+  do not disable/emulate away game audio to manufacture performance.
+  Status: in_progress. Primary evidence: prelaunch mixer0 gate, event-driven
+  observation of both owned streams/processes and their zero-volume/mute state.
+  Two-stage silent dummy playback validates the launcher, not the game transition.
 
 ## Execution directive and change envelope
 
@@ -40,6 +47,14 @@ own-save copies, bounded runs (normally 300 s; up to 600 s for a stated need),
 one GPU workload and one build at a time. Do not change unsupported RT behavior
 merely to improve FPS. Retain useful benchmarks/results; clean only this task's
 disposable outputs, not historical evidence or user data.
+
+**Mandatory launch rule:** use the mixer-muted launcher for every future game
+run, including qualification/startup smokes. It must establish a private zero-volume
+mixer route before starting the command and keep both loading and world streams
+at0; failure to establish silence blocks launch. Do not mute the global output,
+change the user's default device or silence unrelated applications. Record this
+protocol change when comparing to earlier sound-enabled runs; obtain a matching
+quiet control rather than attributing an audio-routing difference to rendering.
 
 ## Source and user guidance
 
@@ -107,10 +122,15 @@ warning/early-return debt needs a safe transition, not unmapping live readers.
   Vulkan/RADV; CPU/JIT/new vectors; reproducible gameplay harness. GPU tests are
   serialized centrally to avoid interference.
 - Initial release baseline is accepted (table below). Next: compile and run the
-  reviewed opt-in local-marks GPU regressions, then serialize Vulkan preload vs
-  unconditional-atomic controls and a census/game qualification. Clean A/B/A
-  follows only if correctness/placement pass. CPU fanout component measurement is
-  serialized before the build/GPU arms; no concurrent benchmark contamination.
+  retained physical-owner and physical-key invalidation regressions, and recheck
+  local marks with a load-before-OR shader and GPU clear (new revision, unbuilt).
+  The initial metadata prototype passed10 GPU/bitmap invocations and the room
+  gate; full-bitmap transfers impose a measured denominator of~30submits/frame.
+  A120s allocation-only layer qualification follows, not a performance sample.
+- Next discriminators: physical-owner eligibility before writable-local cohort;
+  per-word monotonic pin policy rather than millions of repeated atomic writes;
+  descriptor scratch allocation fixture. Component measurements/builds/game runs
+  remain serialized. No clean A/B/A speedup has yet been accepted.
 
 ## Measurements — current round
 
@@ -209,6 +229,75 @@ interleave controls rather than attributing drift to an architecture change.
   owner, never re-resolve numeric VA; short own-view locks, no lock across waits.
   This is an unimplemented hypothesis, not a substitute for alias/CPU epoch proof
   required by demand materialization.
+- **Metadata hardware gate:**10 explicit Windows D3D12/bitmap invocations pass
+  (merged/split, repeats, CPU-forced bits, query writes, empty lifecycle and
+  async/relay fallback). First prototype EXE SHA
+  `1a191806a74cc4892ad54f7c03428a44d3fd7839a9f055ad248be88eb3f66eb8`.
+  Evidence: `marks-gpu-tests/`. These tests used raw atomics; root strengthened
+  their HLSL to load-before-OR after qualification, so the new test source still
+  needs rebuilding/rerunning. No claim that cfg(test) tests exercise production
+  copy-back filtering.
+- **Metadata game qualification Q:**300s/124, image/input/disarm gates pass,
+  room MAE1.611; frame159.50ms, prepare49.35, execute/wait87.85, back21.85ms/
+  42.4MB, draws4,997.5/drops363.5. **Not an accepted performance comparison:**
+  census is on and drop workload differs from initial A. Approximately30 nonempty
+  submissions/frame cause~60MiB zero upload **plus**~60MiB bitmap readback/frame.
+  Replan: eliminate zero uploads with local GPU clear, then investigate selective
+  metadata materialization without losing unconsumed bits. No new FPS claim.
+  Evidence: `arch-marks-census-Q-analysis.json`; late profiler attach missed the
+  already-ended run and produced no new CPU profile (not counted as zero cost).
+- **Census changes the next action:** stationary5s intervals show78–89million
+  recording pin visits, **zero new pins**, 267–311ms summed pin-loop CPU time.
+  Demotion has~0.55–0.61million visits, all allocator-L0, zero L1/moves/drains,
+  16–19ms; snapshots are all retained, no new copies. Timers overlap and are
+  instrumented/aggregate, not frame-wall buckets. Root cause here is repeated
+  policy publication, not repeated VRAM→RAM moves. A per-word load/OR prototype
+  can preserve monotonic policy while removing redundant atomic traffic; no
+  speculative pin removal or locality claim follows from these counters.
+- **Native transport correctness gate passed on actual Navi22:** sealed memfd→
+  udmabuf→RADV import/re-export retains identity; type5/flags0xe/heap0. Driver-owned
+  GTT is also type5; driver-owned visible VRAM is type3/flags0x7/heap1. Each2MiB
+  pool has two original CPU aliases/two64KiB GPU views, verifies nonzero CPU→GPU,
+  partial4KiB GPU→both aliases and all untouched neighbors after one fenced submit.
+  These are native byte gates, not Wine integration, races, throughput or FPS.
+  Evidence: `transport-probe-20261130-recon-a/{RESULT.md,hardware/}`.
+- Targeted transport audit found two practical gaps absent from the initial
+  archive summary: ordinary Wine section memfds lack MFD_ALLOW_SEALING, and current
+  Wine MapMemory2 returns an existing vm_map before dispatching xmem's alias request.
+  Thus neither a DMA-BUF patch pasted without new-section/seal/type validation nor
+  Mesa-only xmem transplant is sufficient. Native memfd transport remains GTT,
+  not automatic local VRAM. A standalone Windows private/section byte gate is
+  prepared externally, not built/run yet. No system stack changes were made.
+- Stable-owner foundation: narrow GPU
+  provider/token API, Section monotonic IDs, precommitted owned side-view,
+  owner-based access/generation publication and exhaustive physical-key alias
+  invalidation; registration alone does not change placement. Six Win32/xmem
+  and four watch regressions cover the concrete remap/ABA/alias risks, with
+  independent review and execution below. No CPU-clean/demand or GPU-slot lease claim.
+- **Foundation verified:** Windows release test targets for GPU+HLE compile with
+  unchanged input hashes. Six real Win32 physical-owner tests, four physical-key
+  invalidation tests, four pin-word tests and ten GPU-clear/load-before-OR/bitmap
+  checks pass (24checks across13 processes). Evidence: `foundation-tests/` and
+  `foundation-tests-build.*`. Independent review found no xmem-provider runtime
+  defect; the public provider contract is now an unsafe trait with explicit
+  validity/lifetime/once-callback obligations, including tested unwind publication.
+  This is correctness infrastructure for the backend, **not an FPS optimization
+  or proof that demand materialization is ready**. Placement still unchanged.
+- **Actual game metadata allocation placement qualified:**120s bounded run,
+  exact BDA bases and unique lifetime joins: local bitmap type0/flags0x1/heap1;
+  shared mirror/zero upload/readback type5/flags0xe/heap0. All are separate2MiB
+  buffers, no trace overflow or ambiguous joins. Evidence:
+  `placement-layer/PLACEMENT-{RESULT.md,QUERY.json}`. Physical residency under
+  gameplay pressure is not established by allocation memoryType.
+- **Existing Windows transport failure reproduced on current stack:** private
+  address import passes actual bytes, type5. Both ordinary section-address and
+  section-file imports return successful HRESULT but type2 and zero GPU bytes
+  instead of expected0xa5004000. Evidence: `transport-probe-20261130-recon-a/`
+  `section-probe/hardware/`. Keep MEM_MAPPED guard; no success-by-HRESULT.
+  Next transport ticket is an isolated validated section/DMA-BUF bridge with
+  new sealable sections, fd/type/bounds validation and no silent fallback,
+  before any AnyPS5-style pool cache or game adoption. Native byte PASS alone
+  did not establish this Wine contract.
 
 ## Completion
 

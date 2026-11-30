@@ -20,6 +20,8 @@ mod capture;
 #[cfg(windows)]
 mod awake;
 #[cfg(windows)]
+mod backing;
+#[cfg(windows)]
 mod card;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cold_skip;
@@ -90,6 +92,11 @@ mod watch;
 mod wc;
 
 #[cfg(windows)]
+pub use backing::{
+    PHYSICAL_PAGE_BYTES, PhysicalPageAccess, PhysicalPageBacking, PhysicalPageCapture,
+    PhysicalPageIdentity, capture_physical_page, set_physical_page_capture,
+};
+#[cfg(windows)]
 pub use host::on_failure;
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
@@ -101,6 +108,8 @@ pub use pipeline::warm_used;
 pub use pipeline::{WarmStats, needed_shader_hashes};
 #[cfg(windows)]
 pub use texture::{PageGenOracle, set_page_gen_oracle};
+#[cfg(windows)]
+pub use watch::physical_page_written as title_physical_page_written;
 #[cfg(windows)]
 pub use watch::{
     PageWriter, ask_once_wrote, release_title_allocation, title_memory_committed,
