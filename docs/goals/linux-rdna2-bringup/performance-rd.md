@@ -36,10 +36,10 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P1.** Both reference preparation paths are exercised. Qualify
-  actual `COLD_SKIP` work without diagnostics in a clean release before an
-  isolated single-switch comparison. Placed-memory has no visually equivalent
-  B and stays off. P0 still needs a matched room window for each runtime.
+- **Target: P1 COLD_SKIP single-switch comparison.** Plain release now verifies
+  actual skipped-page work. Compare `0/1/0` with scene, workload and repeatability
+  guards before deciding whether the switch matters. Placed-memory stays off;
+  P0 still needs a matched room window for each reference runtime.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -167,7 +167,7 @@ arm; relay-dependent switches need an already separately measured relay control.
 | `RELAY` | `1` is conservative whole-line waiting; `2` adds range-specific waits/merge. Owned lists, successful signal and timing off are required for async landing. Check actual relay worker/merge/wait activity; late-present behavior is a confound. `RELAY_COPY` needs card-piece fetches, so zero `CardState` bytes rules out attributing a win to it. |
 | `SUBMIT_THREAD` / `THIN` | Windows/Proton, relay active and worker spawned; submit worker defaults on **only with relay**, so compare explicit `0`/`1` after measuring relay. Thin needs the live worker; prove nonzero replayed calls/chunks, not a startup string alone. |
 | `PORT_PLACED` | Qualifying whole 4 MiB–1 GiB title reservation, interop v3, exact-address offset-zero L0 map and working Vulkan/Wine companion. Count actual active placed heaps/bytes and GPU shadow use, plus fallbacks. Separate write-coherence validation from FPS. |
-| `COLD_SKIP` | Journal-backed `copy_stale` slices previously walked and unchanged since verification; bypasses are possible. Diagnostic `pages passed over` proves work, not the rate switch alone. `alt` keeps journal accounting in off epochs and is not a clean A arm. |
+| `COLD_SKIP` | Journal-backed `copy_stale` slices previously walked and unchanged since verification; bypasses are possible. Release `pages passed over` proves work, not the rate switch alone. `alt` keeps journal accounting in off epochs and is not a clean A arm. |
 | `WC_NO_BACK` | Deferred shader write, WC range endpoints, default ≥64 KiB and known guarded/watched card **or sparse** shadow. Sparse eligibility means zero card bytes alone does not disprove it. Require exact skips/exclusions plus correctness evidence, not just lower copy-back totals. |
 | `HEAP_WORKER` | Eligible staged bindless texture, actual worker/queue creation, dirty refresh and texture in `COMMON` for COPY. DIRECT is fence-gated on COPY work; distinguish actual COPY batches from pre-detile and inline fallback using diagnostic counters. |
 
@@ -180,6 +180,19 @@ measured win yet.
 Series S and lower output are distinct workload-scaling arms; do not force
 FidelityFX scale 0.5 (previous title divide by zero). Scale below 2/3 need not
 shrink the largest title-upscaler target.
+
+**Cold-skip gameplay qualification:** exposed the existing walked/skipped counters
+in the ordinary release meter when `VICTORY_COLD_SKIP` is active. No new work in
+the copy loop, no change to freshness rules and no default change. The existing
+cold-skip module's nine standalone tests pass; whole-crate Linux libtest still
+fails before filtering on unrelated Windows-only command-list tests. Windows
+release builds and the exact same shader target warms (2,887/2,887 matched,
+2,852 loaded, 3,101 DXIL hits / 0 misses). `cold-release-qualification` completes
+300 s/124, passes stationary-room and capture-disarm gates; the final five meter
+intervals report **521–528 64 KiB page walks skipped per frame**, or **11.1–11.4%**
+of this counter's covered walks. These are page visits avoided, not equivalent
+bytes of data copied or an FPS win. A fresh clean A/B/A on the same binary is
+the performance test.
 
 ## P2: decision from the existing capture
 
