@@ -36,8 +36,9 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P0.** Clean release startup and prep pass. Validate a scene from
-  the private save seed before accepting any cross-runtime ratio.
+- **Target: P0.** First clean release scene window is recorded. Test independent
+  reference workspaces up to their compatibility/preparation gates; compare only
+  when all arms reach the same verified scene.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -80,9 +81,24 @@ pixels. The capture-only observer now uses the actual 1080p regions. Tested
 against five real account-prompt positives and logo/loading negatives; the
 movement-prompt crop recognizes the tutorial in the room (IoU 0.999, error 3.27)
 without relaxing thresholds. Use a fresh account match before one `KEYS_FILE`
-Enter, then the same room/camera and consecutive movement tutorial observations
-before disarming `VICTORY_CAPTURE`. Exclude the first report interval crossing
-disarm. No diagnostics build, RGP, timing or per-frame capture in the window.
+Enter, then confirm the movement tutorial and the same room/camera after the
+prompt fades before disarming `VICTORY_CAPTURE`. The prompt is transient and
+its absence alone does not indicate the room changed. Exclude the first report
+interval crossing disarm. No diagnostics build, RGP, timing or capture in the
+measurement window.
+
+`fork-release-A-series-x`: 300 s/124, private save seed unchanged, verified
+account prompt at frame 1940, then movement tutorial at 5832 and the same
+stationary camera at 5940/6155. A fresh in-game witness gated capture disarm;
+five subsequent whole meter intervals (after excluding the overlapping one)
+give **140.5 ms/frame (~7.1 fps)**. Median interval p50/p90/p99 was
+140.7/145.1/147.8 ms; 46.4 ms preparing, 13.8 ms copy-back at 38.9 MB/frame,
+80.2 ms host execute/wait. About 4,760 draws and 339 dropped/frame, with no
+pipeline building or wait time in these windows; rendered workload is not
+complete. This is a clean reference for this local room/camera, not the ceiling,
+a playable-FPS claim, an isolated GPU-time measurement or a comparison to the
+older 4K diagnostic/RGP runs. Software title commit was 6,196 MiB last, not PSS
+or measured driver residency. `scene-window.json` is the external evidence.
 
 ## P1: eligibility before toggling
 
@@ -98,10 +114,12 @@ arm; relay-dependent switches need an already separately measured relay control.
 | `WC_NO_BACK` | Deferred shader write, WC range endpoints, default ≥64 KiB and known guarded/watched card **or sparse** shadow. Sparse eligibility means zero card bytes alone does not disprove it. Require exact skips/exclusions plus correctness evidence, not just lower copy-back totals. |
 | `HEAP_WORKER` | Eligible staged bindless texture, actual worker/queue creation, dirty refresh and texture in `COMMON` for COPY. DIRECT is fence-gated on COPY work; distinguish actual COPY batches from pre-detile and inline fallback using diagnostic counters. |
 
-First candidate after P0 scene lock: `COLD_SKIP=0/1/0`, relay off. Verify nonzero
-skipped pages in a separate diagnostic witness, then test whether lower preparing
-and frame time exceed control spread in clean release with comparable work and
-no scene/control or tail regression. This is a proposed arm, not a measured win.
+The first structural candidate is the [placed-memory eligibility run](#p3-copy-elimination-not-a-faster-copy-primitive)
+after its hardware synthetic pass. A lower-risk independent candidate is
+`COLD_SKIP=0/1/0`, relay off. Verify nonzero skipped pages in a separate diagnostic
+witness, then test whether lower preparing and frame time exceed control spread
+with comparable work and no scene/control or tail regression. Neither arm is a
+measured win yet.
 Series S and lower output are distinct workload-scaling arms; do not force
 FidelityFX scale 0.5 (previous title divide by zero). Scale below 2/3 need not
 shrink the largest title-upscaler target.
@@ -128,14 +146,30 @@ submission-bound. Do not start another capture or guess a shader fix for P0/P1.
   can handle host-side negotiation, not missing PE exports or a thunk that
   drops the request. Local `winevulkan.dll` exports `vkMapMemory2` and
   `vkUnmapMemory2`; that does not validate the placed thunk. No layer manifest
-  was found in standard loader paths. Use only an isolated companion test;
-  actual map/direct-shadow/byte counters, not extension strings, prove use.
+  was found in standard loader paths. An isolated companion is now validated
+  for the existing synthetic test; actual direct-shadow/byte counters are still
+  needed for gameplay.
 - Lazy-readback donor is [LooperSalty/AnyXboxX PR 574](https://github.com/LooperSalty/AnyXboxX/pull/574),
   merge `66b92fbe48c82ecbb334eba19c872f0c538ff1fb`, with upstream credit to
   [project-flamingo PR 802](https://github.com/JMAN730/project-flamingo/pull/802).
   Its guarded pager preserves completed GPU sources across reuse and handles
   reads, writes, I/O, aliases and remaps; donor in-game A/B is unchecked. Its
   materialization count is not a measurement of Boxon title read demand.
+
+**Local synthetic pass:** built the existing host layer and pointed only the
+test process at its manifest (`VK_ADD_IMPLICIT_LAYER_PATH`,
+`ENABLE_VICTORY_PLACED=1`). The cloned pinned Wine/VKD3D/RADV stack negotiated
+both map extensions and resolved core and KHR map/unmap entry points. With
+`VICTORY_PORT_PLACED=1`, the existing Windows HLE test
+`placed_whole_reservation_places_and_routes_writes_when_enabled` passed 1/1
+under Proton; the assertion checks the reservation is genuinely placed and
+reads back the 4 KiB write through its title VA. The flag was explicitly on,
+so this was not the test's disabled early return. Logs are in external
+`boxon-performance-pivot/placed-check`. No system layer install or Vulkan/Proton
+replacement. Next qualify in-game placed bytes, fallbacks, direct-shadow GPU
+use and visual/control integrity; only then compare `PORT_PLACED=0/1/0` with
+the layer held constant across arms. The layer can raise Vulkan API to 1.4,
+so comparing no-layer A with layer+placed B would confound the mechanism.
 
 **Measurement before switching to lazy copy-back:** keep eager `Shadow::sparse_back`
 and sample successful changed-data landings, not submitted marks or runtime merge

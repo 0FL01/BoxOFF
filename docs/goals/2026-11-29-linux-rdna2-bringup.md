@@ -47,10 +47,11 @@ contract before changing runtime, driver, input, caches or profiling scope.
 - **Critical quality limit:** AMD decoder reports **DATA_LOST + WAVE_INCOMPLETE on
   both SE**. Native OpenRGP full decode times out. Container/SPM/PAL extraction
   works, but there is no validated full occupancy or exact hot guest-shader ranking.
-- **Performance:** latest diagnostic run's last10 interval median160.15 ms/f,
-  prepare61.3/copy-back22.55 ms; process swap~405 MiB. This is not a controlled
-  FPS improvement over older scenes/drivers. CPU copying and expensive GPU work
-  remain; SPM/PCIe/register-pressure findings are leads, not a final diagnosis.
+- **Performance:** first clean Series X/1080p room reference is 140.5 ms/f
+  (~7.1 FPS) with capture disarmed, no diagnostics or RGP, and known dropped
+  draws. See [P0 evidence](linux-rdna2-bringup/performance-rd.md#p0-reference-identities-and-measurement-protocol).
+  It is not a controlled speedup over the older 4K diagnostic/RGP run or a
+  hardware ceiling. CPU copying and GPU work remain; trace findings are leads.
 - **Execution:** the user grants standing authorization to launch games, profile
   and prototype during performance R&D without asking again. The orchestrator
   may use `general` subagents; game runs and full builds remain serialized.
