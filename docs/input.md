@@ -1,5 +1,7 @@
 # Keyboard and mouse (Linux/Proton)
 
+**Historical D3D12-era Boxon documentation.** The current implementation is [native Vulkan](https://github.com/0FL01/Boxon/blob/main/docs/goals/2026-11-30-native-vulkan.md); the old source is preserved in [legacy-d3d12](https://github.com/0FL01/Boxon/tree/legacy-d3d12). Input code and old launch procedures are not automatically active in the new backend.
+
 Boxon translates PC-style controls to the existing GameInput gamepad ABI. It
 does **not** inject native RAGE actions or require a physical controller.
 Windows/Wine/Proton is the runtime target; native Linux builds run pure tests

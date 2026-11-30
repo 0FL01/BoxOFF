@@ -17,7 +17,7 @@ src="$out/source"
 build="$out/build"
 prefix="$out/install"
 tarball="$work/downloads/mesa-$version.tar.xz"
-patch_file="$here/patches/nir-lower-memory-model-image-intrinsics.patch"
+patch_file="$here/patches/nir-lower-memory-model-image-intrinsics.patch.txt"
 for tool in curl tar sha256sum meson ninja cc c++ bison flex glslangValidator pkg-config; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done

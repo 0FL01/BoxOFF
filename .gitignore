@@ -75,3 +75,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Isolated Boxon research builds
+/.artifacts/

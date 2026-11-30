@@ -14,7 +14,7 @@ Target: Fedora/Linux, RX 6700 XT/Navi22 12 GB, Ryzen 7 5700X, 32 GiB RAM.
 
 ## nc-lab evidence
 
-Linux 6.12.113, Rust 1.95.0 (installed; donor pins 1.98.1), unchanged donor lockfiles. Actual native crate tests: umem 15/15, frame 10/10, vkback 144 passed, 3 ignored. Shaderc/glslc obtained in a temporary extracted Debian package root. No real AMD GPU or game run; no PE/Proton build qualification.
+Linux 6.12.113, Rust 1.95.0 (installed; donor pins 1.98.1), unchanged donor lockfiles. Actual native crate tests: umem 15/15, frame 10/10, vkback 144 passed, 3 ignored. Shaderc/glslc obtained in a temporary extracted Debian package root. Native `vkback-unix` release build also passed (1m25s, 13 inherited warnings); ELF x86-64 `libvkback_unix.so` SHA-256 `528f386c674af67dd8e2674fcdbf86664e33c45c488fbacd83a1f66e94aba3fa`. No real AMD GPU or game run; no PE/Proton build qualification.
 
 [`tools/research/umem-lookup-probe.rs`](../../tools/research/umem-lookup-probe.rs) compares the actual donor radix source to a 64 KiB flat-index candidate, with radix fallback for mixed units. Eight million exact query comparisons, 16 paired timing rows, unchanged record checksums. See [raw lookup measurements](../learnings/boxon-cutover-lookup.md). Prototype uses stable mapping snapshots only, not live concurrent migration or production placement.
 
@@ -30,4 +30,4 @@ The root problem is [heterogeneous memory residency and coherence](../memory-res
 
 The other major leads are hardware BVH node testing (VIctory-xmem [90338ca](https://github.com/lobomfz/VIctory-xmem/commit/90338ca28ed1c6b932c54c2130f5164d80c61fba)), native shader lowering, persistent descriptor resolution and sparse bind scheduling. Use the donor's measured roadmap as hypotheses, not fixed rails. Choose the dominant bottleneck after the local baseline. Work toward sustained 10–15, 20–30 and 30+ rendered FPS in equivalent demanding scenes, not a synthetic result or a peak.
 
-No game, GPU, full Windows build, or new FPS result is claimed by this source cutover.
+No game, GPU, full Windows build, or new FPS result is claimed by this source cutover. The native shared library was built for CPU-side qualification, not a complete local runtime.

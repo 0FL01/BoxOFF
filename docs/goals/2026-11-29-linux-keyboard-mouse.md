@@ -1,5 +1,7 @@
 # Goal: Linux/Proton keyboard and mouse
 
+**Historical D3D12-era Boxon documentation.** The current implementation is [native Vulkan](https://github.com/0FL01/Boxon/blob/main/docs/goals/2026-11-30-native-vulkan.md); the old source is preserved in [legacy-d3d12](https://github.com/0FL01/Boxon/tree/legacy-d3d12). Input code and old launch procedures are not automatically active in the new backend.
+
 Status: complete
 Source: user request “Boxon — Linux-first keyboard & mouse integration”, 2026-11-29
 Last updated: 2026-11-29

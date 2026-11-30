@@ -16,7 +16,7 @@ does not run package-manager installs, root commands or driver setup services.
 
 - Memory-model patch: **byte-for-byte** from LooperSalty/AnyXboxX
   `4309c955035f632239b30ceaa66a2a2d064bcd77`,
-  `tools/linux/mesa/nir-lower-memory-model-image-intrinsics.patch` (PR409).
+  `tools/linux/mesa/nir-lower-memory-model-image-intrinsics.patch.txt` (PR409).
   It extends `nir_lower_memory_model`'s read/write classification to already
   lowered image, bindless-image and image-heap intrinsics. It does not implement
   lazy L2 writeback, placement/aliasing, xmem or runtime presets.
@@ -52,3 +52,6 @@ Stock26.3.1 is expected to fail the reproduced texel-buffer checks on NAVI22;
 do not suppress these failures or report the small existing d16 test as equivalent
 coverage. Current [measured results and limitations](../../docs/goals/linux-rdna2-bringup/mesa-baseline.md#p0-hardware-result)
 are separate from the historical Linux evidence log.
+
+
+Native Vulkan cutover: this independently validated legacy driver patch is retained as a source recipe, not automatically installed or selected for vkback. Requalify its effect against the current native shader path.

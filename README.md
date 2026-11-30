@@ -23,8 +23,7 @@ repository holds no game files, shaders, captures, saves or data tables (see
 - **No builds are published.** There are no releases, binaries or installers, and there won't be until it is
   ready. You build it yourself, and you need your own copy of the title.
 - **Expect crashes, black screens and breaking changes.** Interfaces, formats and scripts change without notice.
-- **Only one target system** (Linux + AMD RDNA4 with RADV, see [Target system](#target-system)). Other hardware
-  may not work at all.
+- **Boxon targets Linux + AMD Navi22 with RADV.** Hardware qualification is open; donor results are from a different GPU.
 
 If you want to help get it there, start with [CONTRIBUTING](#contributing) and
 [PHILOSOPHY.md](PHILOSOPHY.md). If you want to play the game, this is not for you yet.

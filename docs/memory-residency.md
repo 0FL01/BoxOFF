@@ -146,10 +146,7 @@ or eager policy. Guest mapping rights are not evidence of actual CPU demand.
   together. Observe actual driver residency/eviction and OS pressure rather
   than infer them from requested flags or double-count aliased allocations.
 
-The backend is a means, not the goal. Boxon's existing physical-owner VPM
-foundation, a VKtory-derived native Vulkan path, a shared BO transport, or a
-more effective redesign may realize the same contract. Compare real workloads
-before choosing. Wine, vkd3d-proton, dxil-spirv, Mesa/RADV, AMDGPU and the Linux
+The backend is a means, not the goal. Boxon has chosen native Vulkan as its forward source baseline; apply the physical-owner VPM contract within umem rather than reintroducing a second renderer. Shared BO transport, migration and selective versioned replicas remain candidate policies. Compare real workloads before choosing among them. Wine, vkd3d-proton, dxil-spirv, Mesa/RADV, AMDGPU and the Linux
 kernel are available design surfaces where they eliminate an established cost;
 do not confuse hardware page-fault/coherence limits with software policy.
 
