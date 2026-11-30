@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
-Status: blocked
+Status: active
 Source: user work packages P0–P5, “Boxon — Linux/RDNA2 compatibility, Quick Boot & donor integration”
 Last updated: 2026-11-30
 
@@ -161,7 +161,7 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     budgets, ASK_QUIET and placed memory without whole xmem integration.
   - Primary evidence: existing diagnostics plus scoped resource/memory series
     correlated with scene/perf observations, then isolated checks if changed.
-  - Status: blocked
+  - Status: in_progress
   - Evidence: 55 existing B resource samples show real pressure: local usage
     peak 11927 MiB, system 5074 MiB; textures 9308→6724 MiB and upload
     2031→1295 MiB peak-to-last, so high usage is not proof of leak. Added
@@ -342,15 +342,30 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     Overnight timebox ends 09:00 local (+03); do not equate it with wider goal completion.
   - Primary evidence: correlated profiles/resource series, targeted regressions,
     bounded isolated comparisons, commit IDs and morning report.
-  - Status: blocked
-  - Evidence: same-session continuation every20 min through09:00 scheduled;
+  - Status: verified
+  - Evidence: overnight stop inspected at09:25+03: no game/build/profiler children;
+    both automations are done, not resumed. Same-session continuation through09:00
+    ended; the morning evidence is consolidated in docs/linux-rdna2.md. Earlier:
     no new agents. Tested/pushed SIMD merge deb2d95 reduces measured copy-back
     CPU cost; metadata batching79c35db preserves owner/dual guards, passes31
     Windows checks and old/new/reverse runtime control gates. Native allocation
     component shows about64 MiB less metadata per2M owners; whole-game physical
     savings/FPS remain workload-confounded. Separate marks/sweep negatives and
     coherent basic control are recorded. Early-stop report below preserves the
-    unresolved performance goal; continuation awaits the analyzer/tooling decision.
+    unresolved performance goal. R22 is a separately authorized post-cutoff stage.
+
+- R22: Establish an isolated, machine-readable RADV/RGP AgentOps workflow.
+  - Source: latest user "RGP isolated — approved ... Продолжай E2E".
+  - Acceptance: inspect official AMD RGP/RDTS CLI/API/export/headless support;
+    validate synthetic capture and structured offline analysis before one bounded
+    tutorial-gated game trace. Investigate occupancy/VGPR/stalls/memory/cache,
+    barriers/queues/ISA and pipeline-to-guest-hash mapping, explicitly distinguishing
+    unavailable or unvalidated metrics. If official interfaces are insufficient,
+    investigate existing RGP/RDF parsers rather than duplicate the profiler.
+  - Primary evidence: pinned external tool identities/help, synthetic/game traces,
+    JSON/CSV exports and attribution/limitations in docs/linux-rdna2.md.
+  - Status: in_progress
+  - Evidence: new post-cutoff authorization received; official suite staging begun.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -372,7 +387,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - Overnight: serialize builds and profiling; one game at a time, normally 300 s,
   at most 600 s for a stated falsifiable need. No new runs after 08:45 +03.
   Use immutable launch-script copies; never edit a shell script while it runs.
-  Stop/report at 09:00 +03, or earlier if no approved falsifiable action remains.
+   Stop/report at 09:00 +03, or earlier if no approved falsifiable action remains.
+   That overnight window has ended. Latest explicit R22 authorization permits the
+   new isolated profiling stage after cutoff; do not recreate overnight schedules.
 
 ### Non-goals
 - Whole xmem integration; unrelated architectural/performance R&D. Measured
@@ -400,6 +417,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   maakiopus/Legendary docs/20fps.md. Pin inspected revisions in evidence.
 
 ## Current Checkpoint
+- Latest user decision: **R22 isolated RGP/RDTS E2E analysis is approved after
+  the overnight stop**. No overnight schedule is resumed. First stage the official
+  analyzer outside the repo with isolated tool configuration, inspect its CLI/
+  headless/export support and validate one synthetic capture plus actual offline
+  analysis. Do NOT run driver/setup/root/service scripts, replace drivers, change
+  global GPU settings or unlock/capture the desktop. Only after that gate and
+  matching target/config checks may one bounded game trace be collected. The
+  previous tooling pause/report below is historical, not the current blocker.
+  At09:27 ScreenSaver.GetActive returned false; no unlock/lock/focus/input was
+  performed by this agent. Continue using only game-resource captures and KEYS_FILE.
 - Closes R11/R20/R21; R12 remains separate. Full transfer/offline gate was
   verified and pushed as 9c59768. Baseline review-baseline-20261130-015813 ended
   at 300 s (124), captures and both CPU profiles are usable; no correct world.
@@ -547,8 +574,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   also differ12272→11967 MiB. This is a placement tradeoff, not a memory/FPS
   improvement. Reject the override; normal tiering remains unchanged.
   No further narrow correction follows from these traces. Do not cycle through
-  more presets/pass skips or weaken guards. Next requires a separate decision
-  on isolated third-party AMD RGP analysis tooling; see blocker/early stop below.
+   more presets/pass skips or weaken guards. R22 now authorizes isolated
+  third-party AMD RGP analysis tooling; see current checkpoint above.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -603,8 +630,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   resources and copies; no monotonic leak or policy fix is established.
 - Earlier runs were not unattended: input records include manual Enter. User
   explicitly requests autonomous startup now. No source-level intro skip returns.
-- Same-session overnight continuation: aut_2299b3e500017uakLhp5Jdn7gr, every
-  20 min, expires 09:00 +03; morning stop/report aut_229a39ef6001PD1Qwy5UZNWOBc.
+- Same-session overnight continuation aut_2299b3e500017uakLhp5Jdn7gr and morning
+  stop/report aut_229a39ef6001PD1Qwy5UZNWOBc are both done (09:25 check).
   External nightly driver/helper are syntax-checked and use run-local immutable
   launch snapshots and a single-run flock. X11 helper now refuses input on a
   locked/unknown desktop or unmapped window; use existing runtime-only key and
@@ -691,14 +718,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - Did not yield a free win: marks-off lowers snapshot RAM but greatly increases
   copying; card budget is inapplicable; unmapped sweep returns logical tiles but
   does not release whole heaps; L0-only moves local use to system without GPU gain.
-- Run next: none automatically. A decision on isolated AMD RGP analyzer tooling
-  is needed before collecting a hardware trace that can actually be analyzed.
+- Run next: R22 official-tool/synthetic/structured-analysis gate at Current Checkpoint.
   No new RT/xmem/driver package or speculative emitter/preset work is authorized
   by this handoff. See current checkpoint and blocker below.
 - Check result at: latest external night-* artifacts and docs/linux-rdna2.md;
   GPU-timing-summary/placement-comparison and retirement allocation-check JSON.
 
 ## Blocker / early overnight stop (R11, R21)
+- Historical, superseded by R22 post-cutoff approval. The overnight stop itself was
+  respected: no analyzer/capture had begun at09:25 and both timers were done.
+  Current next action is at the top of Current Checkpoint; no driver package allowed.
 - Existing command timestamps show distributed GPU work (~126 ms/f across over
   1400 command/pipeline kinds); no single semantic-preserving correction is yet
   demonstrated. Current safe placement/copy variants are measured and resolved.
@@ -706,18 +735,18 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   AMD's official RGP README confirms built-in RADV MESA_VK_TRACE capture can be
   analyzed without replacing the driver; local26.2.6 library strings confirm the
   trace/trigger support. RDP's normal proprietary-driver capture path is NOT used.
-- Missing decision: download/run the separate proprietary AMD RDTS/RGP analyzer
+- Former missing decision (now approved): download/run AMD RDTS/RGP analyzer
   and establish an isolated headless/export analysis path. No package was installed,
   no new driver/service, root/global GPU setting, desktop unlock or trace launched.
   A trace without a usable analyzer is not another justified game experiment.
-- Smallest unlock: approve that isolated external analysis-tool step (not a driver
+- Historical smallest unlock: approve that isolated external analysis-tool step (not a driver
   change), or provide an existing analyzer/export workflow. Then first validate
   one synthetic capture and offline analysis, recheck matching target/config, and
   only then one bounded prompt-gated gameplay trace. Keep captures/artifacts external.
-- Overnight execution pauses early at this tooling/approval boundary. Both
+- Overnight execution paused early at this tooling/approval boundary. Both
   aut_2299b3e500017uakLhp5Jdn7gr and the duplicate morning trigger
-  aut_229a39ef6001PD1Qwy5UZNWOBc are now paused; no child needs stopping.
-  Commit/push this report. The bring-up goal is blocked, NOT complete.
+  aut_229a39ef6001PD1Qwy5UZNWOBc subsequently became done; no child needed stopping.
+  The broader goal is active under R22, NOT complete.
 
 ## Checkpoint History
 - 2026-11-29: contract frozen after named local docs/config and latest experiment

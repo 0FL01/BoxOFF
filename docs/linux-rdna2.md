@@ -1094,14 +1094,37 @@ gameplay remains around5 fps;35 unsupported recipes and earlier cutscene defects
 are not claimed fixed. Marks remain on, sweep off, budgets/driver unchanged.
 
 Further narrow correction is not supported by these distributed command timings.
-The next decision is whether to add an **isolated AMD RDTS/RGP analyzer**, not a
-driver package. No analyzer is installed. Official AMD documentation confirms
+The overnight stage paused pending an **isolated AMD RDTS/RGP analyzer**, not a
+driver package. At that checkpoint no analyzer was installed. Official AMD documentation confirms
 RADV's integrated `MESA_VK_TRACE=rgp` capture path can use the existing driver;
 normal RDP capture is not supported with RADV. A synthetic capture plus usable
 headless/export analysis must pass before collecting another game trace. Nothing
-has been downloaded/installed or traced for this step, and the desktop remains
-locked. Overnight continuation pauses at this third-party-tooling decision rather
-than inventing more presets or unverifiable captures; the repo goal stays blocked.
+had been downloaded/installed or traced for this step, and the desktop was locked.
+Overnight continuation paused rather than inventing more presets or unverifiable
+captures; this was not completion of the bring-up goal.
 
 References: [AMD RGP README](https://github.com/GPUOpen-Tools/radeon_gpu_profiler),
 [Mesa trace controls](https://docs.mesa3d.org/envvars.html#envvar-MESA_VK_TRACE).
+
+### Morning stop and separately approved RGP stage
+
+At09:25+03 no active game/build/perf/RGP children remained. Both overnight
+automations are `done`; neither is recreated. No post-cutoff experiment had started.
+The tested source remains **deb2d95 /1443e77 /79c35db**, with evidence/docs pushed
+through **f3f45c9**. Prompt-aware Enter is verified in the input record; fixed-delay
+Enter is not reliable. Basic tutorial-gated camera/locomotion works in a coherent
+room; ordinary gameplay is still about5 fps, with35 unsupported SGPR/root-address
+recipes and unresolved broader visual/performance correctness. SIMD lowers merge
+self CPU11.03→2.72% and interval copy-back28.55→15.30 ms/f, not proven peak RAM.
+Retirement's identical-owner component reduces requested metadata by~64 MiB per2M
+owners, not a measured whole-game saving/FPS gain. Marks-off, sweep and L0 negatives
+and their non-matched workload/measurement limitations above remain authoritative.
+
+The latest user explicitly authorizes a **new post-cutoff RGP E2E stage** focused
+on machine-readable autonomous R&D, including alternative existing RGP/RDF parsers
+if official export is insufficient. First official-tool inventory plus synthetic
+capture/structured offline analysis, then a bounded existing tutorial-gated game
+trace after matching config/cache validation. No Mesa/driver/settings changes,
+desktop input/capture or new profiler. Tools, binaries and traces remain external.
+ScreenSaver.GetActive returned false at09:27; this agent performed no unlock or
+lock change and continues using only process-contained input and game captures.
