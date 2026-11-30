@@ -36,10 +36,10 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P1/P3 placed-memory A/B/A.** Hardware and gameplay eligibility pass.
-  Compare `PORT_PLACED=0/1/0` in the stationary room with the isolated Vulkan
-  layer active in all arms, matching caches and no capture during the sampled
-  windows. Resume P0 ratios only when reference runtimes reach the same scene.
+- **Target: P1/P3 placed-memory correctness/repeatability.** Hardware and
+  gameplay eligibility pass. In the first controlled pair, A passes but B does
+  not pass visual equivalence. Run the reverse A′ with the same layer, conditions
+  and visual gate to check repeatability. No placed-memory FPS ratio yet.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -234,6 +234,19 @@ The A/B/A launched after this pass is `PORT_PLACED=0/1/0` with the layer held
 constant across arms. The layer can raise Vulkan API to 1.4, so comparing
 no-layer A with layer+placed B would confound the mechanism.
 
+**First controlled pair:** `placed-aba-A` passed with 0 placed bytes and six
+clean intervals (143.15 ms/frame, 49.7 preparing, 15.05 copy-back). `placed-aba-B`
+again placed 185 MiB and used a direct shadow with no fallback. It passed the
+fresh movement tutorial and showed the same room geometry, but the stationary
+room looked brighter/cooler; for example the fixed bunk-side crop differs by
+about 18 RGB levels from A, whereas the earlier **placed-on** eligibility shot
+differs by about 1.2 in the same crop. The full room anchor remained above 7
+against the preregistered 3.5 limit. The observer therefore did not admit a
+measurement window. Fallback disarm happened late and no B median is accepted.
+The sequence stopped before A′; the unchanged reverse control is a separate
+repeatability check. The brightness difference is observed, but neither a
+placed-induced rendering defect nor ordinary exposure drift is established.
+
 **Measurement before switching to lazy copy-back:** keep eager `Shadow::sparse_back`
 and sample successful changed-data landings, not submitted marks or runtime merge
 reads. Track a bounded cohort by section/page, mapping generation and completed
@@ -246,3 +259,12 @@ or mapping invalidation; separately report live and censored versions plus
 eligible/total landed bytes. Keep completion publication after landing and
 preserve three-way merge, fences, alias and retirement guards. First prove the
 classifications and byte parity synthetically. No demand fraction is available yet.
+
+An external synthetic fixture has passed source-only checks. Its test uses
+a real fenced D3D12 copy and an eagerly landed private section; asserts six
+versions, attributed title read-first versus host-read/store censoring, unread
+whole overwrite and same-VA remap, and byte parity through a side alias. These
+are test assertions until the hardware run succeeds. No live title page is
+instrumented: first require an exclusive section/page-generation lease spanning
+landing, alias publication, kernel I/O and remap. A callback after `write_beside`
+alone cannot pin the title VA or establish the access denominator.
