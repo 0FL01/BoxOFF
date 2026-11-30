@@ -66,47 +66,66 @@ pub(crate) struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
+/// The number of slots in `table`, for the compile-time checks against
+/// [`console_slots`].
+pub(crate) const fn slots<const N: usize>(_: &Table<N>) -> usize {
+    N
+}
+
+/// Slots in each object's method table as the console lays it out
+/// (its methods and its base interfaces', IUnknown first), at the newest
+/// interface level it has.
+/// A table of ours that is shorter sends a call to a later method through
+/// whatever memory follows it, so each table asserts it is at least this
+/// long.
+pub(crate) mod console_slots {
+    /// `ID3D12Device11`.
+    pub(crate) const DEVICE: usize = 139;
+    /// `ID3D12CommandQueue`: `EnableLiveDebuggingX` 0x120 and
+    /// `WaitX` 0x128 are the last two.
+    pub(crate) const QUEUE: usize = 38;
+    /// `ID3D12CommandAllocator`.
+    pub(crate) const ALLOCATOR: usize = 10;
+    /// `ID3D12GraphicsCommandList8`.
+    pub(crate) const LIST: usize = 150;
+    /// `ID3D12DescriptorHeap`.
+    pub(crate) const DESCRIPTOR_HEAP: usize = 12;
+    /// `ID3D12Fence1`.
+    pub(crate) const FENCE: usize = 13;
+    /// `ID3D12Heap1`.
+    pub(crate) const HEAP: usize = 11;
+    /// `ID3D12Resource2`.
+    pub(crate) const RESOURCE: usize = 20;
+    /// `ID3D12RootSignature`.
+    pub(crate) const ROOT_SIGNATURE: usize = 9;
+    /// `ID3D12QueryHeap`.
+    pub(crate) const QUERY_HEAP: usize = 8;
+    /// `ID3D12CommandSignature`.
+    pub(crate) const COMMAND_SIGNATURE: usize = 8;
+    /// `ID3D12PipelineState`.
+    pub(crate) const PIPELINE: usize = 14;
+    /// `IDXGIDevice2`.
+    pub(crate) const DXGI_DEVICE: usize = 17;
+    /// `IDXGIAdapter2`.
+    pub(crate) const ADAPTER: usize = 12;
+    /// `IDXGIFactory2`.
+    pub(crate) const FACTORY: usize = 25;
+    /// `IDXGIOutput`.
+    pub(crate) const OUTPUT: usize = 22;
+}
+
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
+
+
 
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
     let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
     refs.load(Ordering::Relaxed)
-}
-
-/// A reference to one of our objects, released when dropped.
-pub(crate) struct Ref(This);
-
-// SAFETY: reference counts are atomic, and the objects kept this way
-// (fences, resources) may be used from any thread.
-unsafe impl Send for Ref {}
-
-impl Ref {
-    /// A new reference to `this`, not null.
-    pub(crate) fn new(this: This) -> Ref {
-        add_ref(this);
-        Ref(this)
-    }
-
-    pub(crate) fn get(&self) -> This {
-        self.0
-    }
-}
-
-impl Drop for Ref {
-    fn drop(&mut self) {
-        // SAFETY: one of our objects: its first field is its table, whose
-        // third method is `Release`.
-        unsafe {
-            let table = *self.0.cast::<*const *const ()>();
-            let release: extern "system" fn(This) -> u32 = std::mem::transmute(*table.add(2));
-            release(self.0);
-        }
-    }
 }
 
 /// Answers an interface query (or any call handing out an object): a new
@@ -132,10 +151,13 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     hr
 }
 
-/// Whether `iid` is one of `known`.
+/// `IUnknown`, which every COM object answers for.
+pub(crate) const IUNKNOWN: Iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+
+/// Whether `iid` is one of `known`, or `IUnknown`.
 pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
     // SAFETY: the title passes an interface id (null is tolerated).
-    unsafe { iid.as_ref() }.is_some_and(|i| known.contains(i))
+    unsafe { iid.as_ref() }.is_some_and(|i| *i == IUNKNOWN || known.contains(i))
 }
 
 /// Hands a new object to the title as one of `known`, or drops it. `T`
@@ -164,6 +186,8 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::record::gone(this as *const ());
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -556,5 +580,37 @@ mod tests {
         );
         assert_eq!(g[..4], [0xf1, 0x19, 0x98, 0x18]);
         assert_eq!(guid_text(&g), "189819f1-1db6-4b57-be54-1821339b85f7");
+    }
+
+    /// Every COM object answers for `IUnknown`, and with one pointer
+    /// whichever of its interfaces is asked: the object's identity.
+    #[test]
+    fn every_object_answers_for_iunknown() {
+        type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
+        let unknown = |object: This| {
+            let mut found = std::ptr::null();
+            let hr = slot::<Query>(object, 0)(object, &IUNKNOWN, &mut found);
+            (hr, found)
+        };
+        let device = crate::device::device();
+        let mut fence = std::ptr::null();
+        let fence_iid = &crate::fence::FENCE_IIDS[0];
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, fence_iid, &mut fence),
+            S_OK
+        );
+        assert_eq!(unknown(device), (S_OK, device));
+        assert_eq!(unknown(fence), (S_OK, fence));
+        // The DXGI device is the same object as the device it answers for.
+        assert_eq!(unknown(crate::dxgi::device()), (S_OK, device));
+        // An id nobody has is still nobody's.
+        let mut found = fence;
+        let nobodys = guid(0x189819f1, 0x1db6, 0x4b57, [0xbe; 8]);
+        assert_eq!(
+            slot::<Query>(fence, 0)(fence, &nobodys, &mut found),
+            E_NOINTERFACE
+        );
+        assert!(found.is_null());
+        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
     }
 }

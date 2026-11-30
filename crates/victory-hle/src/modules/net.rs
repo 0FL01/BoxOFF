@@ -21,7 +21,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::SetLastError;
 
@@ -296,27 +296,6 @@ struct SocketAddress {
     len: i32,
 }
 
-type ConnectByList = extern "system" fn(
-    Socket,
-    *const u8,
-    *mut u32,
-    *mut c_void,
-    *mut u32,
-    *mut c_void,
-    *const c_void,
-    *mut c_void,
-) -> i32;
-
-/// Wine's ws2_32 does not export `WSAConnectByList`. Without the host API
-/// there is no connection to make through it, so refuse the call instead of
-/// panicking in the title.
-static CONNECT_BY_LIST: LazyLock<Option<ConnectByList>> = LazyLock::new(|| {
-    crate::host::function("ws2_32.dll", "WSAConnectByList").map(|address| {
-        // SAFETY: the host exports this function with this signature.
-        unsafe { std::mem::transmute::<usize, ConnectByList>(address) }
-    })
-});
-
 /// Every candidate must be loopback.
 pub extern "system" fn WSAConnectByList(
     s: Socket,
@@ -341,18 +320,18 @@ pub extern "system" fn WSAConnectByList(
             return 0;
         }
     }
-    if let Some(connect) = *CONNECT_BY_LIST {
-        connect(
-            s, list, local_len, local, remote_len, remote, timeout, reserved,
-        )
-    } else {
-        once(
-            "network connect blocked",
-            "WSAConnectByList (host has no such export)".into(),
-        );
-        wsa_error(WSAENETUNREACH);
-        0
-    }
+    type ConnectByList = extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32;
+    static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    // Wine's ws2_32 has no WSAConnectByList: fail the call as unsupported.
+    let Some(address) = *ADDRESS.get_or_init(|| crate::host::function("ws2_32.dll", "WSAConnectByList"))
+    else {
+        const WSAEOPNOTSUPP: i32 = 10045;
+        host!("ws2_32.dll", "WSASetLastError": extern "system" fn(i32))(WSAEOPNOTSUPP);
+        return 0;
+    };
+    // SAFETY: the host exports this function with this signature.
+    let connect = unsafe { std::mem::transmute::<usize, ConnectByList>(address) };
+    connect(s, list, local_len, local, remote_len, remote, timeout, reserved)
 }
 
 pub extern "system" fn WSAJoinLeaf(
@@ -567,6 +546,14 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
 
 // Forward lookups.
 
+fn blocked_lookup(result: *mut *mut c_void) -> i32 {
+    if !result.is_null() {
+        // SAFETY: a non-null result points to the caller's output slot.
+        unsafe { result.write(std::ptr::null_mut()) };
+    }
+    WSAHOST_NOT_FOUND
+}
+
 pub extern "system" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
@@ -574,7 +561,7 @@ pub extern "system" fn getaddrinfo(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(narrow(node)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
         node, service, hints, result,
@@ -588,33 +575,12 @@ pub extern "system" fn GetAddrInfoW(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(wide(node)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32)(
         node, service, hints, result,
     )
 }
-
-type GetAddrInfoExA = extern "system" fn(
-    *const c_char,
-    *const c_char,
-    u32,
-    *const c_void,
-    *const c_void,
-    *mut *mut c_void,
-    *const c_void,
-    *mut c_void,
-    *const c_void,
-    *mut Handle,
-) -> i32;
-
-/// Wine's ws2_32 exports `GetAddrInfoExW`, but not the ANSI `GetAddrInfoExA`.
-static GET_ADDR_INFO_EX_A: LazyLock<Option<GetAddrInfoExA>> = LazyLock::new(|| {
-    crate::host::function("ws2_32.dll", "GetAddrInfoExA").map(|address| {
-        // SAFETY: the host exports this function with this signature.
-        unsafe { std::mem::transmute::<usize, GetAddrInfoExA>(address) }
-    })
-});
 
 pub extern "system" fn GetAddrInfoExA(
     name: *const c_char,
@@ -629,21 +595,18 @@ pub extern "system" fn GetAddrInfoExA(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(narrow(name)) {
+        return blocked_lookup(result);
+    }
+    type Resolve = extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32;
+    static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    // Wine's ws2_32 has no GetAddrInfoExA: the name is not found.
+    let Some(address) = *ADDRESS.get_or_init(|| crate::host::function("ws2_32.dll", "GetAddrInfoExA"))
+    else {
         return WSAHOST_NOT_FOUND;
-    }
-    if let Some(lookup) = *GET_ADDR_INFO_EX_A {
-        lookup(
-            name, service, namespace, provider, hints, result, timeout, overlapped, completion,
-            handle,
-        )
-    } else {
-        once(
-            "network name lookup blocked",
-            "GetAddrInfoExA (host has no such export)".into(),
-        );
-        wsa_error(WSAHOST_NOT_FOUND);
-        WSAHOST_NOT_FOUND
-    }
+    };
+    // SAFETY: the host exports this function with this signature.
+    let resolve = unsafe { std::mem::transmute::<usize, Resolve>(address) };
+    resolve(name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle)
 }
 
 pub extern "system" fn GetAddrInfoExW(
@@ -659,7 +622,7 @@ pub extern "system" fn GetAddrInfoExW(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(wide(name)) {
-        return WSAHOST_NOT_FOUND;
+        return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
@@ -957,6 +920,51 @@ mod tests {
     const HOME: [u8; 4] = [127, 0, 0, 1];
 
     #[test]
+    fn blocked_name_lookups_clear_the_result() {
+        let ansi = c"blocked.invalid".as_ptr();
+        let wide: Vec<u16> = "blocked.invalid\0".encode_utf16().collect();
+        let wide = wide.as_ptr();
+        let null = std::ptr::null();
+        let null_mut = std::ptr::null_mut();
+        let check = |lookup: &dyn Fn(*mut *mut c_void) -> i32| {
+            let mut result = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(lookup(&mut result), WSAHOST_NOT_FOUND);
+            assert!(result.is_null());
+            assert_eq!(lookup(std::ptr::null_mut()), WSAHOST_NOT_FOUND);
+        };
+        check(&|result| getaddrinfo(ansi, std::ptr::null(), null, result));
+        check(&|result| GetAddrInfoW(wide, std::ptr::null(), null, result));
+        check(&|result| {
+            GetAddrInfoExA(
+                ansi,
+                std::ptr::null(),
+                0,
+                null,
+                null,
+                result,
+                null,
+                null_mut,
+                null,
+                std::ptr::null_mut(),
+            )
+        });
+        check(&|result| {
+            GetAddrInfoExW(
+                wide,
+                std::ptr::null(),
+                0,
+                null,
+                null,
+                result,
+                null,
+                null_mut,
+                null,
+                std::ptr::null_mut(),
+            )
+        });
+    }
+
+    #[test]
     fn only_loopback_is_reachable() {
         // Also starts Winsock for the raw calls below.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1109,26 +1117,25 @@ mod tests {
                 named.name
             );
         }
-        // Every override names a real export of its DLL, except where the
-        // host itself lacks one: `WinHttpGetProxySettingsEx` is newer than
-        // Windows 10; Wine's ws2_32 has no `WSAConnectByList`, and only the
-        // wide `GetAddrInfoExW`.
-        const HOST_MAY_LACK: &[&str] = &[
-            "WinHttpGetProxySettingsEx",
-            "WSAConnectByList",
-            "GetAddrInfoExA",
-        ];
-        let mut missing = Vec::new();
+        // Every override names a real export of its DLL. Some exports only
+        // exist on newer Windows (WinHttpGetProxySettingsEx is absent from
+        // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
+        // them only when the host really lacks them.
+        const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        // Wine's ws2_32 lacks these; their overrides fail the call instead
+        // of forwarding it.
+        const MISSING_ON_WINE: &[&str] = &["WSAConnectByList", "GetAddrInfoExA"];
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
             } else {
                 "ws2_32.dll"
             };
-            if crate::host::function(dll, e.name).is_none() && !HOST_MAY_LACK.contains(&e.name) {
-                missing.push(format!("{dll}!{}", e.name));
+            let present = crate::host::function(dll, e.name).is_some();
+            if !present && (NEWER_WINDOWS_ONLY.contains(&e.name) || MISSING_ON_WINE.contains(&e.name)) {
+                continue;
             }
+            assert!(present, "{dll} lacks {}", e.name);
         }
-        assert!(missing.is_empty(), "host lacks: {missing:?}");
     }
 }

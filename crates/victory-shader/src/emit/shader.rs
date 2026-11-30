@@ -12,64 +12,129 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
-/// Where the host's runtime stride table is bound: `t0` in this space
-/// (one `u32` element stride per view-heap slot, with format flags in its
-/// top three bits for typed buffer views).
-pub const STRIDE_SPACE: u32 = 2;
-/// High bit of a [`STRIDE_SPACE`] word: typed buffer view of an integer (`UINT`/`SINT`) format.
+
+/// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
+/// reads buffers through descriptors it picks from the view heap at an
+/// index it computes (SM 6.6 dynamic resources): a raw buffer of
+/// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
+/// element of the buffer view at heap slot `i` (0: none or not a buffer).
+/// The console's descriptor holds that stride and its hardware multiplies
+/// the element index by it; the program's code does not say it, and the
+/// used-resource list only names what tables hold. A shader that has this
+/// root SRV also tells the host that the buffer views of the whole heap
+/// must be ready when it runs, not only those its tables name.
+pub const SLOT_STRIDES: u8 = 255;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
+/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
+/// (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
-/// With [`VIEW_INTEGER`]: signed (`SINT`) format.
+/// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-/// Integer channels are 16 bits. Stride alone cannot distinguish R16G16_UINT
-/// from R8G8B8A8_UINT, so a raw d16 load must also check this bit.
-pub const VIEW_D16: u32 = 1 << 29;
-/// Byte-stride mask excluding the typed-format flags.
-pub const STRIDE_MASK: u32 = 0x1FFF_FFFF;
-/// Where the host's 64 KiB page write-mark bitmap is bound: `u0` in this space
-/// (`RWByteAddressBuffer`, 2 MiB covering the 40-bit title address space).
-pub const WRITE_MARKS_SPACE: u32 = 3;
+/// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
+/// clamped to it.
+pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Where the [`SLOT_STRIDES`] buffer's second table begins (bytes): two
+/// dwords per view heap slot, the title address of the buffer view (or
+/// ray-tracing structure) there, low 32 bits first; 0 for anything else.
+/// Read by a program that takes the address out of a descriptor it picks
+/// at a computed index and walks the memory behind it.
+pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
+/// Bytes of the whole [`SLOT_STRIDES`] buffer.
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 
-#[cfg(test)]
-thread_local! {
-    /// Per-thread override for [`constants_raw`] in unit tests.
-    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Whether shaders read constant buffers as raw byte buffers (`t<slot>` root
-/// SRVs and `R32_TYPELESS` raw descriptor-heap views) instead of CBVs
-/// (`VICTORY_PORT_CBV=1`, off by default). Keyed in [`victory_gpu::shader_cache`].
-pub fn constants_raw() -> bool {
-    #[cfg(test)]
-    if let Some(on) = CONSTANTS_RAW_HERE.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
-}
+/// Title memory by address (`resource::MEMORY`): console code reads and
+/// writes through raw 40-bit addresses it takes from root constants,
+/// descriptors and other memory (the ray-tracing structure builder and the
+/// programs that walk its structures). The host binds all GPU title memory
+/// into one sparse window at device address `bias + title address` (umem's
+/// title window), as the console's GPU sees the title's own addresses: one
+/// address scheme, no copies and no directory (flatimpl, 2026-11-29).
+/// A shader reaches it through [`FLAT_VIEWS`] raw buffer views of that
+/// window at view-heap slots `base + k`, `base` the user-data dword of kind
+/// [`USER_MEMORY_BASE`]: view `k` begins at title address `k << FLAT_SLICE_BITS`
+/// and is [`FLAT_VIEW_BYTES`] long (a slice and some bytes more, so an access
+/// of several dwords that begins at a slice's end stays in one view). Slot
+/// `base + FLAT_VIEWS` is the null view (reads zeros, drops writes): where an
+/// address is at or above `1 << TITLE_ADDRESS_BITS`; such an access is counted
+/// in the raw buffer at slot `base + FLAT_PAST` (dword 0 the count, dwords 1
+/// and 2 a recent address, low then high; from byte [`FLAT_PAST_TABLE`] on,
+/// [`FLAT_PAST_ENTRIES`] entries of four dwords by container id, `id %
+/// entries`: count, the id (`emit::translate`'s container id), a recent
+/// address), which the host reports per shader (rule 5/32: a 40-bit pointer
+/// past the window is a stale or corrupt one). A page nothing is bound to
+/// reads zeros through the window (residencyNonResidentStrict, flatva.md).
+/// A view, not a 64-bit address: DXIL has no per-lane 64-bit load (a buffer
+/// offset is 32 bits), so the slice picks the view; RADV makes a waterfall
+/// loop of the picked view, which runs once where a wave's lanes share one
+/// slice (avatarmanz d13e9e0c6 rtbench: a view picked per lane costs nothing
+/// while the lanes share it).
+/// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`: the
+/// one definition of that limit (victory-hle xmem, victory-gpu upload, and
+/// umem's title window, checked by vkback's tests, derive from it).
+pub const TITLE_ADDRESS_BITS: u32 = 37;
+/// See [`TITLE_ADDRESS_BITS`]: title bytes per view (2 GiB: a view's byte
+/// offset is a 32-bit number and a view is at most 4 GiB long).
+pub const FLAT_SLICE_BITS: u32 = 31;
+/// See [`TITLE_ADDRESS_BITS`]: views over title memory (the null view after them).
+pub const FLAT_VIEWS: u32 = 1 << (TITLE_ADDRESS_BITS - FLAT_SLICE_BITS);
+/// See [`TITLE_ADDRESS_BITS`]: the slot (after `base`) of the past-the-window count.
+pub const FLAT_PAST: u32 = FLAT_VIEWS + 1;
+/// See [`TITLE_ADDRESS_BITS`]: where the per-shader table of the past-the-window count begins (bytes).
+pub const FLAT_PAST_TABLE: u32 = 64;
+/// See [`TITLE_ADDRESS_BITS`]: entries of that table (16 bytes each).
+pub const FLAT_PAST_ENTRIES: u32 = 1024;
+/// See [`TITLE_ADDRESS_BITS`]: bytes of each view (the last one ends with the window).
+pub const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
+/// `RootType::Other` code of a user-data dword the host computes: the view
+/// heap slot of the first view over title memory ([`TITLE_ADDRESS_BITS`]).
+pub const USER_MEMORY_BASE: u32 = 0x100;
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address of the buffer view at dword `dword` of the
+/// descriptor table of root parameter `slot`; [`USER_VIEW_ADDRESS`] + 1:
+/// its bits from 32 up. (Console code reads the address out of a buffer
+/// descriptor and uses it as a pointer.)
+pub const USER_VIEW_ADDRESS: u32 = 0x101;
+/// `RootType::Other` code of a user-data dword the host computes: the
+/// bytes (0 to 15) by which the raw view the host binds for the root view
+/// of root parameter `slot` begins before the title's address. A raw view
+/// begins on 16 bytes of its host buffer; the console's root views begin
+/// anywhere (the structure builder's counters sit at addresses ending in
+/// 4 and c). The shader adds the dword to every byte offset through that
+/// view. Asked for every root UAV.
+pub const USER_VIEW_BIAS: u32 = 0x103;
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address in the root view of root parameter `slot`;
+/// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. Programs with a spilled
+/// user-data table (the ray-tracing structure builder's) reach what their
+/// root views name as title memory by address ([`TITLE_ADDRESS_BITS`]): their
+/// byte offsets are signed 40-bit address arithmetic (an offset may reach below
+/// the address), which a root descriptor's unsigned 32-bit offset cannot carry.
+/// (Was: the D3D12 path's host copy of a root view could end inside it.)
+pub const USER_ROOT_ADDRESS: u32 = 0x104;
+/// `RootType::Other` code of a user-data dword the host sets at a dispatch
+/// counted in threads (the console's `DispatchX`): how many of the threads
+/// numbered along X run (0: all of every group). The metadata's `dword` is
+/// the group's width. Asked for by the structure builder's programs
+/// ([`crate::spill::is_spilled`]).
+pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    pub const DOUBLES: u64 = 1 << 2;
-    /// ForceEarlyDepthStencil (`[earlydepthstencil]`; no `SFI0` bit).
-    pub const EARLY_DEPTH: u64 = 1 << 3;
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
-    /// 16-bit types are used; with [`NATIVE_LOW_PRECISION`], as native
-    /// 16-bit ones (SM 6.2), not minimum precision.
-    pub const LOW_PRECISION: u64 = 1 << 5;
-    pub const DOUBLE_EXT: u64 = 1 << 6;
+    pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
-    /// UAVs in a vertex, geometry or mesh program.
+    /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
-    /// Rasterizer-ordered views in a pixel program (`SFI0` `0x1000`).
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
-    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
-    pub const ATOMIC_INT64_GROUP_SHARED: u64 = 1 << 28;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -87,9 +152,6 @@ pub(crate) struct Types {
     pub res_ret: Ty,
 }
 
-/// The vertices a rectangle's geometry shader emits.
-pub(crate) const RECTANGLE_VERTICES: u32 = 6;
-
 /// What a mesh shader declares beyond its thread-group size.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Mesh {
@@ -99,11 +161,67 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
+/// What a geometry shader declares: triangles in, triangle strips out on
+/// stream 0, one instance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Geometry {
+    pub max_vertices: u32,
+}
+
+/// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
+/// it is set read that slot for any view index at or past it. A read past a heap's end is
+/// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
+/// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
+/// RDNA3 took a page fault and removed the device.
+static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
+pub fn set_view_heap_limit(null_slot: u32) {
+    VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
+pub fn view_heap_limit() -> u32 {
+    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
+///
+/// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever
+/// view the title has there, and the index comes from data: a record of a mesh long gone, a list
+/// entry nothing wrote. On AMD a raw load through a view that is not raw (typed, structured, a
+/// constant buffer's) has no end: it reads whatever lies there, up to 4 GiB on, and loses the
+/// device where nothing does; and a texture's descriptor read as a buffer's is a wild address.
+/// So the host keeps, for slot `i`, a raw view of the same bytes at this place + `i` (a constant
+/// buffer view of a constant buffer in a title slot, a null raw view of everything else), and
+/// shaders translated while this is set read picked buffers there, and tables' buffers that they
+/// read as raw bytes.
+/// A power of two above every slot index.
+static RAW_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static RAW_VIEWS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`RAW_VIEWS`].
+pub fn set_raw_views(first: u32) {
+    debug_assert!(first == 0 || first.is_power_of_two());
+    RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
+pub fn raw_views() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = RAW_VIEWS_HERE.get() {
+        return first;
+    }
+    RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct Shader {
     pub m: Module,
-    /// Test builds: the property words of each handle annotation, in order.
-    #[cfg(test)]
-    pub annotations: Vec<(u32, u32)>,
     pub t: Types,
     pub pixel: bool,
     pub inputs: Vec<SigElement>,
@@ -112,9 +230,8 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
-    /// A geometry shader from triangles to two-triangle strips
-    /// (`rectangle`).
-    pub rectangles: bool,
+    /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
+    pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -125,34 +242,20 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
-    /// Where reads through a handle (a root view's) may start at most.
-    pub limits: Vec<(V, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
-    /// Root UAVs among them that an operation may write ([`Shader::op`]).
-    pub written_root_uavs: Vec<u8>,
-    /// Whether they are globally coherent.
-    pub root_uavs_shared: bool,
-    /// Whether pixel-shader root UAVs are lowered as ROVs (POPS shaders).
-    pub root_uavs_rov: bool,
-    /// Handle of the runtime stride table (`t0`, [`STRIDE_SPACE`]), if read.
-    pub stride_table: Option<V>,
-    /// Handle of the 64 KiB page write-mark bitmap (`u0`, [`WRITE_MARKS_SPACE`]),
-    /// if the shader marks pages it writes.
-    pub write_marks: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
-    /// Sentinel null view slot to clamp `ResourceDescriptorHeap` indices to.
-    view_clamp: Option<u32>,
-    /// Sentinel null sampler slot to clamp `SamplerDescriptorHeap` indices to.
-    sampler_clamp: Option<u32>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Of those, the program's own (the first ones; the translation's follow): the bound of the
+    /// program's LDS accesses (`Lower::ds`).
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -178,8 +281,6 @@ impl Shader {
         let entry = m.new_block();
         Shader {
             m,
-            #[cfg(test)]
-            annotations: Vec::new(),
             t: Types {
                 void,
                 i1,
@@ -196,86 +297,39 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
-            rectangles: false,
+            geometry: None,
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
-            limits: Vec::new(),
             root_uavs: Vec::new(),
-            written_root_uavs: Vec::new(),
-            root_uavs_shared: false,
-            root_uavs_rov: false,
-            stride_table: None,
-            write_marks: None,
             flags: 0,
             nonuniform_handles: 0,
-            view_clamp: super::active_clamp().0,
-            sampler_clamp: super::active_clamp().1,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
         }
     }
 
-    /// The single LDS allocation in address space 3.
-    pub fn lds(&mut self, wide: bool) -> V {
+    /// The thread-group shared memory: `[lds_dwords x i32]` in address
+    /// space 3.
+    pub fn lds(&mut self) -> V {
         if let Some(g) = self.lds {
             return g;
         }
-        let arr = if wide {
-            let i64t = self.m.int(64);
-            self.m.array(self.lds_dwords.div_ceil(2), i64t)
-        } else {
-            self.m.array(self.lds_dwords, self.t.i32)
-        };
+        let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
-        if wide {
-            self.m.align_global_to_eight(g);
-        }
         self.lds = Some(g);
         g
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
-        &mut self,
-        block: usize,
-        name: &str,
-        attr: Attr,
-        ret: Ty,
-        opcode: u32,
-        args: &[V],
-    ) -> V {
-        // A root UAV is written by any operation on its handle except a read
-        // (BufferLoad, GetDimensions, RawBufferLoad): stores, atomics, and
-        // any future operations count as writes.
-        if !matches!(opcode, 68 | 72 | 139)
-            && let Some(first) = args.first()
-            && let Some(&(slot, _)) = self.root_uavs.iter().find(|(_, h)| h == first)
-            && !self.written_root_uavs.contains(&slot)
-        {
-            self.written_root_uavs.push(slot);
-        }
-        // A raw buffer load through a limited handle.
-        const RAW_LOAD: u32 = 139;
-        if opcode == RAW_LOAD
-            && let Some(&(_, limit)) = self.limits.iter().find(|l| l.0 == args[0])
-        {
-            let i32t = self.t.i32;
-            let at = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[1], limit]);
-            let mut args = args.to_vec();
-            args[1] = at;
-            return self.op_as_is(block, name, attr, ret, opcode, &args);
-        }
-        self.op_as_is(block, name, attr, ret, opcode, args)
-    }
-
-    fn op_as_is(
         &mut self,
         block: usize,
         name: &str,
@@ -367,8 +421,9 @@ impl Shader {
         h
     }
 
-    /// The handle of the root UAV (a raw buffer) of root parameter `slot`.
-    pub fn root_uav_handle(&mut self, slot: u8, shared: bool) -> V {
+    /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
+    /// `u<slot>` in [`ROOT_CBV_SPACE`].
+    pub fn root_uav_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -385,68 +440,9 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        self.root_uavs_shared |= shared;
-        let shared = if shared { 0x4000 } else { 0 };
-        let rov = if self.pixel && self.root_uavs_rov {
-            self.flags |= flags::ROVS;
-            0x2000
-        } else {
-            0
-        };
-        let h = self.annotate(block, h, 0x1000 | 11 | shared | rov, 0);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
-        h
-    }
-
-    /// The handle of the host's runtime stride table (`t0` in
-    /// [`STRIDE_SPACE`], a raw buffer of `u32` byte strides indexed by
-    /// view-heap slot).
-    pub fn stride_table_handle(&mut self) -> V {
-        if let Some(h) = self.stride_table {
-            return h;
-        }
-        let z = self.m.i32(0);
-        let bind = [z, z, self.m.i32(STRIDE_SPACE), self.m.i8(0)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
-        let block = self.entry;
-        let h = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, z, f],
-        );
-        let h = self.annotate(block, h, 11, 0);
-        self.flags |= flags::RAW_BUFFERS;
-        self.stride_table = Some(h);
-        h
-    }
-
-    /// The handle of the host's 64 KiB page write-mark bitmap (`u0`,
-    /// [`WRITE_MARKS_SPACE`], a raw `RWByteAddressBuffer`).
-    pub fn write_marks_handle(&mut self) -> V {
-        if let Some(h) = self.write_marks {
-            return h;
-        }
-        let z = self.m.i32(0);
-        let bind = [z, z, self.m.i32(WRITE_MARKS_SPACE), self.m.i8(1)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
-        let block = self.entry;
-        let h = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, z, f],
-        );
-        let h = self.annotate(block, h, 0x1000 | 11, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::WAVE_OPS;
-        self.write_marks = Some(h);
         h
     }
 
@@ -478,8 +474,6 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        #[cfg(test)]
-        self.annotations.push((props0, props1));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -502,33 +496,44 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // An index past the bound heap faults the host GPU (e.g. AMD RDNA
-        // `s_load_b128` off the end of a view or sampler heap); clamp both to
-        // their permanent null sentinel slots.
-        let limit = if sampler {
-            self.sampler_clamp
-        } else {
-            self.view_clamp
-        };
-        let index = if let Some(last) = limit {
-            let last = self.m.i32(last);
-            let i32t = self.t.i32;
-            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
-        } else {
-            index
-        };
-        self.handle_at(block, index, sampler, nonuniform, props)
+        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
     }
 
-    /// A handle of the heap slot at `index`, which is known to be in it.
-    pub fn handle_at(
+    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
+    /// ([`raw_views`]).
+    pub fn heap_handle_at(
         &mut self,
         block: usize,
         index: V,
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
+        bounded: bool,
     ) -> V {
+        // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
+        // (the raw twins of buffer views lie past it: such an index comes bounded)
+        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
+        let index = if !sampler && limit != 0 {
+            let null = self.m.i32(limit);
+            let i32t = self.t.i32;
+            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
+            self.m.tag(v, super::bitcode::Tag::Clamp);
+            v
+        } else if sampler {
+            // A sampler heap has at most 2,048 samplers on any host: an
+            // index past that (a number read from memory the host has not
+            // got yet) stays inside the largest heap there is.
+            // shortcut: not the bound heap's own count, which a title
+            // heap smaller than 2,048 would need.
+            let last = self.m.i32(2047);
+            let i32t = self.t.i32;
+            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.m.tag(v, super::bitcode::Tag::Clamp);
+            v
+        } else {
+            index
+        };
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {
@@ -547,59 +552,59 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
-    /// A packed signature row has one interpolation mode. Integer/front-face
-    /// elements force constant; otherwise a used element supplies the mode of
-    /// unread siblings. Also applies to the producer's non-pixel outputs.
-    fn align_packed_interpolation(&mut self) {
-        // Reading a per-vertex value with attributeAtVertex needs a
-        // constant input, even when the source declaration was smooth.
-        // D3D requires all components packed into the same register to
-        // share a mode, including the ones the shader never reads.
-        let elems = if self.pixel { &mut self.inputs } else { &mut self.outputs };
-        for index in 0..elems.len() {
-            let elem = &elems[index];
-            if elem.interp == 0 || elem.row.is_none() {
-                continue;
-            }
-            if elems.iter().any(|e| e.row == elem.row && e.interp != 0 && (e.kind == 13 || e.comp != 9)) {
-                elems[index].interp = 1;
-            } else if elem.usage == 0
-                && let Some(mode) = elems.iter()
-                    .find(|e| e.row == elem.row && e.interp != 0 && e.usage != 0)
-                    .map(|e| e.interp) {
-                elems[index].interp = mode;
-            }
-        }
-    }
-
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
-        self.align_packed_interpolation();
-        let compute = self.threads.is_some() && self.mesh.is_none() && !self.rectangles;
-        if (!self.root_uavs.is_empty() || self.write_marks.is_some()) && !self.pixel && !compute {
-            self.flags |= flags::UAVS_EVERY_STAGE;
+        if self.pixel {
+            // Reading a per-vertex value with attributeAtVertex needs a
+            // constant input, even when the source declaration was smooth.
+            // D3D requires all components packed into the same register to
+            // share a mode, including the ones the shader never reads.
+            for index in 0..self.inputs.len() {
+                let unused = &self.inputs[index];
+                if unused.kind != 0 || unused.usage != 0 || unused.row.is_none() {
+                    continue;
+                }
+                let mut modes = self.inputs.iter()
+                    .filter(|e| e.row == unused.row && e.usage != 0)
+                    .map(|e| e.interp);
+                if let Some(mode) = modes.next()
+                    && (mode == 1 || unused.comp == 9)
+                    && modes.all(|other| other == mode)
+                {
+                    self.inputs[index].interp = mode;
+                }
+            }
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // The flags of what lowering made, as the module writes it: what only
-        // unread values or never-taken edges used is not written.
-        let uses = self.m.uses();
-        for (flag, used) in [
-            (flags::RESOURCE_HEAP, uses.heap),
-            (flags::SAMPLER_HEAP, uses.sampler_heap),
-            (flags::WAVE_OPS, uses.wave),
-            (flags::INT64, uses.int64),
-            (flags::TYPED_UAV_LOADS, uses.typed_uav_loads),
-            (flags::ATOMIC_TYPED64, uses.atomic64_typed),
-            (flags::ATOMIC_HEAP64, uses.atomic64_heap),
-            (
-                flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION,
-                uses.native16,
-            ),
-        ] {
-            self.flags = if used { self.flags | flag } else { self.flags & !flag };
+        // The clean-up, before anything is declared about the code: a
+        // feature whose last use it removed must not be declared (the
+        // validator compares the flags with what the code uses).
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if passes != 0 {
+            self.m.optimise(passes);
+            let used = self.m.usage();
+            for (flag, used) in [
+                (flags::ROVS, used.rovs),
+                (flags::WAVE_OPS, used.wave_ops),
+                (flags::INT64, used.int64),
+                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                (flags::RESOURCE_HEAP, used.heap_views),
+                (flags::SAMPLER_HEAP, used.heap_samplers),
+                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+            ] {
+                if !used {
+                    self.flags &= !flag;
+                }
+            }
         }
-        self.m.native16 = uses.native16;
+        // Unordered views outside pixel and compute programs (memory by
+        // address), as DXC counts them: ranges declared below, not views
+        // picked from the heap (VIctory a1a2077a).
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+            self.flags |= flags::UAVS_EVERY_STAGE;
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -611,8 +616,6 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
-            || self.stride_table.is_some()
-            || self.write_marks.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -667,28 +670,20 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || self.stride_table.is_some() {
-                let mut specs: Vec<(u32, u32)> = self
-                    .root_srvs
-                    .iter()
-                    .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot)))
-                    .collect();
-                if self.stride_table.is_some() {
-                    specs.push((STRIDE_SPACE, 0));
-                }
+            if !self.root_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
-                for (n, (space, reg)) in specs.into_iter().enumerate() {
+                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, space)),
-                        Some(i32c(&mut self, reg)),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(i32c(&mut self, 0)),
@@ -697,70 +692,45 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space,
-                        register: reg,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || self.write_marks.is_some() {
-                let shared = self.m.bool(self.root_uavs_shared);
-                let shared_md = self.m.md_value(shared);
+            if !self.root_uavs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
-                let f = self.m.bool(false);
-                let f_md = self.m.md_value(f);
-                let rov = self.m.bool(self.pixel && self.root_uavs_rov);
-                let rov_md = self.m.md_value(rov);
+                let no = self.m.bool(false);
+                let no = self.m.md_value(no);
                 let mut list = Vec::new();
-                for (n, &(slot, _)) in self.root_uavs.clone().iter().enumerate() {
-                    let reg = u32::from(slot);
+                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                    // Id, variable, name, space, lower bound, range size,
+                    // shape (11: raw buffer), globally coherent, counter,
+                    // rasterizer ordered, no extra properties.
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, reg)),
+                        Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(shared_md),
-                        Some(f_md),
-                        Some(rov_md),
+                        Some(no),
+                        Some(no),
+                        Some(no),
                         None,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
-                        register: reg,
-                        dxil_kind: 11,
-                    });
-                }
-                if self.write_marks.is_some() {
-                    let n = list.len() as u32;
-                    let ops = vec![
-                        Some(i32c(&mut self, n)),
-                        Some(self.m.md_value(u)),
-                        Some(empty),
-                        Some(i32c(&mut self, WRITE_MARKS_SPACE)),
-                        Some(i32c(&mut self, 0)),
-                        Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(f_md),
-                        Some(f_md),
-                        Some(f_md),
-                        None,
-                    ];
-                    list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding {
-                        kind: 7,
-                        space: WRITE_MARKS_SPACE,
-                        register: 0,
+                        register: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -800,8 +770,8 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                4 => 2,
-                _ => 3,
+                7 => 3,
+                _ => 2,
             });
         }
         if let Some(r) = resources {
@@ -834,9 +804,10 @@ impl Shader {
                     });
                 }
             }
-            // Geometry shaders list four streams; ours use the first.
-            if self.rectangles {
-                view.extend([0; 3]);
+            // A geometry shader lists four streams: the other three have
+            // no outputs.
+            if self.geometry.is_some() {
+                view.extend([0, 0, 0]);
             }
             let arr = self.m.array(view.len() as u32, self.t.i32);
             let elems: Vec<V> = view.iter().map(|&v| self.m.i32(v)).collect();
@@ -846,6 +817,11 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        if self.pixel {
+            container::same_mode_per_row(&mut self.inputs, true);
+        } else {
+            container::same_mode_per_row(&mut self.outputs, false);
+        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -858,14 +834,21 @@ impl Shader {
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
         }
-        // Entry properties: shader flags (tag 0), thread-group size (4),
-        // wave size (11).
+        // Entry properties: shader flags (tag 0), geometry state (1),
+        // thread-group size (4), wave size (11).
         let mut props = Vec::new();
         if self.flags != 0 {
             props.push(i32c(&mut self, 0));
             let i64t = self.m.int(64);
             let f = self.m.int_const(i64t, self.flags as i64);
             props.push(self.m.md_value(f));
+        }
+        if let Some(g) = self.geometry {
+            // Input primitive (3: triangles), maximum vertices, stream
+            // mask, output topology (5: triangle strips), instances.
+            props.push(i32c(&mut self, 1));
+            let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
+            props.push(self.m.md_node(state.to_vec()));
         }
         if let Some(threads) = self.threads {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
@@ -892,13 +875,6 @@ impl Shader {
                 }
             }
         }
-        // Geometry state (tag 1): triangles in, six vertices at most, stream
-        // 0, triangle strips out, one instance.
-        if self.rectangles {
-            props.push(i32c(&mut self, 1));
-            let state = [3, RECTANGLE_VERTICES, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
-            props.push(self.m.md_node(state.to_vec()));
-        }
         if let Some(n) = self.wave_size {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
@@ -923,7 +899,7 @@ impl Shader {
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
             _ if self.mesh.is_some() => ("ms", 13u32),
-            _ if self.rectangles => ("gs", 2),
+            _ if self.geometry.is_some() => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
             (None, true) => ("ps", 0),
             (None, false) => ("vs", 1),
@@ -933,8 +909,8 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        self.m.single_latches();
         let bitcode = self.m.write();
+        super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -945,17 +921,11 @@ impl Shader {
         dxil.extend(&bitcode);
 
         let mut features = 0u64;
-        if self.flags & flags::UAVS_EVERY_STAGE != 0 {
-            features |= 0x4;
-        }
-        if self.flags & flags::ROVS != 0 {
-            features |= 0x1000;
-        }
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
-        if self.flags & flags::DOUBLE_EXT != 0 {
-            features |= 0x20;
+        if self.flags & flags::UAVS_EVERY_STAGE != 0 {
+            features |= 0x4;
         }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
@@ -963,14 +933,14 @@ impl Shader {
         if self.flags & flags::TYPED_UAV_LOADS != 0 {
             features |= 0x800;
         }
+        if self.flags & flags::ROVS != 0 {
+            features |= 0x1000;
+        }
         if self.flags & flags::WAVE_OPS != 0 {
             features |= 0x4000;
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
-        }
-        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
-            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
@@ -983,9 +953,6 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_TYPED64 != 0 {
             features |= 0x40_0000;
-        }
-        if self.flags & flags::ATOMIC_INT64_GROUP_SHARED != 0 {
-            features |= 0x80_0000;
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
@@ -1005,7 +972,7 @@ impl Shader {
             outputs: &self.outputs,
             prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
-            rectangles: self.rectangles,
+            geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
             wave_size: self.wave_size,
@@ -1068,233 +1035,5 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::bitcode::Term;
-    use super::*;
-
-    fn finish_with_root_uav(pixel: bool, threads: Option<[u32; 3]>, mesh: bool, with_uav: bool) -> u64 {
-        let mut s = Shader::new(pixel);
-        s.threads = threads;
-        if mesh {
-            s.mesh = Some(Mesh {
-                max_vertices: 1,
-                max_primitives: 1,
-                topology: 2,
-            });
-        }
-        if with_uav {
-            let u = s.root_uav_handle(0, false);
-            let b = s.entry;
-            let (or, zero, one) = (s.m.i32(2), s.m.i32(0), s.m.i32(1));
-            let iu = s.m.undef(s.t.i32);
-            let i32t = s.t.i32;
-            s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[u, or, zero, iu, iu, one]);
-        }
-        let b = s.entry;
-        s.m.terminate(b, Term::Ret);
-        let dxil = s.finish();
-        // Read SFI0 feature flags chunk from the DXBC container.
-        let count = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
-        for i in 0..count {
-            let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().unwrap()) as usize;
-            if &dxil[off..off + 4] == b"SFI0" {
-                return u64::from_le_bytes(dxil[off + 8..off + 16].try_into().unwrap());
-            }
-        }
-        panic!("missing SFI0 chunk");
-    }
-
-    #[test]
-    fn uavs_outside_pixel_and_compute_declare_feature_bit() {
-        // Vertex and mesh shaders with declared root UAVs set bit 0x4 (UAVS_EVERY_STAGE).
-        assert_ne!(finish_with_root_uav(false, None, false, true) & 0x4, 0);
-        assert_ne!(finish_with_root_uav(false, Some([32, 1, 1]), true, true) & 0x4, 0);
-        // Pixel, compute, and UAV-less vertex shaders leave bit 0x4 clear.
-        assert_eq!(finish_with_root_uav(true, None, false, true) & 0x4, 0);
-        assert_eq!(finish_with_root_uav(false, Some([64, 1, 1]), false, true) & 0x4, 0);
-        assert_eq!(finish_with_root_uav(false, None, false, false) & 0x4, 0);
-    }
-
-    #[test]
-    fn unused_packed_input_matches_used_sibling_interp_mode() {
-        use super::super::container::SigElement;
-        let mut s = Shader::new(true);
-        s.inputs = vec![
-            SigElement {
-                name: "TEXCOORD".into(),
-                index: 0,
-                kind: 0,
-                comp: 9,
-                interp: 2, // linear originally
-                cols: 2,
-                row: Some(0),
-                col: 0,
-                usage: 0, // unused
-                half: false,
-            },
-            SigElement {
-                name: "NORMAL".into(),
-                index: 0,
-                kind: 0,
-                comp: 9,
-                interp: 1, // constant for attributeAtVertex
-                cols: 2,
-                row: Some(0),
-                col: 2,
-                usage: 3, // used
-                half: false,
-            },
-        ];
-        let b = s.entry;
-        s.m.terminate(b, Term::Ret);
-        s.align_packed_interpolation();
-        assert_eq!(s.inputs[0].interp, 1);
-        assert_eq!(s.inputs[1].interp, 1);
-        let dxil = s.finish();
-        assert!(!dxil.is_empty());
-    }
-
-    #[test]
-    fn packed_integer_rows_force_constant_for_used_float_siblings_and_outputs() {
-        let elem = |name: &str, kind, comp, interp, col| SigElement {
-            name: name.into(), index: 0, kind, comp, interp, row: Some(7), col,
-            cols: 1, usage: 1, half: false,
-        };
-        for pixel in [true, false] {
-            let mut s = Shader::new(pixel);
-            let elems = vec![elem("TEXCOORD", 0, 9, 2, 0), elem("INDEX", 0, 5, 1, 1)];
-            if pixel { s.inputs = elems } else { s.outputs = elems }
-            s.align_packed_interpolation();
-            let elems = if pixel { &s.inputs } else { &s.outputs };
-            assert_eq!(elems[0].interp, 1, "pixel={pixel}");
-            assert_eq!(elems[1].interp, 1);
-        }
-    }
-
-    #[test]
-    fn pops_pixel_shader_root_uav_declares_rov_flag_and_property() {
-        let mut s = Shader::new(true);
-        s.root_uavs_rov = true;
-        let u = s.root_uav_handle(0, false);
-        assert!(s.annotations.iter().any(|&(p0, _)| p0 & 0x2000 != 0));
-        assert_ne!(s.flags & flags::ROVS, 0);
-        let b = s.entry;
-        let (or, zero, one) = (s.m.i32(2), s.m.i32(0), s.m.i32(1));
-        let iu = s.m.undef(s.t.i32);
-        let i32t = s.t.i32;
-        s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[u, or, zero, iu, iu, one]);
-        s.m.terminate(b, Term::Ret);
-        let dxil = s.finish();
-        let count = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
-        let sfi0 = (0..count)
-            .find_map(|i| {
-                let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().unwrap()) as usize;
-                (&dxil[off..off + 4] == b"SFI0").then(|| {
-                    u64::from_le_bytes(dxil[off + 8..off + 16].try_into().unwrap())
-                })
-            })
-            .expect("SFI0 chunk");
-        assert_ne!(sfi0 & 0x1000, 0);
-    }
-
-    /// Of three root UAVs, the one only read (a raw load) is not written;
-    /// one stored to and one an atomic reaches are.
-    #[test]
-    fn only_root_uavs_stored_to_or_reached_by_atomics_are_written() {
-        let mut s = Shader::new(false);
-        let input = s.root_uav_handle(1, false);
-        let output = s.root_uav_handle(2, false);
-        let counter = s.root_uav_handle(3, false);
-        let (zero, one, mask, align) = (s.m.i32(0), s.m.i32(1), s.m.i8(1), s.m.i32(4));
-        let undef = s.m.undef(s.t.i32);
-        let (b, rr, void, i32t) = (s.entry, s.t.res_ret, s.t.void, s.t.i32);
-        for handle in [input, output] {
-            let args = [handle, zero, undef, mask, align];
-            s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, rr, 139, &args);
-        }
-        let args = [output, zero, undef, one, undef, undef, undef, mask, align];
-        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-        let args = [counter, zero, zero, undef, undef, one];
-        s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
-        assert_eq!(s.written_root_uavs, [2, 3]);
-    }
-
-    #[test]
-    fn typed_uav_load_flags_follow_dce() {
-        use super::super::bitcode::Term;
-        use crate::dxbc::{Container, FourCC};
-
-        for (texture, store, read) in [
-            (false, false, false),
-            (false, true, false),
-            (false, true, true),
-            (true, false, false),
-            (true, true, false),
-            (true, true, true),
-        ] {
-            let mut s = Shader::new(false);
-            s.threads = Some([1, 1, 1]);
-            if !read {
-                s.flags |= flags::TYPED_UAV_LOADS;
-            }
-            let b = s.entry;
-            let zero = s.m.i32(0);
-            let iu = s.m.undef(s.t.i32);
-            let kind = if texture { 2 } else { 10 };
-            let h = s.heap_handle(b, zero, false, false, (kind | 0x1000, 0x409));
-            let (load, load_op, load_args) = if texture {
-                ("textureLoad.f32", 66, vec![h, iu, zero, zero, iu, iu, iu, iu])
-            } else {
-                ("bufferLoad.f32", 68, vec![h, zero, iu])
-            };
-            let r = s.op(b, load, Attr::ReadOnly, s.t.res_ret, load_op, &load_args);
-            if store {
-                let v = if read { s.m.extract(b, r, 0) } else { s.m.f32(0) };
-                let mask = s.m.i8(0xF);
-                let (name, op, args) = if texture {
-                    ("textureStore.f32", 67, vec![h, zero, zero, iu, v, v, v, v, mask])
-                } else {
-                    ("bufferStore.f32", 69, vec![h, zero, iu, v, v, v, v, mask])
-                };
-                s.op(b, name, Attr::NoUnwind, s.t.void, op, &args);
-            }
-            s.m.terminate(b, Term::Ret);
-            let case = format!("{load}, store={store}, read={read}");
-            assert_eq!(s.m.written_calls(&format!("dx.op.{load}")), usize::from(read), "{case}");
-            let dxil = s.finish();
-            let container = Container::parse(&dxil).unwrap();
-            let part = container.part(FourCC::SFI0).unwrap();
-            let features = u64::from_le_bytes(part.data.try_into().unwrap());
-            assert_eq!(features & 0x800 != 0, read, "{case}: typed UAV loads");
-        }
-    }
-
-    #[test]
-    fn a_64_bit_atomic_on_an_untaken_path_declares_no_atomic64_features() {
-        use super::super::bitcode::Term;
-        use crate::dxbc::{Container, FourCC};
-
-        let mut s = Shader::new(false);
-        s.threads = Some([1, 1, 1]);
-        s.flags |= flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
-        let (entry, live, dead) = (s.entry, s.m.new_block(), s.m.new_block());
-        let yes = s.m.bool(true);
-        s.m.terminate(entry, Term::CondBr(yes, live, dead));
-        s.m.terminate(live, Term::Ret);
-        s.m.terminate(dead, Term::Ret);
-        let zero = s.m.i32(0);
-        let h = s.heap_handle(dead, zero, false, false, (2 | 0x1000, 0x105));
-        let i64t = s.m.int(64);
-        let (or, iu, one) = (s.m.i32(2), s.m.undef(s.t.i32), s.m.int_const(i64t, 1));
-        s.op(dead, "atomicBinOp.i64", Attr::NoUnwind, i64t, 78, &[h, or, iu, iu, iu, one]);
-        let dxil = s.finish();
-        let container = Container::parse(&dxil).unwrap();
-        let part = container.part(FourCC::SFI0).unwrap();
-        let features = u64::from_le_bytes(part.data.try_into().unwrap());
-        assert_eq!(features & 0x1040_0000, 0, "untaken atomic64 flags leaked: {features:#x}");
     }
 }

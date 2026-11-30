@@ -3,30 +3,6 @@
 //! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
 //! the container hash that D3D12 checks.
 
-/// D3D12 / DXIL maximum combined byte size of a mesh shader's vertex and
-/// primitive outputs per thread group (`kMaxMSOutputTotalBytes`).
-pub const MESH_OUTPUT_LIMIT: u32 = 32 * 1024;
-
-/// Combined byte size of a mesh shader's vertex and primitive outputs as DXIL
-/// validates it: 4 bytes per declared component of every allocated element,
-/// times the vertex and primitive maxima each rounded up to a multiple of 32.
-pub(crate) fn mesh_output_bytes(
-    outputs: &[SigElement],
-    prims: &[SigElement],
-    max_vertices: u32,
-    max_primitives: u32,
-) -> u32 {
-    let stride = |els: &[SigElement]| -> u32 {
-        els.iter()
-            .filter(|e| e.row.is_some())
-            .map(|e| u32::from(e.cols) * 4)
-            .sum()
-    };
-    stride(outputs)
-        .saturating_mul(max_vertices.next_multiple_of(32))
-        .saturating_add(stride(prims).saturating_mul(max_primitives.next_multiple_of(32)))
-}
-
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigElement {
@@ -83,70 +59,47 @@ impl SigElement {
         }
     }
 
-    /// The start column as the signature parts count it: 0 for an
-    /// unallocated element (DXC's `GetColsAsMask` and usage shift).
-    fn start_col(&self) -> u8 {
-        if self.row.is_some() { self.col } else { 0 }
-    }
-
     fn mask(&self) -> u8 {
-        ((1u8 << self.cols) - 1) << self.start_col()
-    }
-
-    /// The name `ISG1`/`OSG1`/`PSG1` carry: DXC's `GetName`, the element's
-    /// own for arbitrary semantics, the semantic's canonical spelling for
-    /// system values (whatever case the module's metadata uses).
-    fn part_name(&self) -> &str {
-        match self.kind {
-            1 => "SV_VertexID",
-            2 => "SV_InstanceID",
-            3 => "SV_Position",
-            4 => "SV_RenderTargetArrayIndex",
-            5 => "SV_ViewportArrayIndex",
-            6 => "SV_ClipDistance",
-            7 => "SV_CullDistance",
-            10 => "SV_PrimitiveID",
-            12 => "SV_SampleIndex",
-            13 => "SV_IsFrontFace",
-            14 => "SV_Coverage",
-            15 => "SV_InnerCoverage",
-            16 => "SV_Target",
-            17 => "SV_Depth",
-            18 => "SV_DepthLessEqual",
-            19 => "SV_DepthGreaterEqual",
-            20 => "SV_StencilRef",
-            28 => "SV_Barycentrics",
-            30 => "SV_CullPrimitive",
-            _ => &self.name,
-        }
-    }
-
-    /// Whether a signature part lists the element: DXC leaves out the
-    /// semantics its interpretation table marks `NotInSig` (pixel inputs
-    /// `SV_Coverage`, `SV_InnerCoverage`, `SV_CullPrimitive`), though their
-    /// names stay in the string table.
-    fn in_part(&self, input: bool) -> bool {
-        !(input && matches!(self.kind, 14 | 15 | 30))
+        ((1u8 << self.cols) - 1) << self.col
     }
 }
 
-/// `ISG1`/`OSG1`/`PSG1`: 32-byte rows, then the names, byte for byte as
-/// the validator rebuilds them from the module's signature metadata
-/// (`DxilProgramSignatureWriter` with validator version 1.6), so every
-/// field derives from the same [`SigElement`] the metadata does.
+/// Gives the elements of a row whose interpolation mode nothing decided
+/// (float elements, unless `read` and read) the mode the row's other
+/// elements agree on: DXIL wants one mode per row, and the console's
+/// signature, packed by the source's modes, had one (an int or a system
+/// value beside a float means the float was `nointerpolation`).
+/// (After VIctory 13091f6e.)
+pub(crate) fn same_mode_per_row(elements: &mut [SigElement], read: bool) {
+    let free = |e: &SigElement| e.kind == 0 && e.comp == 9 && !(read && e.usage != 0);
+    let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    for row in rows {
+        let decided = |e: &&SigElement| e.row == Some(row) && !free(e) && e.interp != 0;
+        let mut modes = elements.iter().filter(decided).map(|e| e.interp);
+        let Some(mode) = modes.next() else { continue };
+        if modes.any(|m| m != mode) {
+            continue;
+        }
+        let undecided = |e: &&mut SigElement| e.row == Some(row) && free(e);
+        for e in elements.iter_mut().filter(undecided) {
+            e.interp = mode;
+        }
+    }
+}
+
+/// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
-    let listed: Vec<usize> = (0..elements.len())
-        .filter(|&i| elements[i].in_part(input))
-        .collect();
     let mut out = Vec::new();
-    out.extend((listed.len() as u32).to_le_bytes());
+    out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
-    // the name's pointer, which is one static string per system value).
-    // Elements left out of the rows still get a name.
+    // the semantic's string, which is one static string per system value);
+    // the rows sorted by register (unallocated last), then name offset.
     let mut offsets: Vec<u32> = Vec::new();
-    let mut next = 8 + 32 * listed.len() as u32;
+    let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
     for (i, e) in elements.iter().enumerate() {
         let shared = (e.kind != 0)
@@ -156,19 +109,16 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
             Some(j) => offsets.push(offsets[j]),
             None => {
                 offsets.push(next);
-                next += e.part_name().len() as u32 + 1;
-                names.push(e.part_name());
+                next += e.name.len() as u32 + 1;
+                names.push(&e.name);
             }
         }
     }
-    // Rows by register (unallocated last, as register -1), then by name
-    // offset (DXC's `sort_sig`); the sort is stable on ties, as DXC's
-    // insertion sort is on signatures this small.
-    let mut order = listed;
+    let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
-        let used = e.usage << e.start_col();
+        let used = e.usage << e.col;
         let rw = if input { used } else { !used & 0xf };
         for v in [
             0,
@@ -190,10 +140,27 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
+/// The most a mesh shader's outputs may take, in bytes (D3D12).
+pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
+
+/// A mesh shader's output size as the DXIL validator measures it against
+/// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
+/// and primitive element, times the maxima rounded up to multiples of 32.
+pub(crate) fn mesh_output_bytes(
+    vertex: &[SigElement],
+    primitive: &[SigElement],
+    max_vertices: u32,
+    max_primitives: u32,
+) -> u64 {
+    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
+    let align = |n: u32| u64::from(n).next_multiple_of(32);
+    4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
+}
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
-    /// PSV resource type: 1 sampler, 2 CBV.
+    /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
     pub kind: u32,
     pub space: u32,
     pub register: u32,
@@ -202,7 +169,7 @@ pub(crate) struct Binding {
 }
 
 pub(crate) struct Psv<'a> {
-    /// PSV shader kind: 0 pixel, 1 vertex, 5 compute.
+    /// PSV shader kind: 0 pixel, 1 vertex, 2 geometry, 5 compute.
     pub stage: u8,
     /// Vertex: writes `SV_Position`. Pixel: writes depth.
     pub flag: bool,
@@ -212,8 +179,9 @@ pub(crate) struct Psv<'a> {
     pub prims: &'a [SigElement],
     /// Mesh: its state and the group-shared bytes it declares.
     pub mesh: Option<(super::shader::Mesh, u32)>,
-    /// Geometry: triangles to strips (see `Shader::rectangles`).
-    pub rectangles: bool,
+    /// Geometry (triangles in, triangle strips out on stream 0): its
+    /// maximum vertex count. `flag`: writes `SV_Position`.
+    pub geometry: Option<u32>,
     pub bindings: &'a [Binding],
     /// Compute: thread-group size and required wave size.
     pub threads: [u32; 3],
@@ -267,13 +235,14 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[27] = mesh.topology;
         info[30] = p.prims.len() as u8;
     }
-    if p.rectangles {
-        // Triangles in, triangle strips out, stream 0, a position.
-        for (k, n) in [3u32, 5, 1].into_iter().enumerate() {
-            info[4 * k..4 * k + 4].copy_from_slice(&n.to_le_bytes());
-        }
-        info[12] = 1;
-        info[26..28].copy_from_slice(&(super::shader::RECTANGLE_VERTICES as u16).to_le_bytes());
+    if let Some(max_vertices) = p.geometry {
+        // Input primitive (3: triangles), output topology (5: triangle
+        // strips), stream mask, position written; the vertex maximum.
+        info[0..4].copy_from_slice(&3u32.to_le_bytes());
+        info[4..8].copy_from_slice(&5u32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[12] = u8::from(p.flag);
+        info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
     out.extend(info);
     u32s(&mut out, &[p.bindings.len() as u32]);
@@ -291,14 +260,13 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
-        let name = if e.kind == 0 && !e.name.is_empty() {
-            match find_string(&strings, e.name.as_bytes()) {
+        let name = if e.kind == 0 {
+            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
+            match find(&strings, &needle) {
                 Some(at) => at,
                 None => {
-                    let at = strings.len();
-                    strings.extend(e.name.bytes());
-                    strings.push(0);
-                    at
+                    strings.extend(&needle);
+                    strings.len() - needle.len()
                 }
             }
         } else {
@@ -359,18 +327,8 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     out
 }
 
-/// Offset of a whole NUL-terminated entry equal to `name` in `table`
-/// (which starts with `\0` and terminates every entry with `\0`).
-fn find_string(table: &[u8], name: &[u8]) -> Option<usize> {
-    let mut at = 1;
-    while at < table.len() {
-        let end = at + table[at..].iter().position(|&b| b == 0)?;
-        if &table[at..end] == name {
-            return Some(at);
-        }
-        at = end + 1;
-    }
-    None
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
@@ -436,21 +394,40 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
 
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    let x: Vec<u32> = block
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
+    const K: [u32; 64] = [
+        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+        0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+        0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+        0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+        0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+        0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+        0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+        0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+        0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+    ];
+    let x: [u32; 16] = std::array::from_fn(|i| {
+        u32::from_le_bytes([
+            block[4 * i],
+            block[4 * i + 1],
+            block[4 * i + 2],
+            block[4 * i + 3],
+        ])
+    });
     let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
+    for (i, &k) in K.iter().enumerate() {
         let (f, g) = match i / 16 {
             0 => ((b & c) | (!b & d), i),
             1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
             2 => (b ^ c ^ d, (3 * i + 5) % 16),
             _ => (c ^ (b | !d), (7 * i) % 16),
         };
-        let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
         let rotated = a
             .wrapping_add(f)
             .wrapping_add(k)
@@ -467,83 +444,58 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 mod tests {
     use super::*;
 
-    fn el(name: &str, kind: u8, row: Option<u32>, col: u8, cols: u8, usage: u8) -> SigElement {
-        SigElement {
-            name: name.into(),
-            index: 0,
-            kind,
-            comp: 9,
-            interp: 2,
-            row,
-            col,
-            cols,
-            usage,
+    #[test]
+    fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
+        let integer = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 2,
+            cols: 2,
+            usage: 3,
             half: false,
-        }
-    }
-
-    /// A part's rows: (name, register, mask, rw mask).
-    fn rows(part: &[u8]) -> Vec<(String, u32, u8, u8)> {
-        let u = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
-        (0..u(0) as usize)
-            .map(|k| {
-                let at = 8 + 32 * k;
-                let name = &part[u(at + 4) as usize..];
-                let name = name.split(|&b| b == 0).next().unwrap();
-                (
-                    String::from_utf8(name.to_vec()).unwrap(),
-                    u(at + 20),
-                    part[at + 24],
-                    part[at + 25],
-                )
-            })
-            .collect()
-    }
-
-    /// Elements sharing a row are listed by name offset (element order),
-    /// not by column, as the validator's rebuilt part lists them.
-    #[test]
-    fn a_shared_row_keeps_element_order() {
-        let els = [
-            el("TEXCOORD", 0, Some(1), 2, 2, 0b11),
-            el("COLOR", 0, Some(1), 0, 2, 0b01),
-            el("NORMAL", 0, Some(0), 0, 3, 0b111),
-        ];
-        let r = rows(&signature(&els, true));
-        let names: Vec<_> = r.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(names, ["NORMAL", "TEXCOORD", "COLOR"]);
-        assert_eq!((r[1].2, r[1].3), (0b1100, 0b1100));
-        assert_eq!((r[2].2, r[2].3), (0b0011, 0b0001));
-    }
-
-    /// An unallocated element counts its mask and usage from column 0,
-    /// whatever column it carries; outputs mark the unwritten channels.
-    #[test]
-    fn unallocated_elements_count_from_column_zero() {
-        let els = [el("SV_Depth", 17, None, 2, 1, 1)];
-        assert_eq!(
-            rows(&signature(&els, false)),
-            [("SV_Depth".into(), u32::MAX, 1, 0b1110)]
-        );
-        let els = [el("SV_Barycentrics", 28, None, 1, 3, 0b110)];
-        assert_eq!(
-            rows(&signature(&els, true)),
-            [("SV_Barycentrics".into(), u32::MAX, 0b111, 0b110)]
-        );
-    }
-
-    /// System values carry their canonical name; input coverage is named but
-    /// not listed (DXC's `NotInSig`).
-    #[test]
-    fn system_value_names_and_left_out_elements() {
-        let mut cov = el("SV_COVERAGE", 14, None, 0, 1, 1);
-        cov.comp = 5;
-        let els = [el("SV_POSITION", 3, Some(0), 0, 4, 0b11), cov];
-        let part = signature(&els, true);
-        assert_eq!(rows(&part), [("SV_Position".into(), 0, 0b1111, 0b11)]);
-        // Both names in the string table, the coverage's after the row.
-        assert!(part.ends_with(b"SV_Position\0SV_Coverage\0"));
-        assert_eq!(part.len(), 8 + 32 + 12 + 12);
+        };
+        let flat_float = SigElement {
+            name: "COLOR".into(),
+            index: 0,
+            comp: 9,
+            col: 0,
+            ..integer.clone()
+        };
+        let smooth_float = SigElement {
+            index: 2,
+            row: Some(1),
+            interp: 2,
+            comp: 9,
+            ..integer.clone()
+        };
+        let outputs = [integer, flat_float, smooth_float];
+        let mut recovered = super::super::signature(&signature(&outputs, false)).unwrap();
+        // DXC orders the row by semantic-name offset even though TEXCOORD
+        // occupies z/w and COLOR occupies x/y.
+        assert_eq!(recovered[0].name, "TEXCOORD");
+        assert_eq!(recovered[1].name, "COLOR");
+        // PSV records can be in a different order again.
+        let psv = psv(&Psv {
+            stage: 1,
+            flag: false,
+            inputs: &[],
+            outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        recovered[1].interp = 2;
+        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
+        assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
+        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+            .is_err());
     }
 
     #[test]
@@ -563,104 +515,42 @@ mod tests {
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
     }
 
-    #[test]
-    fn mesh_output_bytes_matches_dxil_budget() {
-        let el = |row: u32, cols: u8| SigElement {
-            name: "TEXCOORD".into(),
-            index: row,
-            kind: 0,
-            comp: 9,
-            interp: 2,
+    fn el(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
             row: Some(row),
-            col: 0,
-            cols,
-            usage: 0,
+            col,
+            cols: 1,
+            usage,
             half: false,
-        };
-        // 16 float4 rows = 64 components; at 128 vertices that is exactly 32 KiB.
-        let v16: Vec<SigElement> = (0..16).map(|r| el(r, 4)).collect();
-        assert_eq!(mesh_output_bytes(&v16, &[], 128, 128), MESH_OUTPUT_LIMIT);
-        // One more scalar pushes past 32 KiB.
-        let mut v17 = v16.clone();
-        v17.push(el(16, 1));
-        assert_eq!(mesh_output_bytes(&v17, &[], 128, 128), 33_280);
-        // Maxima round up to multiples of 32, and primitive outputs add on top.
-        let prim = [el(0, 2)];
-        assert_eq!(
-            mesh_output_bytes(&v16[..1], &prim, 33, 1),
-            4 * 4 * 64 + 2 * 4 * 32
-        );
+        }
     }
 
+    /// An unread float beside the front face (constant) takes the row's
+    /// mode; a read float keeps its own in an input signature; a row whose
+    /// decided elements disagree, and other rows, are left alone.
     #[test]
-    fn psv_string_table_matches_whole_entries() {
-        let e = |name: &str, kind, row| el(name, kind, Some(row), 0, 4, 15);
-        let inputs = [
-            e("BINORMAL", 0, 0),
-            e("NORMAL", 0, 1),
-            e("WORLD_COLOR", 0, 2),
-            e("COLOR", 0, 3),
+    fn a_row_keeps_one_interpolation_mode() {
+        let mut inputs = vec![
+            el("TEXCOORD", 0, 9, 2, 0, 0, 0),
+            el("SV_IsFrontFace", 13, 5, 1, 0, 1, 1),
+            el("TEXCOORD", 0, 9, 2, 1, 0, 1),
+            el("SV_IsFrontFace", 13, 5, 1, 1, 1, 1),
+            el("COLOR", 0, 9, 2, 2, 0, 0),
+            el("COLOR", 0, 4, 1, 2, 1, 1),
+            el("COLOR", 0, 5, 4, 2, 2, 1),
+            el("NORMAL", 0, 9, 2, 3, 0, 1),
         ];
-        let outputs = [e("SV_Position", 3, 0), e("NORMAL", 0, 1), e("", 0, 2)];
-        let part = psv(&Psv {
-            stage: 1,
-            flag: true,
-            inputs: &inputs,
-            outputs: &outputs,
-            prims: &[],
-            mesh: None,
-            rectangles: false,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        let u32_at = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
-        let str_len_at = 4 + u32_at(0) as usize + 4;
-        let str_len = u32_at(str_len_at) as usize;
-        let strings = &part[str_len_at + 4..str_len_at + 4 + str_len];
-        let idx_count_at = str_len_at + 4 + str_len;
-        let idx_count = u32_at(idx_count_at) as usize;
-        let elems_at = idx_count_at + 4 + 4 * idx_count + 4;
-        let offsets: Vec<u32> = (0..7).map(|i| u32_at(elems_at + 16 * i)).collect();
-        assert_eq!(strings, b"\0BINORMAL\0NORMAL\0WORLD_COLOR\0COLOR\0\0");
-        assert_eq!(offsets, [1, 10, 17, 29, 0, 10, 0]);
-        for &off in &offsets {
-            if off != 0 {
-                assert_eq!(strings[off as usize - 1], 0);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn psv_suffix_semantics_validate_with_dxil() {
-        use super::super::bitcode::{Attr, Term};
-        use super::super::shader::Shader;
-
-        let e = |name: &str, kind, row| el(name, kind, Some(row), 0, 4, 15);
-        let mut s = Shader::new(false);
-        let b = s.entry;
-        let inputs = vec![e("BINORMAL", 0, 0), e("NORMAL", 0, 1)];
-        let outputs = vec![e("SV_Position", 3, 0), e("COLOR", 0, 1)];
-        for id in 0..2u32 {
-            for col in 0..4u8 {
-                let load_args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
-                let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &load_args);
-                let store_args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), v];
-                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &store_args);
-            }
-        }
-        s.inputs = inputs;
-        s.outputs = outputs;
-        s.m.terminate(b, Term::Ret);
-        let container = s.finish();
-
-        let path = super::super::validator::Validator::default_path();
-        if let Ok(mut v) = super::super::validator::Validator::load(path.as_deref()) {
-            let mut copy = container.clone();
-            let ours = copy[4..20].to_vec();
-            v.validate(&mut copy).expect("DXIL validation failed");
-            assert_eq!(copy[4..20], ours[..], "container hash mismatch");
-        }
+        same_mode_per_row(&mut inputs, true);
+        let modes: Vec<u8> = inputs.iter().map(|e| e.interp).collect();
+        assert_eq!(modes, [1, 1, 2, 1, 2, 1, 4, 2]);
+        // Outputs: what is written does not decide.
+        let mut outputs = vec![el("TEXCOORD", 0, 9, 2, 0, 0, 1), el("TEXCOORD", 0, 5, 1, 0, 1, 1)];
+        same_mode_per_row(&mut outputs, false);
+        assert_eq!(outputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1]);
     }
 }

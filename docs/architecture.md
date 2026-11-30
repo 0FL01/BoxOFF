@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- user's files (outside repo)             VIctory
+ maintainer's files (outside repo)             VIctory
  ───────────────────────────             ─────────────────────────────────────────
  game assets ──────────────────────────► victory-pipeline + victory-game
                                          (victory-formats, victory-shader)
@@ -12,27 +12,31 @@
  game executable ─► victory-loader ────► title code (native x86-64)
                     prepare, map, bind      │ imports
                                             ▼
-                                         victory-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
+                                         victory-hle ── host Windows (shared APIs, Wine)
+                                            │ D3D12.X            │ XMem*, memory types
+                                            ▼                    ▼
+                                         victory-gpu          umem (title memory = GPU memory,
+                                         (records the title's  dma-buf BOs at the title's CPU
+                                          D3D12.X calls)       address, sparse window on the GPU)
+                                            │ unix calls (Wine unix lib)
                                             ▼
-                                         victory-gpu ─► host D3D12
+                                         vkback-unix / vkback ─► Vulkan (RADV)
                                             │ shaders at pipeline creation
                                             ▼
-                                         victory-shader ◄─► cache_dir
+                                         victory-shader (Xbox ISA → DXIL) → dxil-spirv → SPIR-V
+                                            ◄─► shader store (SQLite, shader-store/db)
 ```
+
+Since 2026-11-26 the renderer is the greenfield path: victory-gpu no longer
+drives host D3D12; it hands the title's command stream to vkback (greenfield/,
+own Cargo workspace, not in the root workspace), which renders with Vulkan
+directly. The old host-D3D12 path is gone (f24af8d79). Codebase rules for this
+path: VIctory-learnings docs/AGENTS.md; memory model:
+greenfield/README.md.
 
 Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
-
-## Physical memory architecture: open problem
-
-Emulating console shared memory on a discrete GPU requires solving residency,
-coherence and lifetime across RAM/GTT and VRAM. This is a cross-backend
-architectural priority, not merely a copy-back optimization. See
-[RAM/VRAM residency and coherence](memory-residency.md) for the durable problem,
-measured evidence, donor comparisons and completion criteria. The renderer
-path above describes the existing implementation, not a required end state.
 
 ## Crates
 
@@ -42,11 +46,13 @@ path above describes the existing implementation, not a required end state.
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
+| `victory-gpu` | D3D12.X objects and command lists, recorded and passed to vkback |
+| `greenfield/vkback`, `vkback-unix` | the renderer: Vulkan (RADV) from the recorded command stream |
+| `greenfield/umem` | title memory as GPU memory (dma-buf BOs, sparse window) |
+| `victory-shader` | Xbox shader containers → DXIL (then dxil-spirv → SPIR-V in vkback) |
+| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | Title-specific formats, build identities, and compatibility hooks |
+| `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
@@ -100,8 +106,9 @@ a lane can reach them with its EXEC bit clear. `victory_shader::resource`
 traces each descriptor and scalar memory address to the root parameter it
 comes from (table, heap, root descriptor or constant). A descriptor a
 waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a
-`v_cndmask_b32`, or VGPR phis: per path into their block, a loop's back
-edge included), and accessed with a non-uniform heap index in one pass. `victory translate`
+to the per-lane load or choice that gives each lane its own (a mask's
+`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
+the lanes take, from structurisation), and accessed with a non-uniform heap
+index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.

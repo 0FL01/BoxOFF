@@ -134,7 +134,6 @@ struct State {
     streams: Vec<Option<OpusDecoder>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
-    pcm_scratch: Vec<f32>,
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
@@ -182,7 +181,13 @@ pub extern "system" fn XApuConnect(
     }
     let event = if input.options & RESULT_EVENT != 0 {
         // SAFETY: plain auto-reset event, no name.
-        unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) }
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            // SAFETY: allocated above with `layout`.
+            unsafe { std::alloc::dealloc(memory, layout) };
+            return E_OUTOFMEMORY;
+        }
+        event
     } else {
         std::ptr::null_mut()
     };
@@ -202,7 +207,6 @@ pub extern "system" fn XApuConnect(
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
-            pcm_scratch: Vec::new(),
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
@@ -265,15 +269,7 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let State {
-        streams,
-        queued,
-        pcm_scratch,
-        results,
-        commands,
-        ..
-    } = &mut *state;
-    let decoder = &mut streams[stream];
+    let decoder = &mut state.streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -281,13 +277,15 @@ pub extern "system" fn XApuEnqueueCommand(
             tracing::debug!(stream, channels, "Opus stream activated");
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
+            } else if !(1..=2).contains(&channels) {
+                E_INVALIDARG
             } else {
                 match OpusDecoder::new(48_000, channels as usize) {
-                    Ok(d) if (1..=2).contains(&channels) => {
+                    Ok(d) => {
                         *decoder = Some(d);
                         S_OK
                     }
-                    _ => E_INVALIDARG,
+                    Err(_) => E_INVALIDARG,
                 }
             };
         }
@@ -302,20 +300,19 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, pcm_scratch, &mut result),
+                Some(d) => process(d, connection.options, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
         _ => return INVALID_COMMAND,
     }
-    queued[stream] += 1;
-    *commands = commands.wrapping_add(1);
-    results.push_back(result);
+    state.queued[stream] += 1;
+    state.commands = state.commands.wrapping_add(1);
+    state.results.push_back(result);
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(*commands) };
+        unsafe { total.write(state.commands) };
     }
-    drop(state);
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
@@ -325,13 +322,7 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(
-    decoder: &mut OpusDecoder,
-    options: u32,
-    command: &Process,
-    pcm_scratch: &mut Vec<f32>,
-    result: &mut ApuResult,
-) {
+fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -344,12 +335,8 @@ fn process(
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let needed = MAX_FRAMES * channels;
-    if pcm_scratch.len() < needed {
-        pcm_scratch.resize(needed, 0.0);
-    }
-    let pcm = &mut pcm_scratch[..needed];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
+    let mut pcm = vec![0f32; MAX_FRAMES * channels];
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -361,17 +348,27 @@ fn process(
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
-    // SAFETY: the title's output buffer holds `output_length` bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(output.cast::<f32>(), frames * channels) };
-    if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-        for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-            (out[i], out[frames + i]) = (frame[0], frame[1]);
+    let bytes = frames * channels * 4;
+    if bytes > 0 {
+        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
+        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
+        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+        if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+            let (left, right) = out.split_at_mut(frames * 4);
+            let (left, _) = left.as_chunks_mut::<4>();
+            let (right, _) = right.as_chunks_mut::<4>();
+            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                left[i] = frame[0].to_le_bytes();
+                right[i] = frame[1].to_le_bytes();
+            }
+        } else {
+            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+                *dst = sample.to_le_bytes();
+            }
         }
-    } else {
-        out.copy_from_slice(kept);
     }
     result.frames = frames as u32;
-    result.output_length = (frames * channels * 4) as u32;
+    result.output_length = bytes as u32;
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
@@ -541,5 +538,141 @@ mod tests {
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn decodes_into_unaligned_output_interleaved_and_deinterleaved() {
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| {
+                let phase = (i / 2) as f32 * std::f32::consts::TAU / 48_000.0;
+                if i % 2 == 0 {
+                    (phase * 440.0).sin() * 0.5
+                } else {
+                    (phase * 880.0).sin() * 0.25
+                }
+            })
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        for (options, deinterleaved) in [(0u32, false), (DEINTERLEAVED_OUTPUT, true)] {
+            let input = ConnectInput {
+                process: DECODE_OPUS,
+                streams: 4,
+                commands_per_stream: 4,
+                memory: 0x4_0000,
+                frames_per_output: 0,
+                options,
+            };
+            let mut output = ConnectOutput {
+                memory: std::ptr::null_mut(),
+                result_event: std::ptr::null_mut(),
+            };
+            let mut handle = std::ptr::null_mut();
+            assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+            let base = output.memory.cast::<u8>();
+
+            // Invalid channel counts fail cleanly without activating the stream.
+            for bad_channels in [0u32, 3, u32::MAX] {
+                let bad = Activate {
+                    id: id(ACTIVATE, 0),
+                    channels: bad_channels,
+                    init_length: 0,
+                    init: std::ptr::null(),
+                    start_pitch: 1.0,
+                    processing_length: 0,
+                    processing: std::ptr::null_mut(),
+                };
+                assert_eq!(
+                    XApuEnqueueCommand(handle, (&raw const bad).cast(), std::ptr::null_mut()),
+                    S_OK
+                );
+                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+                // SAFETY: written by `XApuDequeueResult`.
+                let err = unsafe { res.assume_init() }.error;
+                assert_eq!(err, E_INVALIDARG, "channels={bad_channels}");
+            }
+
+            // Activate two identical stereo decoders so aligned and unaligned outputs match bit-for-bit.
+            for stream in [0u32, 1] {
+                let activate = Activate {
+                    id: id(ACTIVATE, stream),
+                    channels: 2,
+                    init_length: 0,
+                    init: std::ptr::null(),
+                    start_pitch: 1.0,
+                    processing_length: 0,
+                    processing: std::ptr::null_mut(),
+                };
+                assert_eq!(
+                    XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
+                    S_OK
+                );
+                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+                // SAFETY: written by `XApuDequeueResult`.
+                let err = unsafe { res.assume_init() }.error;
+                assert_eq!(err, S_OK);
+            }
+
+            // SAFETY: inside the connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+            let aligned_out = base.wrapping_add(0x10000);
+            let unaligned_out = base.wrapping_add(0x20001); // 1 mod 4: misaligned for f32
+
+            for (stream, out_ptr, frame_count) in [
+                (0u32, aligned_out, 960u32),
+                (1u32, unaligned_out, 960u32),
+                (1u32, base.wrapping_add(0x30003), 0u32), // zero frames at misaligned ptr
+            ] {
+                let proc_cmd = Process {
+                    id: id(PROCESS, stream),
+                    pitch_ramp: 0.0,
+                    target_pitch: 1.0,
+                    first_frame: 0,
+                    frame_count,
+                    input_length: n as u32,
+                    input: base,
+                    output_length: 960 * 8,
+                    output: out_ptr,
+                };
+                assert_eq!(
+                    XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
+                    S_OK
+                );
+                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+                // SAFETY: written by `XApuDequeueResult`.
+                let decoded = unsafe { res.assume_init() };
+                let (err, frames, len) = (decoded.error, decoded.frames, decoded.output_length);
+                assert_eq!((err, frames, len), (S_OK, frame_count, frame_count * 8));
+            }
+
+            // SAFETY: both output regions are inside connection memory and hold 960 * 8 bytes.
+            let (aligned_bytes, unaligned_bytes) = unsafe {
+                (
+                    std::slice::from_raw_parts(aligned_out, 960 * 8),
+                    std::slice::from_raw_parts(unaligned_out, 960 * 8),
+                )
+            };
+            assert_eq!(
+                unaligned_bytes, aligned_bytes,
+                "unaligned output must match aligned output (deinterleaved={deinterleaved})"
+            );
+            let samples: Vec<f32> = unaligned_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let energy: f32 = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+            assert!(
+                energy > 0.01,
+                "expected decoded tone (deinterleaved={deinterleaved}), energy={energy}"
+            );
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
     }
 }

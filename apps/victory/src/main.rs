@@ -7,10 +7,7 @@ mod census;
 mod inspect;
 mod run;
 mod shader;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod title_patch;
 mod translate;
-mod warm;
 
 use std::path::PathBuf;
 
@@ -78,46 +75,35 @@ enum Command {
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader
-        /// (translated for this host's wave sizes unless --host-lanes says).
+        /// Also create a host D3D12 pipeline for each emitted shader.
         #[arg(long)]
         pipelines: bool,
-        /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
-        /// NVIDIA, 32-64 for AMD RDNA): shaders that need another wave size
-        /// are listed as failures. Default: any wave size.
-        #[arg(long, value_name = "MIN-MAX", value_parser = parse_lanes)]
-        host_lanes: Option<(u32, u32)>,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Write translated shaders to the on-disk shader cache.
+        /// Warm the run's shader cache: a file of shader hashes (the 16
+        /// hex digits a run's log names a shader by, anywhere in a line);
+        /// the containers with those hashes are translated into the
+        /// cache and nothing else is done.
         #[arg(long)]
-        cache: bool,
-        /// Override shader cache directory (defaults to configured shaders cache dir).
-        #[arg(long)]
-        cache_dir: Option<PathBuf>,
-        /// Disable native 16-bit shader ops when populating the offline cache.
-        #[arg(long)]
-        no_native16: bool,
-        /// Use 1,000,000 view slots (PORTABLE_VIEWS) instead of VIEW_SLOTS when caching offline.
-        #[arg(long)]
-        portable_views: bool,
+        warm: Option<PathBuf>,
     },
-    /// Compile host D3D12 pipelines ahead of time from saved usage recipes.
-    Warm {
+    /// Translate every shader found (as `translate` finds them) into the
+    /// shader cache, so that no run has to: a few minutes, once per version
+    /// of the translator. Translations an earlier build of the same version
+    /// cached are made again, and those that came out different counted.
+    Shaders {
         paths: Vec<PathBuf>,
-        /// Warm only pipelines recorded in used-pipelines.bin by an earlier run.
+        /// Worker threads (default: every logical core).
         #[arg(long)]
-        used: bool,
-        /// Override shader cache directory (defaults to configured shaders cache dir).
+        jobs: Option<usize>,
+        /// Also write every shader that does not translate to this file,
+        /// one line each: hash, where it was found, why.
         #[arg(long)]
-        shader_cache_dir: Option<PathBuf>,
-        /// Override pipeline cache directory (defaults to configured pipelines cache dir).
-        #[arg(long)]
-        pipeline_cache_dir: Option<PathBuf>,
+        list: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -186,62 +172,33 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-            host_lanes,
-            cache,
-            cache_dir,
-            no_native16,
-            portable_views,
-        } => translate::run(
-            paths,
-            validate,
-            pipelines,
-            list,
-            jobs,
-            host_lanes,
-            cache,
-            cache_dir,
-            no_native16,
-            portable_views,
-        ),
-        Command::Warm {
-            paths,
-            used,
-            shader_cache_dir,
-            pipeline_cache_dir,
-        } => warm::run(paths, used, shader_cache_dir, pipeline_cache_dir),
+            warm,
+        } => {
+            // As vkback's host (the run's PE side translates with these too).
+            victory_shader::emit::set_vkback_host();
+            if let Some(file) = warm {
+                return translate::warm(paths, &file, jobs);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
             console,
-            title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
+            title_args,
+        } => {
+            victory_hle::runtime::set_title_args(title_args);
+            run::run(&exe, unimplemented, strict, execute, console)
+        }
         Command::Config => show_config(),
     }
 }
 
-/// `MIN-MAX` lanes per wave, or one size `N`.
-fn parse_lanes(s: &str) -> Result<(u32, u32), String> {
-    let (a, b) = s.split_once('-').unwrap_or((s, s));
-    let n = |x: &str| {
-        x.trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|n| n.is_power_of_two() && (4..=128).contains(n))
-            .ok_or_else(|| format!("{x:?} is not a wave size (4 to 128, a power of two)"))
-    };
-    let (a, b) = (n(a)?, n(b)?);
-    if a > b {
-        return Err(format!("{a} is more than {b}"));
-    }
-    Ok((a, b))
-}
-
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    victory_hle::modules::gameinput::configure(&cfg.controls).map_err(anyhow::Error::msg)?;
-    println!("controls    : valid ([controls] + built-in defaults)");
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),

@@ -1,117 +1,184 @@
-# Boxon
+# VKtory
 
-> **Clean-room Xbox Series X|S compatibility layer & RDNA2-to-DXIL translation runtime for Linux under Proton (`vkd3d-proton` + Mesa RADV).**
+VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
+instead of a Direct3D 12 translation layer. The name is VIctory + Vulkan: it is a fork of
+[VIctory](https://github.com/Marvisak/VIctory) (see [CREDITS.md](CREDITS.md)).
 
-Boxon implements console OS shims, D3D12.X GPU memory & command translation, and RDNA2→DXIL shader compilation so compatible Xbox Series X|S binaries can run on desktop Linux AMD GPUs without modifying game files.
+This is a port of the title's platform layer, not an emulator. The title's own x64 code runs
+natively. VKtory supplies what the console would: a loader, high-level implementations of the
+console's system libraries, and a renderer that executes the title's GPU work on a PC GPU.
 
-> **No game assets, keys, executables, or downloads are included.** Supply your own legally obtained title files. Boxon is an independent open-source project and is not affiliated with or endorsed by any console manufacturer or game publisher.
+**Nothing from the title is included.** You need your own, legally obtained copy of the title. The
+repository holds no game files, shaders, captures, saves or data tables (see
+[docs/asset-policy.md](docs/asset-policy.md)).
 
----
+## ⚠️ Expectations: read this first
 
-<!-- BOXON:BENCH:START -->
-<!-- boxon_best_fps=38.1 best_label=L284 -->
-## Status at a Glance (`2026-11-29`)
+**VKtory is a work in progress for developers. It is not ready to play.**
 
-**Reference rig:** CachyOS Linux (`7.3.4`) · Custom Wine + `vkd3d-proton` + Mesa RADV · AMD Radeon RX 6800 16 GB (RDNA2) · Ryzen 9 5900X · 62 GiB RAM · Series X profile
+- **Not 30 fps yet.** The title targets 30 fps. On the reference system (RX 9070 XT) the reference scenes run at
+  roughly 22-23 fps, with long stalls and hitches while the world streams in. See
+  [docs/ROADMAP.md](docs/ROADMAP.md) for the current numbers.
+- **Not at console parity yet.** Lighting, ray tracing, LOD transitions and other effects still differ from the
+  console in places, some things are missing (e.g. headlights cast no light), and there are known visual bugs.
+  The list of known issues is in the roadmap.
+- **No builds are published.** There are no releases, binaries or installers, and there won't be until it is
+  ready. You build it yourself, and you need your own copy of the title.
+- **Expect crashes, black screens and breaking changes.** Interfaces, formats and scripts change without notice.
+- **Only one target system** (Linux + AMD RDNA4 with RADV, see [Target system](#target-system)). Other hardware
+  may not work at all.
 
-| Metric | Current Verified Result (RX 6800 on Linux) |
-|--------|--------------------------------------------|
-| **Boot & menus** | **60 fps** settled |
-| **In-world peak** | **38.1 fps** (`26.2 ms/f`) outdoors on **L284** (`0` GPUVM faults) — **5.69×** over `6.7 fps` release baseline |
-| **Next milestone** | **40.0 fps** (`25.0 ms/f`) · Playable target **30.0 fps** (`33.3 ms/f`) |
-| **Indoors peak** | Up to **22.9 fps** (`43.6 ms/frame`) |
-| **Cutscenes** | Up to **14.6 fps** |
-| **Stability** | **0** `0x887A0005` GPUVM / page faults across verified runs |
-| **Memory footprint** | `~5.6 GiB` commit (`~10.9 GiB` title private, `~19.9 GiB` mapped) |
+If you want to help get it there, start with [CONTRIBUTING](#contributing) and
+[PHILOSOPHY.md](PHILOSOPHY.md). If you want to play the game, this is not for you yet.
 
-### Recent World Loops
+## How it works
 
-| Loop | Peak FPS | Frame Time | CPU Prep | Proton / Sync | GPU (RADV) | Faults |
-|------|----------|------------|----------|---------------|------------|--------|
-| **L291** | **29.6 fps** | `33.8 ms` | `25.1 ms` | `6.0 ms` | `0.0 ms` | `0` |
-| **L290** | **36.4 fps** | `27.5 ms` | `20.7 ms` | `5.1 ms` | `0.0 ms` | `0` |
-| **L289** | **37.9 fps** | `26.4 ms` | `21.0 ms` | `3.6 ms` | `0.0 ms` | `0` |
-| **L287** | **37.5 fps** | `26.6 ms` | `18.8 ms` | `5.9 ms` | `0.0 ms` | `0` |
-| **L286** | **28.4 fps** | `35.2 ms` | `23.3 ms` | `9.9 ms` | `0.0 ms` | `0` |
-| **L285** | **31.3 fps** | `32.0 ms` | `21.5 ms` | `8.7 ms` | `0.0 ms` | `0` |
-<!-- BOXON:BENCH:END -->
+| Part | Where | What it does |
+|---|---|---|
+| Loader | `crates/victory-loader`, `crates/victory-pe` | Maps the title's executable and DLLs, resolves imports, patches the few sites that need it |
+| HLE | `crates/victory-hle` | The console system libraries (memory, files, DirectStorage, input, audio, saves, timers, ...) |
+| umem | `greenfield/umem`, `greenfield/wine/umem-*` | Title memory *is* GPU memory, at the console's addresses: the GPU reads title memory where the title wrote it, with no per-frame copies |
+| vkback | `greenfield/vkback`, `greenfield/wine/vkback-unix` | The renderer: records the title's command lists straight into Vulkan, runs on the Unix side of Wine (a unixlib) |
+| Shader translator | `crates/victory-shader` | Console RDNA ISA to DXIL; `dxil-spirv` then makes SPIR-V |
+| Frame tools | `greenfield/frame`, `greenfield/vicrec` | Decoding, replay and statistics for recorded frames |
 
----
+`crates/victory-gpu` and parts of `crates/victory-hle` still carry pieces of the original D3D12
+path. They are being slimmed down (see the roadmap).
 
-## The Boxon Runtime Stack
+## Status (2026-11-30)
 
-| Repository | Role | Highlights |
-|------------|------|------------|
-| [`CaullenOmdahl/Boxon`](https://github.com/CaullenOmdahl/Boxon) | Core HLE, D3D12.X & RDNA2→DXIL translator | Lock-free host memory paths, ReBAR GPU upload heap, relay submit batching, and `VK_LAYER_VICTORY_placed` L0 VRAM placement |
-| [`CaullenOmdahl/boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) | Runtime builder & A/B harness | Reproducible `ntdll.so` / `vkd3d-proton` builds, patch exports, and `flock`-serialized A/B benchmarking |
-| [`CaullenOmdahl/wine-cachyos-boxon-radv`](https://github.com/CaullenOmdahl/wine-cachyos-boxon-radv) (`victory-radv-rx6800`) | Custom Wine (`cachyos-11.0` base) | 128-way 2 MiB `vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `vm_tree_state` rwlock + AVX2 range queries, native `VK_EXT_map_memory_placed` |
-| [`CaullenOmdahl/vkd3d-proton-boxon-radv`](https://github.com/CaullenOmdahl/vkd3d-proton-boxon-radv) (`victory-radv-rx6800`) | Custom `vkd3d-proton` (`3.2.0` base) | `VK_KHR_map_memory2` + `VK_EXT_map_memory_placed` wiring for zero-copy placed heap placement |
+Measured on the reference system: AMD RX 9070 XT (RDNA4, 16 GB), 31 GB RAM, Mesa/RADV 26.3, Linux
+7.x, KWin/Wayland (the title runs through Xwayland), Proton 11.
 
----
+**Works:**
 
-## Key Optimization Milestones
+- The title boots, plays its intro and runs its world. All rendering goes through vkback.
+- The prison cell scene renders with the title's own ray-traced indirect light (its BVH builder and
+  walkers, translated, at the console's wave sizes).
+- The boat scene and its cutscenes render correctly: shore and sea, the boat floats, faces animate,
+  hair and glass look right.
+- Free roam after the boat mission is reachable. Audio plays, autosaves are written and load.
+- Shaders that are not translated yet make the draw wait (a small overlay shows the progress)
+  instead of being dropped. Translations are kept in a shader store across runs.
+- No crash in a 45-minute play session.
 
-| Milestone | Highlight | Measured Outdoors Result | Ref |
-|-----------|-----------|--------------------------|-----|
-| **Relay Stages & CPU Prep** | Loop 226 relay submission stages, `card_awake`, single-submit batching & CPU prep reductions | **16.4 fps** (`0` faults) | `HEAD` |
-| **Wait-Free `ShapeArena` & Sharded Kept Slots** | Segmented wait-free `ShapeArena`, word-hash `ViewHash`/`ShapeKey`, and sharded `KeptPiece` | **7.60 fps** med (`131.2 ms/f`, `OTHER 76.5 ms`, `0` faults) | [`1b9633d`](https://github.com/CaullenOmdahl/Boxon/commit/1b9633d) |
-| **Lock-Free Watch Bitmap & Batch Release** | Lock-free `PUBLISHED` 64 KiB block bitmap + batched `release_dynamic_batch` (`watches -73.3%`) | **7.45 fps** med (`134.4 ms/f`, `0` faults) | [`75d7242`](https://github.com/CaullenOmdahl/Boxon/commit/75d7242) |
-| **Lock Contention Reduction** | Per-pipeline wait `Condvar`, skip `RETIRED` lock when slot keeps same resource | **7.40 fps** med (`-12.2 ms / +8.27%`, `0` faults) | [`a782ba8`](https://github.com/CaullenOmdahl/Boxon/commit/a782ba8) |
-| **Pure `--release` Baseline** | `--release` (`lto=thin`) verified on `proton-patched` | **6.70 fps** (`150.0 ms/f`, `0` faults) | [`2c933d7`](https://github.com/CaullenOmdahl/Boxon/commit/2c933d7) |
-| **WC Copy-Back Bypass & Placed L0 VRAM** | `VICTORY_WC_NO_BACK=1` (`23.5 → 1.7 ms/f`) + `VK_LAYER_VICTORY_placed` + ReBAR `GPU_UPLOAD` | **7.0–7.2 fps** (`0` faults) | [`271eea4`](https://github.com/CaullenOmdahl/Boxon/commit/271eea4), [`8755d8c`](https://github.com/CaullenOmdahl/Boxon/commit/8755d8c) |
-| **Custom Proton Runtime** | `ntdll` `vm_prot_stripes` + lockless `PAGEMAP_SCAN` (`prot lock` `>6×` faster) | **+6–10%** A/B uplift (`copies -33%`, `watches -38%`) | [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) |
+**Performance** (goal: a stable 30 fps, every frame at or under 33.3 ms):
 
-<details>
-<summary>Runtime compatibility fixes &amp; tuning environment flags</summary>
+| Scene | fps | Frame time |
+|---|---|---|
+| Boat scene, world start with cutscenes, every frame counted | 23.1 | mean 43.5 ms, p99 164 ms |
+| Prison cell, steady state | 22-23 | mean 42.7-45.1 ms, p90 58-61 ms |
 
-- **Proton (`vkd3d-proton` + Mesa RADV) fixes:** Page-aligned `vkMapMemory` view offsets, batched `UpdateTileMappings`, null-blob `ID3D12PipelineLibrary`, stack unwind guards (`bcd337e`), `LoaderLock` unwind `Drop` guard (`#3001`), and remap/guard/descriptor fixes eliminating `0x887A0005` GPUVM faults.
-- **Memory & copy-back flags:** `VICTORY_PORT_PLACED=1` + `ENABLE_VICTORY_PLACED=1`, `VICTORY_WC_NO_BACK=1`, `VICTORY_GPU_UPLOAD` (default on), `VICTORY_COPY_BACK_BESIDE` (default on), `VICTORY_INDIRECT_REST=0`, `VICTORY_COLD_SKIP=1`, `VICTORY_CCD=1`, `VICTORY_CARD_FETCH_INFLIGHT=1`, `VICTORY_HEAP_WORKER=1`.
-- **Shader correctness:** `ForceEarlyDepthStencil`, console DXGI formats 189–191, `R9G9B9E5` mapping, directed `f16` rounding, `d16_channels` nearest-even rounding, and 16-bit typed buffer view preservation (`268/268` shader tests passing).
+For comparison, the D3D12 path this started from ran the same world at 62-68 ms a frame. In the
+prison cell both the GPU (~35 ms a frame, mostly ray-tracing and GI compute) and the renderer thread
+(~33 ms of CPU) are over budget. In the boat scene the worst frames come from streaming.
 
-</details>
+**Known issues:**
 
----
+- Frame-time spikes while the world streams in; occasional multi-second stalls.
+- Car headlights cast no light.
+- After 30+ minutes, parts of the static world can turn black (reloading a save fixes it).
+- The player character's voice is silent in phone calls.
+- LOD cross-fades draw both levels.
+- No vsync yet: frame-time variation reaches the screen directly.
+- The first start after a translator change is slow while shaders are translated again.
 
-## Quick Start (Linux + Proton)
+The full list of open work, with what is known and where to start: [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**Requirements:** Linux x86_64, Rust toolchain (`rust-toolchain.toml`), `cargo-xwin`, a Vulkan 1.3+ GPU with Shader Model 6.6 and mesh shaders (tested on Mesa RADV), and Proton (`vkd3d-proton`).
+## Target system
 
-```bash
-# 1. Install asset-policy commit hook and run host tests (no game files required)
-cargo xtask install-hooks
-cargo test --workspace
+**Linux with an AMD RDNA4 GPU (RX 9070 XT) on RADV is the target.** Every design decision and every
+optimisation is made for this exact system, and that will not change.
 
-# 2. Cross-compile the Windows MSVC binary from Linux
-cargo xwin build --release --target x86_64-pc-windows-msvc -p victory
-# Or with diagnostics telemetry:
-cargo xwin build --profile diag --target x86_64-pc-windows-msvc -p victory --features diagnostics
+Fixes for NVIDIA or other GPUs, other drivers, or a Windows port are welcome **only if** they do not
+limit how far the code can be optimised for the target system and do not make the code worse or
+messier. Changes that add vendor branches through hot paths, lowest-common-denominator designs,
+abstraction layers for other platforms, or extra maintenance burden on the target path will not be
+merged, however useful they are elsewhere. Work on other platforms happens in your own fork first (see
+[Contributing](#contributing)).
+
+## Building
+
+Requirements:
+
+- Linux on x86-64, Mesa/RADV, a Vulkan 1.3 driver with the extensions vkback asks for (it says
+  which one is missing at start).
+- Rust via rustup; `rust-toolchain.toml` pins the version and the `x86_64-pc-windows-msvc` target.
+- [cargo-xwin](https://github.com/rust-cross/cargo-xwin) for the Windows (PE) side.
+- `glslc` (shaderc) for vkback's helper shaders.
+- git, cmake, ninja and a C++17 compiler for dxil-probe (built once).
+- Proton (Experimental or 10+).
+- Your own copy of the title, and the BCPack format tables (below).
+
+```sh
+cp tools/vktory.example.conf vktory.conf   # then set your paths (vktory.conf is git-ignored)
+tools/build-dxil-probe.sh                  # once: dxil-spirv + dxil-probe into the data dir
+tools/build.sh                             # victory.exe, libvkback_unix.so, translate-dir, rect-gs, vk-store
 ```
 
-Copy `victory.example.toml` to `victory.toml` (git-ignored) and configure external title/cache paths outside the repository. For best performance, build the companion runtime from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) and launch under Proton with:
-- `WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n"`
-- `VKD3D_SHADER_CACHE_PATH` set outside the repository
+Native unit tests of the pure crates:
 
-```bash
-victory.exe run <path/to/title.exe> --execute --console series-x
+```sh
+cargo test -p victory-shader -p victory-formats -p victory-core -p xtask   # xtask: the asset policy
+(cd greenfield && cargo test -p umem -p frame -p vkback --lib)
 ```
 
-**Input:** PC-style keyboard/mouse controls (relative Win32 Raw Input under Wine/Proton), XInput and DualSense / DualSense Edge. One persistent virtual pad works without hardware and merges a connected controller. Configure sensitivity, inversion and per-context bindings in `[controls]` of `victory.toml`. `F2` captures/releases the cursor, `F5` selects foot/vehicle, `F6` cycles foot/vehicle/menu/map. The original keyboard fallback is retained with `enabled = false`; input recording/replay includes mouse-driven pad states. See [docs/input.md](docs/input.md) for bindings, donor provenance and validation limits.
+GPU tests and the translator's on-card tests (wave64, VALU, waterfall) need the GPU; the latter run
+under Proton (see `tools/proton-run.sh` and [docs/tools.md](docs/tools.md)).
 
-See [docs/architecture.md](docs/architecture.md) for crate layout and CLI subcommands (`inspect`, `census`, `translate`, `warm`, `config`).
+**BCPack tables.** The title's DirectStorage textures are BCPack-compressed. The decoder needs the
+format's constant tables (entropy models, rank tables, BC7 control words, dictionaries). They cannot
+be derived and are not ours to ship, so they are not in this repository. Point
+`VICTORY_BCPACK_TABLES` at a tables file you have (the layout is documented at `Tables::parse` in
+`crates/victory-formats/src/bcpack.rs`). Without it, BCPack reads fail loudly.
 
----
+## Running
 
-## Known Limitations
+```sh
+tools/play.sh            # store warm-up, then the title; press-A is automatic until the world shows
+RUN_SECS=300 tools/play.sh
+```
 
-- **RAM/VRAM residency and coherence remain a fundamental open architectural problem** for sustained performance on discrete GPUs. Zero-copy or a renderer change alone does not resolve GPU-hot data locality, CPU access costs, or memory pressure. See [the durable memory-residency problem statement](docs/memory-residency.md) for evidence and the 30+ rendered FPS objective; historical peak FPS is not a sustained heavy-scene result.
-- Ray-traced indirect lighting uses a constant ambient fallback.
-- Tested on AMD Radeon RX 6800 under Linux Proton (`vkd3d-proton` + Mesa RADV); untested on NVIDIA or Intel GPUs.
-- Long-duration multi-hour stability runs have not yet been formally timed.
+Each start gets a run folder under `VKTORY_RUNS` with `log.txt` (PE side) and `vk.log` (vkback). F9
+in the game window marks a moment: a line in `vk.log` and a screenshot in the run folder. Every
+switch (`VKB_*`, `UMEM_*`, `VICTORY_*`) is documented where it is read, and listed in
+`greenfield/tools/policy/toggles.txt`.
 
----
+## Contributing
 
-## Credits & License
+**Don't ask for permission first: fork, build it, and show it working.** Pick an item from
+[docs/ROADMAP.md](docs/ROADMAP.md) or anything else you want to work on, including NVIDIA, Intel or Windows
+support, and do it in your own fork. Once you have something that works and is measured, open a pull request
+and we talk about merging it. Issues are for bugs you can show and findings you measured, not for asking
+whether something would be accepted.
 
-- Built on [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory) (upstream git history preserved).
-- Includes selected fixes referenced from upstream PRs, [DexNom/VIctory](https://github.com/DexNom/VIctory), and [fxceless/victory-fork](https://github.com/fxceless/victory-fork).
-- Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+**Expect slow answers.** This is a one-person project. Issues and pull requests can sit without a reply for
+days; that is not a rejection.
+
+**Keep the game out of issues, pull requests and comments.** No screenshots, videos, game files, shader dumps
+or captures, and no story, characters, places or other game content. Describe problems technically: the scene
+("the boat start", "the prison cell"), what renders wrong, frame times, logs with our own messages. Technical
+identifiers our tools print (shader hashes, pass and shader names) are fine. Posts that break this get edited or
+removed.
+
+What keeps a fork mergeable:
+
+1. Read [docs/AGENTS.md](docs/AGENTS.md). It holds the codebase rules (for people and coding agents
+   alike), each with the incident behind it, and the learnings index in
+   [docs/learnings/](docs/learnings/README.md).
+2. **One topic per pull request.** Two unrelated fixes are two pull requests.
+3. **Performance claims need measurements:** the standard scene, before and after, interleaved runs
+   (A B B A), frame-time statistics from the latency trace (`VKB_LAT`, read with
+   `greenfield/tools/frec/frames.py`), and the machine you measured on. Changes that touch what is
+   drawn need before/after screenshots at fixed points.
+4. **The console is the reference.** A fix names the console behaviour it reproduces. A change whose
+   only evidence is "it looks better" is not a fix.
+5. Never commit anything from the title: no game files, shaders, captures, dumps or saves. `cargo
+   xtask policy` checks the tree.
+
+Issues and pull requests go to the project page: https://github.com/vktory6/VKtory
+
+## License
+
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Copyright notices in individual files stay as
+their authors wrote them; contributors are listed in [CREDITS.md](CREDITS.md).

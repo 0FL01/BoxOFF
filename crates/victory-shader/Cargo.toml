@@ -9,9 +9,9 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-miniz_oxide.workspace = true
-
-[build-dependencies]
+zlib-rs.workspace = true
+# The container id the past-the-title-window samples carry (`emit::container_id`): the first bytes of
+# the shader store's key (vkback shaderstore.rs, BLAKE3 of the container).
 blake3.workspace = true
 
 [features]
@@ -19,6 +19,10 @@ blake3.workspace = true
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
+
+[[bench]]
+name = "guard_runs"
+harness = false
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }

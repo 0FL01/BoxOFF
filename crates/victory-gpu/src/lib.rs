@@ -15,21 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-mod capture;
-#[cfg(windows)]
-mod awake;
-#[cfg(windows)]
-mod backing;
-#[cfg(windows)]
-mod card;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod cold_skip;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod profile;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -38,85 +24,106 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 #[cfg(windows)]
-mod fx;
+mod sections;
 #[cfg(windows)]
-mod heap_worker;
-#[cfg(windows)]
-mod host;
-#[cfg(windows)]
-mod indirect;
+pub mod port_descriptors;
 pub mod list;
-#[cfg(windows)]
-mod marks;
-#[cfg(windows)]
-mod memwait;
-#[cfg(windows)]
-mod memory;
-mod timeline;
-pub mod memstat;
+pub mod unixgate;
 pub mod object;
 pub mod pipeline;
-#[cfg(windows)]
-mod port_cbv;
-#[cfg(windows)]
-pub mod port_placed;
-#[cfg(windows)]
-mod primitive;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod record;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod vklive;
+/// DirectStorage requests and bytes since the last title present (victory-hle dstorage
+/// `enqueue_request`), for the frame flight recorder (vklive.rs `frame_note`, vkback frec.rs).
+pub static FRAME_IO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Heap-sync microseconds since the last title present (`descriptor::sync_heaps`, all threads), the same.
+pub(crate) static FRAME_SYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+mod maporder;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod deserialize;
+
+/// victory-hle (its input poll thread): hotkey `vk` (a Windows virtual-key code, F1-F12) went down; vkback
+/// maps it to an action (greenfield/vkback hotkey.rs). Nothing without vkback live.
+pub fn hotkey(vk: u8) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    vklive::hotkey(vk);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = vk;
+}
+
+/// victory-hle: the title made its top-level window `hwnd`; vkback presents into it.
+pub fn title_window_made(hwnd: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    vklive::title_window_made(hwnd);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = hwnd;
+}
 pub mod query;
 pub mod queue;
-#[cfg(windows)]
-mod rects;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
-mod sampler;
+mod safecopy;
+#[cfg(windows)]
+mod spread;
+#[cfg(windows)]
+mod cores;
+#[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
-mod shadow;
 pub mod signature;
+mod switch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ab;
+pub mod timeline;
 #[cfg(windows)]
-mod ambient;
+pub mod titlewrite;
 #[cfg(windows)]
-mod compose;
-#[cfg(windows)]
-mod twin;
-#[cfg(windows)]
-mod texpool;
-#[cfg(windows)]
-mod texture;
-#[cfg(windows)]
-mod texback;
+mod upload;
+mod upload_wait;
 #[cfg(windows)]
 mod watch;
-#[cfg(windows)]
-mod wc;
 
 #[cfg(windows)]
-pub use backing::{
-    PHYSICAL_PAGE_BYTES, PhysicalMappingClass, PhysicalPageAccess, PhysicalPageAlias,
-    PhysicalPageAliasSnapshot, PhysicalPageBacking, PhysicalPageCapture, PhysicalPageIdentity,
-    PhysicalPageInspection, capture_physical_page, set_physical_page_alias_provider,
-    set_physical_page_capture, set_physical_page_inspector, snapshot_physical_page_aliases,
-};
-#[cfg(windows)]
-pub use host::on_failure;
-/// Frames the title has begun (its frame waits that ended), for logs.
-pub fn frames_begun() -> u64 {
-    frame::current()
+pub use upload::gpu_memory_by as upload_gpu_memory_by;
+
+/// What a caught panic carried, as text (for the log of a helper thread
+/// that catches one).
+pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "(no message)".to_owned()
+    }
 }
-pub use memstat::report as memory_report;
+
+/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+/// off while the title runs (`ab`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switched(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
+
+/// victory-hle (xmem's page remaps): `n` more of counter `which` on the vkback stats line
+/// (0 page ops asked, 1 of them the page already there and skipped, 2 CopyPageMappings calls,
+/// 3 their pages, 4 of those pages kind 1, one pool page shown at many addresses).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn count_page_ops(which: usize, n: u64) {
+    if let Some(c) = vklive::PAGE_OPS.get(which) {
+        c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(windows)]
-pub use pipeline::warm_used;
-pub use pipeline::{WarmStats, needed_shader_hashes};
-#[cfg(windows)]
-pub use texture::{PageGenOracle, set_page_gen_oracle};
-#[cfg(windows)]
-pub use watch::physical_page_written as title_physical_page_written;
+pub use sections::{title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    PageWriter, ask_once_wrote, release_title_allocation, title_memory_committed,
-    title_memory_recycled, title_memory_remapped, title_memory_view, title_memory_view_gone,
-    title_memory_written, use_page_writer, writing as kernel_will_write,
+    kernel_writing, lock_waits, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_gpu_only_mapped, title_placeholder_reserved, title_umem_mapped,
+    writing as kernel_will_write,
 };
-#[cfg(windows)]
-pub use wc::{title_memory_protection, title_memory_reserved};

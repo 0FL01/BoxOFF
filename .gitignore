@@ -9,14 +9,11 @@
 
 # Build output
 /target/
-/.artifacts/
 /tests/fixtures/*/target/
-.artifacts
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
-.env
-.env.*
+/vktory.conf
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -34,7 +31,6 @@
 *.dll
 *.pdb
 *.lib
-tools/vk-layer-placed/libVkLayer_victory_placed.so
 *.sys
 *.obj
 *.exp
@@ -50,8 +46,6 @@ tools/vk-layer-placed/libVkLayer_victory_placed.so
 
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
-# The one exception (docs/asset-policy.md): the BCPack format's constant tables.
-!/crates/victory-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf

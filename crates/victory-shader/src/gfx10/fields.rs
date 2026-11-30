@@ -11,7 +11,9 @@ use super::{Encoding, Instruction};
 pub enum Operand {
     /// Scalar registers by operand code: 0-105 `s0`-`s105`, 106/107
     /// `vcc_lo`/`vcc_hi`, 108-123 `ttmp0`-`ttmp15`, 124 `m0`, 125 `null`,
-    /// 126/127 `exec_lo`/`exec_hi`.
+    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives no code above 127; the
+    /// IR names scalars parked in VGPR lanes by the codes from 128 up
+    /// (`crate::ir::PARKED`).
     Scalar {
         code: u8,
         dwords: u8,
@@ -233,19 +235,32 @@ impl Instruction {
             }
             Encoding::Sopp => Fields::Sopp { imm: w0 as u16 },
             Encoding::Smem => {
-                let data = match name {
-                    "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => None,
-                    n if n.starts_with("s_dcache_discard") => None,
-                    "s_memtime" | "s_memrealtime" => Some(2),
-                    _ => Some(data_dwords(name)),
+                let sdata = (w0 >> 6 & 0x7F) as u8;
+                // s_atc_probe*: SDATA is a 7-bit immediate, not an SGPR. The
+                // buffer form's resource is 4 dwords. GLC and DLC are not operands.
+                let probe = matches!(name, "s_atc_probe" | "s_atc_probe_buffer");
+                let data = if probe {
+                    Some(Operand::Literal(u32::from(sdata)))
+                } else {
+                    match name {
+                        "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => None,
+                        n if n.starts_with("s_dcache_discard") => None,
+                        "s_memtime" | "s_memrealtime" => Some(scalar(sdata, 2)),
+                        _ => Some(scalar(sdata, data_dwords(name))),
+                    }
                 };
-                let base = 2 + 2 * u8::from(name.starts_with("s_buffer_"));
+                let base =
+                    2 + 2 * u8::from(name.starts_with("s_buffer_") || name == "s_atc_probe_buffer");
                 Fields::Smem {
-                    data: data.map(|d| scalar((w0 >> 6 & 0x7F) as u8, d)),
+                    data,
                     base: scalar(((w0 & 0x3F) << 1) as u8, base),
                     offset: (w1 << 11) as i32 >> 11,
                     soffset: scalar((w1 >> 25) as u8, 1),
-                    cache: cache(bit(w0, 16), false, bit(w0, 14)),
+                    cache: if probe {
+                        Cache::default()
+                    } else {
+                        cache(bit(w0, 16), false, bit(w0, 14))
+                    },
                 }
             }
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
@@ -298,9 +313,7 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor")
-                    || name == "ds_wrap_rtn_b32"
-                {
+                } else if pair || name.contains("cmpst") || name.contains("mskor") {
                     2
                 } else {
                     1
@@ -387,9 +400,6 @@ impl Instruction {
                 let glc = bit(w0, 16);
                 let n = data_dwords(name);
                 let (load, atomic) = (name.contains("_load_"), name.contains("_atomic_"));
-                // Scratch with `saddr` 0x7F (EXEC_HI) has neither address
-                // register, only the offset (LLVM's GFX10 "ST" mode).
-                let st = self.encoding == Encoding::Scratch && saddr == 0x7F;
                 let addr = match self.encoding {
                     Encoding::Flat => Some(vector(w1 & 0xFF, 2)),
                     Encoding::Global => Some(vector(w1 & 0xFF, 1 + u8::from(saddr == NULL))),
@@ -405,9 +415,11 @@ impl Instruction {
                     dst: (load || atomic && glc).then(|| vector(w1 >> 24, ret)),
                     addr,
                     data: (!load).then(|| vector(w1 >> 8 & 0xFF, n)),
-                    saddr: (self.encoding != Encoding::Flat && !st)
+                    saddr: (self.encoding != Encoding::Flat)
                         .then(|| scalar(saddr, 1 + u8::from(self.encoding == Encoding::Global))),
                     offset: match self.encoding {
+                        // GFX10 FLAT offsets are 11-bit and unsigned: the
+                        // hardware ignores bit 11.
                         Encoding::Flat => (w0 & 0x7FF) as i16,
                         _ => ((w0 << 4) as i16) >> 4,
                     },
@@ -444,6 +456,7 @@ impl Instruction {
             Encoding::Vop3 => self.opcode < 0x100,
             _ => false,
         };
+        let vop3b = VOP3B.contains(&name);
         let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
         let mut v = Valu::default();
         match self.encoding {
@@ -468,7 +481,7 @@ impl Instruction {
                         v.neg = (ext >> 20 & 1 | ext >> 27 & 2) as u8;
                         v.abs = (ext >> 21 & 1 | ext >> 28 & 2) as u8;
                         if compare {
-                            if ext >> 15 & 1 == 1 {
+                            if ext >> 15 & 1 == 1 && !name.starts_with("v_cmpx") {
                                 v.dst = Some(scalar((ext >> 8 & 0x7F) as u8, lanes));
                             }
                             v.sdwa = Some(Sdwa {
@@ -583,7 +596,7 @@ impl Instruction {
                     v.opsel_hi = (w1 >> 27 & 3 | w0 >> 12 & 4) as u8;
                 } else {
                     v.omod = (w1 >> 27 & 3) as u8;
-                    if VOP3B.contains(&name) {
+                    if vop3b {
                         v.carry = Some(scalar((w0 >> 8 & 0x7F) as u8, lanes));
                     } else {
                         v.abs = (w0 >> 8 & 7) as u8;
@@ -591,11 +604,14 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if name.starts_with("v_cmpx") {
-                    // CMPX ignores VDST and writes EXEC only.
-                    scalar(EXEC, lanes)
-                } else if compare {
-                    scalar(vdst as u8, lanes)
+                v.dst = Some(if compare {
+                    // GFX10+ v_cmpx_* in VOP3 writes EXEC and ignores w0[7:0].
+                    let code = if name.starts_with("v_cmpx") {
+                        EXEC
+                    } else {
+                        vdst as u8
+                    };
+                    scalar(code, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
                 });
@@ -732,6 +748,7 @@ fn salu_dwords(name: &str) -> (u8, u8, u8) {
 
 /// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
 fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
+    let parts: Vec<&str> = name.split('_').collect();
     match name {
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
         "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
@@ -741,20 +758,12 @@ fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
         "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
         "v_mqsad_u32_u8" => (4, [2, 1, 4]),
         "v_frexp_exp_i32_f64" => (1, [2; 3]),
+        _ if parts.len() == 4 && parts[1] == "cvt" => {
+            (type_dwords(parts[2]), [type_dwords(parts[3]); 3])
+        }
         _ => {
-            let mut parts = name.split('_');
-            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) = (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-            ) {
-                (type_dwords(dst), [type_dwords(src); 3])
-            } else {
-                let n = type_dwords(name.rsplit('_').next().unwrap_or(""));
-                (n, [n; 3])
-            }
+            let n = type_dwords(parts.last().copied().unwrap_or(""));
+            (n, [n; 3])
         }
     }
 }
@@ -819,72 +828,9 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    // GFX10.3 sizes derivatives by the opcode (`_g16`: two per dword, each
-    // direction its own) and coordinates and levels by a16, apart (LLVM
-    // `SITargetLowering::lowerImage` where `hasG16`; its MC test
-    // gfx10_asm_mimg.s has `image_sample_d ... 2D a16` with five address
-    // dwords: four derivatives and the packed coordinates).
-    let derivs = if name.ends_with("_g16") {
-        2 * derivs.div_ceil(2)
+    if a16 {
+        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
-        2 * derivs
-    };
-    let packed = if a16 { packed.div_ceil(2) } else { packed };
-    whole + derivs + packed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gfx10::opcodes;
-
-    fn reference_valu_dwords(name: &str) -> (u8, [u8; 3]) {
-        let parts: Vec<&str> = name.split('_').collect();
-        match name {
-            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
-            "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
-                (2, [2, 1, 2])
-            }
-            "v_mad_u64_u32" | "v_mad_i64_i32" => (2, [1, 1, 2]),
-            "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
-            "v_mqsad_u32_u8" => (4, [2, 1, 4]),
-            "v_frexp_exp_i32_f64" => (1, [2; 3]),
-            _ if parts.len() == 4 && parts[1] == "cvt" => {
-                (type_dwords(parts[2]), [type_dwords(parts[3]); 3])
-            }
-            _ => {
-                let n = type_dwords(parts.last().copied().unwrap_or(""));
-                (n, [n; 3])
-            }
-        }
-    }
-
-    #[test]
-    fn valu_dwords_matches_split_reference_for_all_valu_opcodes() {
-        let tables: &[&[(u16, &str)]] = &[
-            opcodes::VOP1,
-            opcodes::VOP2,
-            opcodes::VOPC,
-            opcodes::VOP3,
-            opcodes::VOP3P,
-        ];
-        for table in tables {
-            for &(_, name) in *table {
-                assert_eq!(valu_dwords(name), reference_valu_dwords(name), "{name}");
-            }
-        }
-        for extra in [
-            "",
-            "v_nop",
-            "v_cvt_f64_f32",
-            "v_cvt_f32_f64",
-            "v_cvt_f64_i32",
-            "v_cvt_u32_f64",
-            "v_cvt_pk_u16_u32",
-            "v_cvt_f64_f32_extra",
-            "x_cvt_f64",
-        ] {
-            assert_eq!(valu_dwords(extra), reference_valu_dwords(extra), "{extra}");
-        }
+        whole + 2 * derivs + packed
     }
 }

@@ -74,6 +74,16 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Run at process exit before the other threads are ended ([`before_threads_end`]).
+static BEFORE_END: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `f` runs at process exit (the CRT's `exit`) before the other threads are ended: victory-hle
+/// closes the gate to the unix library there (`victory_gpu::unixgate`), so no thread is ended
+/// inside it. Set once; later calls are ignored.
+pub fn before_threads_end(f: fn()) {
+    let _ = BEFORE_END.set(f);
+}
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
@@ -127,6 +137,9 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
+    if let Some(f) = BEFORE_END.get() {
+        f();
+    }
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument

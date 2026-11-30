@@ -7,7 +7,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_char, c_void};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -52,9 +52,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes `out` of `size` characters.
-    let buf = unsafe { title_buffer(out, size) };
-    copy_truncated(&wide, buf)
+    copy_truncated(&wide, title_buffer(out, size))
 }
 
 /// See [`GetModuleFileNameW`].
@@ -62,20 +60,18 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes `out` of `size` bytes.
-    let buf = unsafe { title_buffer(out, size) };
-    copy_truncated(path.as_bytes(), buf)
+    copy_truncated(path.as_bytes(), title_buffer(out, size))
 }
 
-/// Title output slice of `size` elements, returning an empty slice when `out` is
-/// null or `size == 0` so `from_raw_parts_mut` never sees a null pointer.
-unsafe fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
-    if out.is_null() || size == 0 {
-        &mut []
-    } else {
-        // SAFETY: caller guarantees `out` points to `size` writable `T`s.
-        unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
+/// The title's buffer of `size` elements; none for a null pointer (a slice
+/// may not start at null, even an empty one, so `(NULL, 0)` would be
+/// undefined behaviour).
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() {
+        return &mut [];
     }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -89,7 +85,7 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size; otherwise clear `ERROR_SUCCESS`.
+/// the buffer size.
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -102,11 +98,9 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
-    host::set_last_error(ERROR_SUCCESS);
     n as u32
 }
 
-const ERROR_SUCCESS: u32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// Console-only DLLs we implement load as a pseudo handle (titles load
@@ -186,10 +180,6 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
-static HOST_MODULE_NAMES: std::sync::LazyLock<
-    std::sync::RwLock<std::collections::HashMap<usize, Option<Box<str>>>>,
-> = std::sync::LazyLock::new(Default::default);
-
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
@@ -197,40 +187,16 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if module.is_null() || runtime::image_path(module as usize).is_some() {
         return None;
     }
-    let ordinal_buf;
-    let symbol: &str = if (name as usize) < 0x1_0000 {
-        ordinal_buf = format!("#{}", name as usize);
-        &ordinal_buf
+    let symbol = if (name as usize) < 0x1_0000 {
+        format!("#{}", name as usize)
     } else {
-        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
-        unsafe { CStr::from_ptr(name.cast()) }.to_str().ok()?
+        narrow(name)
     };
-    let key = module as usize;
-    if let Some(cached) = HOST_MODULE_NAMES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-    {
-        let file = cached.as_deref()?;
-        return crate::registry::lookup(file, symbol).map(|address| address as *mut c_void);
-    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
-    let entry: Option<Box<str>> = if len == 0 {
-        None
-    } else {
-        let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-        path.rsplit('\\').next().map(Box::from)
-    };
-    let addr = entry
-        .as_deref()
-        .and_then(|file| crate::registry::lookup(file, symbol))
-        .map(|address| address as *mut c_void);
-    HOST_MODULE_NAMES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, entry);
-    addr
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let file = path.rsplit('\\').next()?;
+    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -241,10 +207,6 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
     {
         return 1;
     }
-    HOST_MODULE_NAMES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(module as usize));
     host::free_library(module)
 }
 
@@ -309,7 +271,7 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+    let r = match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
             type Filter = extern "system" fn(*const c_void) -> i32;
@@ -317,32 +279,21 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
         }
+    };
+    // Anything but EXCEPTION_CONTINUE_EXECUTION ends the process (no handler is left).
+    if r != -1 {
+        victory_gpu::unixgate::close();
     }
+    r
 }
 
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        victory_gpu::unixgate::close();
     }
     host::terminate_process(process, code)
-}
-
-/// Forwards `VirtualFree` and notifies GPU tracking before title memory is
-/// freed or decommitted so stale in-place heaps or placed textures cannot fault.
-pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-    host::virtual_free(address, size, free_type)
-}
-
-/// Forwards `VirtualProtect` and notifies GPU tracking before title memory loses
-/// read/write accessibility.
-pub extern "system" fn VirtualProtect(
-    address: *const c_void,
-    size: usize,
-    new_protect: u32,
-    old_protect: *mut u32,
-) -> i32 {
-    host::virtual_protect(address, size, new_protect, old_protect)
 }
 
 /// The pseudo handle of one of our modules: its address, never a real image.
@@ -380,7 +331,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default_allows(&file);
+    let host_dll = HostPolicy::default().allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -402,15 +353,92 @@ fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    if refused.contains(&file) {
-        return;
+    if !refused.contains(&file) {
+        tracing::warn!(dll = file, "a host DLL outside the host policy: refused");
+        refused.push(file);
     }
-    refused.push(file.clone());
-    drop(refused);
-    tracing::warn!(dll = file, from = %host::callers(), "a host DLL outside the host policy: refused");
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+/// The title's argument list: the program, then what was given after `--`.
+/// The host's own would be ours (`victory run <exe> ...`), and the title
+/// looks at fixed places in it (`-skipToIIS` only as the first argument).
+struct TitleArgv {
+    count: std::cell::UnsafeCell<i32>,
+    list: std::cell::UnsafeCell<*mut *mut c_char>,
+}
+
+// SAFETY: never written here after it was made; the title's C runtime start
+// reads it once, on one thread.
+unsafe impl Send for TitleArgv {}
+// SAFETY: as above.
+unsafe impl Sync for TitleArgv {}
+
+/// Kept for the whole run: the title holds on to the pointers.
+fn title_argv(program: &str, args: &[String]) -> TitleArgv {
+    let list: Vec<*mut c_char> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .map(std::ffi::CString::into_raw)
+        .collect();
+    let count = list.len() as i32;
+    // `argv[argc]` is null.
+    let list: Box<[*mut c_char]> = list.into_iter().chain(Some(std::ptr::null_mut())).collect();
+    TitleArgv {
+        count: count.into(),
+        list: Box::leak(list).as_mut_ptr().into(),
+    }
+}
+
+fn argv() -> &'static TitleArgv {
+    static ARGV: std::sync::OnceLock<TitleArgv> = std::sync::OnceLock::new();
+    ARGV.get_or_init(|| {
+        // The program's name stays what the host says (as it was before).
+        let program = std::env::args_os().next().unwrap_or_default();
+        let args = runtime::title_args();
+        tracing::info!(?args, "the title's arguments");
+        title_argv(&program.to_string_lossy(), args)
+    })
+}
+
+/// See [`TitleArgv`].
+pub extern "C" fn __p___argc() -> *mut i32 {
+    argv().count.get()
+}
+
+/// See [`TitleArgv`].
+pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
+    argv().list.get()
+}
+
+/// The title's thread priorities, but for the lowest two, which become
+/// "below normal". Six of the title's threads run at "idle", the streaming
+/// pager's among them; on the console they have what the rest of the title
+/// leaves of its cores. A PC's processors are also wanted by other programs
+/// and by our own workers (sixteen when pipelines are made): with every
+/// one of them busy such a thread ran once in four seconds or so, when the
+/// host's scheduler took pity, and the loading that waits for it with it
+/// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
+/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
+fn title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        other => other,
+    }
+}
+
+/// [`title_priority`].
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set { priority } else { title_priority(priority) };
+    // SAFETY: the title passes a thread handle.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -419,13 +447,14 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
-            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
+            hle_export!(__p___argc),
+            hle_export!(__p___argv),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
@@ -445,8 +474,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
-            hle_export!(VirtualFree),
-            hle_export!(VirtualProtect),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -542,6 +570,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
+        victory_gpu::unixgate::close();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }
@@ -549,58 +578,6 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
-    }
-
-    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-        use windows_sys::Win32::System::Memory::{
-            MEM_DECOMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
-        };
-        if let Some(done) = crate::modules::xmem::try_virtual_slab_free(address, size, free_type) {
-            return done;
-        }
-        let addr = address as usize;
-        if addr != 0 && (addr >> 40) == 0 && (free_type & (MEM_DECOMMIT | MEM_RELEASE)) != 0 {
-            let mut span = size;
-            if span == 0 {
-                // SAFETY: querying our own virtual address space into a local struct.
-                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                // SAFETY: valid local buffer.
-                if unsafe { VirtualQuery(address, &mut info, size_of_val(&info)) }
-                    == size_of_val(&info)
-                {
-                    span = info.RegionSize;
-                }
-            }
-            if span != 0 {
-                victory_gpu::title_memory_remapped(addr, span);
-            }
-        }
-        // SAFETY: see above.
-        unsafe { VirtualFree(address, size, free_type) }
-    }
-
-    pub(super) fn virtual_protect(
-        address: *const c_void,
-        size: usize,
-        new_protect: u32,
-        old_protect: *mut u32,
-    ) -> i32 {
-        use windows_sys::Win32::System::Memory::{
-            PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect,
-        };
-        let addr = address as usize;
-        if (new_protect & 0xff) != PAGE_READWRITE || (new_protect & PAGE_GUARD) != 0 {
-            crate::modules::xmem::note_slab_protect(addr, size);
-        }
-        if addr != 0
-            && size != 0
-            && (addr >> 40) == 0
-            && ((new_protect & 0xff) == PAGE_NOACCESS || (new_protect & PAGE_GUARD) != 0)
-        {
-            victory_gpu::title_memory_remapped(addr, size);
-        }
-        // SAFETY: see above.
-        unsafe { VirtualProtect(address, size, new_protect, old_protect) }
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
@@ -698,19 +675,6 @@ mod host {
         std::process::exit(code as i32)
     }
 
-    pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
-        0
-    }
-
-    pub(super) fn virtual_protect(
-        _: *const c_void,
-        _: usize,
-        _: u32,
-        _: *mut u32,
-    ) -> i32 {
-        0
-    }
-
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
@@ -725,6 +689,24 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's idle and lowest threads run below normal; the others as
+    /// it sets them.
+    #[test]
+    fn no_title_thread_waits_for_idle_processors() {
+        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
+        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread.
+            let thread = unsafe { GetCurrentThread() };
+            assert_eq!(SetThreadPriority(thread, -15), 1);
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn title_images_report_their_original_path() {
@@ -743,6 +725,29 @@ mod tests {
         let mut small = [0u8; 4];
         assert_eq!(GetModuleFileNameA(module, small.as_mut_ptr(), 4), 4);
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
+    }
+
+    /// The title's arguments come right after the program, and the list ends
+    /// in a null pointer; without any there is only the program.
+    #[test]
+    fn the_title_gets_its_own_arguments() {
+        let read = |made: &TitleArgv| {
+            // SAFETY: made above, kept for the whole run.
+            unsafe {
+                let (count, list) = (*made.count.get() as usize, *made.list.get());
+                assert!((*list.add(count)).is_null());
+                (0..count)
+                    .map(|i| CStr::from_ptr(*list.add(i)).to_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let some = title_argv("victory.exe", &["-skipToIIS".into(), "-x=1".into()]);
+        assert_eq!(read(&some), ["victory.exe", "-skipToIIS", "-x=1"]);
+        assert_eq!(read(&title_argv("victory.exe", &[])), ["victory.exe"]);
+        // What the title is given: the same list every time.
+        assert_eq!(__p___argc(), __p___argc());
+        // SAFETY: as above.
+        unsafe { assert_eq!((*__p___argc(), (**__p___argv()).is_null()), (1, false)) };
     }
 
     fn w(text: &str) -> Vec<u16> {
@@ -813,5 +818,21 @@ mod tests {
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
         assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
+    }
+
+    /// No buffer: nothing written, the error says it was too small.
+    #[test]
+    fn a_title_image_name_into_no_buffer() {
+        let base = 0x7300_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
+        assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
+        #[cfg(windows)]
+        {
+            // SAFETY: reads this thread's last error.
+            let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
+        }
     }
 }

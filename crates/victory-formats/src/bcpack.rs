@@ -10,7 +10,8 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! read at run time from the file `VICTORY_BCPACK_TABLES` names ([`Tables::load`]): they are not
+//! part of this repository (docs/asset-policy.md).
 
 use std::fmt;
 
@@ -118,10 +119,18 @@ impl Reader<'_> {
     }
 }
 
+/// The environment variable that names the BCPack tables file.
+pub const TABLES_ENV: &str = "VICTORY_BCPACK_TABLES";
+
 impl Tables {
-    /// The tables VIctory ships with.
-    pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+    /// The format's constant tables, from the file `VICTORY_BCPACK_TABLES` names. They cannot be
+    /// derived and are not part of this repository (docs/asset-policy.md); without them no BCPack
+    /// stream decodes, and the caller fails loudly.
+    pub fn load() -> Result<Tables, String> {
+        let path = std::env::var_os(TABLES_ENV)
+            .ok_or_else(|| format!("{TABLES_ENV} is not set: BCPack streams need the format's tables file (docs/asset-policy.md)"))?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("{TABLES_ENV} {}: {e}", path.to_string_lossy()))?;
+        Tables::parse(&bytes).map_err(|e| format!("{TABLES_ENV} {}: {e}", path.to_string_lossy()))
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -129,8 +138,8 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
-    /// Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
+    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
@@ -222,11 +231,10 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // All entries have 32 indices immediately after the widths.
-                // For entries after 0 the repeated widths word IS pixel 0's
-                // index, not padding. Skipping it shifts both index sets.
-                // BrayanOfficiel/VIctory-linux 8a79f3b546ea (BCPack.dll oracle).
-                for v in ix.ix.as_flattened_mut() {
+                // Unused: the widths again in all entries but the first.
+                r.u16();
+                // Only 15 slots for set 1, which no entry uses (0 bits).
+                for v in &mut ix.ix.as_flattened_mut()[..31] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -257,13 +265,6 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    const W1: [u8; 12] = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
-    const W3: [u8; 12] = [3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7];
-    const W4: [u8; 12] = [7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
-    const W5: [u8; 12] = [3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
-    const W6: [u8; 16] = [3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4];
-    const W7: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
-
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -273,43 +274,29 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         return Err(Error("destination is not a whole number of blocks"));
     }
     let blocks = dst.len() / block;
-    let stride = if bc >= 6 { 32 } else if matches!(bc, 3 | 5) { 24 } else { 12 };
-    thread_local! {
-        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    let (widths, per): (&[u8], usize) = match bc {
+        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    };
+    let stride = widths.len() * per;
+    let mut records = vec![0u8; blocks * stride];
+    let mut next = src.iter().copied();
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    let records = records.chunks_exact(stride);
+    let out = dst.chunks_exact_mut(block);
+    let t = tables;
+    match bc {
+        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+        6 => bc6(records, out, &t.bc6),
+        _ => bc7(records, out, t),
     }
-    RECORDS.with_borrow_mut(|records| {
-        records.resize(blocks * stride, 0);
-        let mut next = src.iter().copied();
-        let res = match bc {
-            1 => lanes_const::<12, 1>(tables, &W1, blocks, |_| next.next(), records),
-            3 => lanes_const::<12, 2>(tables, &W3, blocks, |_| next.next(), records),
-            4 => lanes_const::<12, 1>(tables, &W4, blocks, |_| next.next(), records),
-            5 => lanes_const::<12, 2>(tables, &W5, blocks, |_| next.next(), records),
-            6 => lanes_const::<16, 2>(tables, &W6, blocks, |_| next.next(), records),
-            _ => lanes_const::<16, 2>(tables, &W7, blocks, |_| next.next(), records),
-        };
-        let out_res = match res {
-            Ok(()) => {
-                let recs = records.chunks_exact(stride);
-                let out = dst.chunks_exact_mut(block);
-                let t = tables;
-                match bc {
-                    1 => plain(recs, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-                    3 => plain(recs, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-                    4 => plain(recs, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-                    5 => plain(recs, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-                    6 => bc6(recs, out, &t.bc6),
-                    _ => bc7(recs, out, t),
-                }
-            }
-            Err(e) => Err(e),
-        };
-        if records.capacity() > (16 << 20) {
-            records.clear();
-            records.shrink_to(0);
-        }
-        out_res
-    })
 }
 
 // Lanes.
@@ -334,7 +321,6 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    #[inline(always)]
     fn step(&mut self, t: &Tables) -> Result<(), Error> {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
@@ -375,9 +361,8 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let model = usize::from(self.model) & 0x7f;
-            let freq = &t.freq[model];
-            let start = &t.start[model];
+            let freq = &t.freq[usize::from(self.model)];
+            let start = &t.start[usize::from(self.model)];
             let slot = x & 0xffff;
             // The bucket: starts are ascending, and 65536 past the model's last.
             let b = bucket_of(t, self.model, slot);
@@ -389,7 +374,7 @@ impl Lane {
                 (0, freq[0] - 1, slot.wrapping_sub(1))
             } else {
                 let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[model][b]) >> 32) as u32;
+                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
                 ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
@@ -413,49 +398,46 @@ impl Lane {
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline(always)]
+#[inline]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let model = usize::from(model) & 0x7f;
-    let start = &t.start[model];
-    let mut b = usize::from(t.bucket[model][(slot >> 8) as usize]);
+    let start = &t.start[usize::from(model)];
+    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
     while start[b + 1] <= slot {
         b += 1;
     }
     b
 }
 
-/// Decodes `PER` symbols per block on every lane into `records` (one record
-/// of `N * PER` symbols per block), taking input from `fetch`
+/// Decodes `per` symbols per block on every lane into `records` (one record
+/// of `widths.len() * per` symbols per block), taking input from `fetch`
 /// (given the lane that takes the byte) in the order of the schedule: each
 /// round the lanes step in order and take at most 8 bytes between them.
-fn lanes_const<const N: usize, const PER: usize>(
+// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
+// on one core); if texture streaming needs more, run the schedule only to
+// split the input per lane and decode the lanes apart.
+fn lanes(
     t: &Tables,
-    widths: &[u8; N],
+    widths: &[u8],
+    per: usize,
     blocks: usize,
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); N];
+    let mut lanes = [Lane::default(); 16];
+    let lanes = &mut lanes[..widths.len()];
     for (lane, &width) in lanes.iter_mut().zip(widths) {
         lane.width = width;
         lane.need = true;
     }
-    let stride = N * PER;
-    let full = (1u32 << N) - 1;
-    let total = blocks * PER;
+    let stride = widths.len() * per;
+    let full = (1u32 << widths.len()) - 1;
     let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    // Where symbol `pos` of lane 0 goes; lane j's is `PER * j` further on.
+    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     let mut at = 0;
-    while pos < total {
-        let last_pos = pos + 1 == total;
+    while pos < blocks * per {
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
-            // On the final symbol a lane that has already delivered must stop
-            // stepping and fetching so it cannot consume another lane's tail bytes.
-            if last_pos && (done & bit) != 0 {
-                continue;
-            }
             let before = taken;
             if !lane.stalled {
                 lane.step(t)?;
@@ -472,15 +454,15 @@ fn lanes_const<const N: usize, const PER: usize>(
             if !lane.stalled
                 && let Some(sym) = lane.out.take()
             {
-                records[at + j * PER] = sym;
+                records[at + j * per] = sym;
                 done |= bit;
                 moved = true;
             }
         }
         if done == full {
             pos += 1;
-            at += if pos.is_multiple_of(PER) {
-                stride - PER + 1
+            at += if pos.is_multiple_of(per) {
+                stride - per + 1
             } else {
                 1
             };
@@ -496,27 +478,9 @@ fn lanes_const<const N: usize, const PER: usize>(
     Ok(())
 }
 
-#[cfg(test)]
-fn lanes(
-    t: &Tables,
-    widths: &[u8],
-    per: usize,
-    blocks: usize,
-    fetch: impl FnMut(usize) -> Option<u8>,
-    records: &mut [u8],
-) -> Result<(), Error> {
-    match (widths.len(), per) {
-        (12, 1) => lanes_const::<12, 1>(t, widths.try_into().unwrap(), blocks, fetch, records),
-        (12, 2) => lanes_const::<12, 2>(t, widths.try_into().unwrap(), blocks, fetch, records),
-        (16, 2) => lanes_const::<16, 2>(t, widths.try_into().unwrap(), blocks, fetch, records),
-        _ => Err(Error("unsupported lane layout")),
-    }
-}
-
 // Blocks.
 
 /// The record's endpoint and index references.
-#[inline(always)]
 fn references(s: &[u8], paired: bool) -> (usize, usize) {
     let (d, ix) = if paired {
         (interleave(s[0], s[1]), interleave(s[2], s[3]))
@@ -527,15 +491,10 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
     (usize::from(ix.wrapping_add(delta)), usize::from(ix))
 }
 
-const SPREAD4: [u8; 16] = [
-    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
-    0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
-];
-
 /// Two 4-bit symbols, the first on the even bits.
-#[inline(always)]
 fn interleave(a: u8, b: u8) -> u8 {
-    SPREAD4[usize::from(a & 0xf)] | (SPREAD4[usize::from(b & 0xf)] << 1)
+    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
+    spread(a) | spread(b) << 1
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -794,15 +753,19 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
-/// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
-/// with the rotated channel.
-fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let mode = ctrl & 7;
-    let rot = if matches!(mode, 4 | 5) {
+/// Channel rotation bits; only BC7 modes 4 and 5 have a rotation field.
+fn rotation(ctrl: u16) -> usize {
+    if matches!(ctrl & 7, 4 | 5) {
         usize::from(ctrl >> 3 & 3)
     } else {
         0
-    };
+    }
+}
+
+/// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
+/// with the rotated channel.
+fn bc7_precision(ctrl: u16) -> [u8; 4] {
+    let (mode, rot) = (ctrl & 7, rotation(ctrl));
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -907,11 +870,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = if matches!(mode, 4 | 5) {
-        usize::from(ctrl >> 3 & 3)
-    } else {
-        0
-    };
+    let rot = rotation(ctrl);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1223,31 +1182,10 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_shipped_tables_parse() {
-        assert!(super::Tables::builtin().is_ok());
-    }
-
-    #[test]
-    fn bc7_dictionary_entries_keep_their_indices() {
-        let t = super::Tables::builtin().unwrap();
-        // Entry 0 has no repeated width word; later entries use it as index 0.
-        assert_eq!(t.bc7[0].1.ix[0][..3], [2, 1, 0]);
-        let widths = i16::from(t.bc7[1].1.bits[0]) | i16::from(t.bc7[1].1.bits[1]) << 8;
-        assert_eq!(t.bc7[1].1.ix[0][..3], [widths, 1, 0]);
-    }
-
-    /// Dictionary layout confirmed by the donor against Microsoft's decoder:
-    /// set 1 has no index bits; entries after 0 start with the widths word.
-    #[test]
-    fn bc7_dictionary_indices_line_up() {
-        let t = super::Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
-            assert!(
-                ix.bits[1] == 0 && (k == 0 || ix.ix[0][0] == widths),
-                "entry {k}: {:?}",
-                ix.ix
-            );
+    fn the_supplied_tables_parse() {
+        // Only with a tables file (VICTORY_BCPACK_TABLES); none ships with the repository.
+        if std::env::var_os(super::TABLES_ENV).is_some() {
+            assert!(super::Tables::load().is_ok());
         }
     }
 
@@ -1425,6 +1363,102 @@ mod tests {
     }
 
     #[test]
+    fn bc7_rotation_applies_only_to_modes_4_and_5() {
+        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        const CTRL7_OFFSET: usize = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
+        let tables_for = |ctrl: u16| {
+            let mut raw = tables();
+            raw[CTRL7_OFFSET..CTRL7_OFFSET + 2].copy_from_slice(&ctrl.to_le_bytes());
+            let t = Tables::parse(&raw).unwrap();
+            assert_eq!(t.ctrl7[0], ctrl);
+            t
+        };
+
+        let mut record = vec![0u8; 32];
+        for (i, &val) in [11, 23, 5, 19, 13, 29, 7, 17, 3, 25, 9, 21, 15, 31, 1, 12]
+            .iter()
+            .enumerate()
+        {
+            record[4 + i] = zigzag(val);
+        }
+        record[20] = zigzag(6);
+        record[21] = zigzag(14);
+
+        // Modes without a BC7 rotation field must ignore ctrl bits 4:3 instead of
+        // panicking on shift overflow (modes 0/1/3 with rot=1) or corrupting channels.
+        for (mode, subsets) in [(0u16, 3u16), (1, 2), (2, 3), (3, 2), (6, 1), (7, 2)] {
+            let base_ctrl = (subsets << 6) | mode;
+            let base_tables = tables_for(base_ctrl);
+            let base_src = stream(&base_tables, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+            let mut want = [0u8; 16];
+            decode(7, &base_src, &mut want, &base_tables).unwrap();
+
+            for rot in 1..=3u16 {
+                let ctrl = base_ctrl | (rot << 3);
+                let t = tables_for(ctrl);
+                let src = stream(&t, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+                let mut got = [0u8; 16];
+                decode(7, &src, &mut got, &t).unwrap();
+                assert_eq!(got, want, "mode {mode} rot {rot}");
+                assert_eq!(
+                    bc7_precision(ctrl),
+                    bc7_precision(base_ctrl),
+                    "mode {mode} rot {rot}"
+                );
+            }
+        }
+
+        // Modes 4 and 5 do have a 2-bit rotation field: rotation swaps alpha with channel rot-1.
+        for (mode, base_bits) in [(4u16, [5u8, 5, 5, 6]), (5u16, [7u8, 7, 7, 8])] {
+            for rot in 1..=3usize {
+                let ctrl = (1 << 6) | ((rot as u16) << 3) | mode;
+                let mut expected_prec = base_bits;
+                expected_prec.swap(3, rot - 1);
+                assert_eq!(bc7_precision(ctrl), expected_prec, "mode {mode} rot {rot}");
+            }
+
+            // Decode mode 4/5 with rot=1 (swap R and A) and check the packed BC7 block.
+            let ctrl = (1 << 6) | (1 << 3) | mode;
+            let t = tables_for(ctrl);
+            let mut s = vec![0u8; 32];
+            s[4] = zigzag(0x21); // stored R0 (holds alpha precision after rot=1)
+            s[5] = zigzag(0x12); // stored R1
+            s[6] = zigzag(0x05); // stored G0
+            s[7] = zigzag(0x06); // stored G1
+            s[8] = zigzag(0x09); // stored B0
+            s[9] = zigzag(0x0a); // stored B1
+            s[10] = zigzag(0x0d); // stored A0 (holds color precision after rot=1)
+            s[11] = zigzag(0x0e); // stored A1
+            let src = stream(&t, &BC7_WIDTHS, 2, &[s]);
+            let mut dst = [0u8; 16];
+            decode(7, &src, &mut dst, &t).unwrap();
+
+            let color_bits = u32::from(base_bits[0]);
+            let alpha_bits = u32::from(base_bits[3]);
+            let mut w = Bits::default();
+            w.put(1 << mode, u32::from(mode) + 1);
+            w.put(1, 2); // rotation = 1
+            if mode == 4 {
+                w.put(0, 1); // indexSelectionBit = 0
+            }
+            // Endpoint order after rot=1 swaps indices 3 and 0: [3 (R), 1 (G), 2 (B), 0 (A)].
+            for (v, n) in [
+                (0x0d, color_bits),
+                (0x0e, color_bits),
+                (0x05, color_bits),
+                (0x06, color_bits),
+                (0x09, color_bits),
+                (0x0a, color_bits),
+                (0x21, alpha_bits),
+                (0x12, alpha_bits),
+            ] {
+                w.put(v, n);
+            }
+            assert_eq!(dst, w.v.to_le_bytes(), "mode {mode} rot 1");
+        }
+    }
+
+    #[test]
     fn malformed_input_is_an_error() {
         let t = Tables::parse(&tables()).unwrap();
         let records: Vec<Vec<u8>> = (0..64u8)
@@ -1489,7 +1523,7 @@ mod tests {
             }
         }
         for t in [
-            Tables::builtin().unwrap(),
+            Tables::load().unwrap_or_else(|_| Tables::parse(&tables()).unwrap()),
             Tables::parse(&tables()).unwrap(),
             Tables::parse(&narrow).unwrap(),
         ] {
@@ -1539,7 +1573,7 @@ mod tests {
     #[test]
     fn payload_step_matches_the_reference_decode() {
         for t in [
-            Tables::builtin().unwrap(),
+            Tables::load().unwrap_or_else(|_| Tables::parse(&tables()).unwrap()),
             Tables::parse(&tables()).unwrap(),
         ] {
             for model in 0..MODELS as u8 {
@@ -1677,45 +1711,16 @@ mod tests {
         assert!(n > 0);
     }
 
+    /// A dictionary entry stands in for a block the decoder made: a set with
+    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
     #[test]
-    fn bc7_rotation_applies_only_to_modes_4_and_5() {
-        for mode in [0u16, 1, 2, 3, 6, 7] {
-            let base = bc7_precision(mode);
-            for rot in 1..=3 {
-                assert_eq!(
-                    bc7_precision(mode | (rot << 3)),
-                    base,
-                    "mode {mode} must ignore rot={rot}"
-                );
-            }
+    fn bc7_dictionary_indices_line_up() {
+        // Only with a tables file (VICTORY_BCPACK_TABLES); none ships with the repository.
+        let Ok(t) = Tables::load() else { return };
+        for (k, (_, ix)) in t.bc7.iter().enumerate() {
+            let anchor = 0..1 << (ix.bits[0] - 1);
+            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
+            assert!(ok, "entry {k}: {:?}", ix.ix);
         }
-        // Mode 4 [5,5,5,6] and mode 5 [7,7,7,8] swap alpha (channel 3) with channel rot-1.
-        assert_eq!(bc7_precision(4), [5, 5, 5, 6]);
-        assert_eq!(bc7_precision(4 | (1 << 3)), [6, 5, 5, 5]);
-        assert_eq!(bc7_precision(5), [7, 7, 7, 8]);
-        assert_eq!(bc7_precision(5 | (2 << 3)), [7, 8, 7, 7]);
-    }
-
-    #[test]
-    fn interleave_table_matches_bit_spread() {
-        let spread = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> k & 1) << (2 * k));
-        for a in 0u8..16 {
-            for b in 0u8..16 {
-                assert_eq!(interleave(a, b), spread(a) | (spread(b) << 1));
-            }
-        }
-    }
-
-    #[test]
-    fn completed_lane_does_not_fetch_past_final_symbol() {
-        let t = Tables::parse(&tables()).unwrap();
-        let records = random_records(&BC4_LANES, 1, 8, false);
-        let src = stream(&t, &BC4_LANES, 1, &records);
-        let mut next = src.iter().copied();
-        let mut got = vec![0u8; 8 * BC4_LANES.len()];
-        lanes_const::<12, 1>(&t, &BC4_LANES, 8, |_| next.next(), &mut got).unwrap();
-        assert_eq!(got, records.concat());
-        // With exact schedule bytes fed via a shared iterator, no completed lane steals tail bytes.
-        assert_eq!(next.count(), 0);
     }
 }

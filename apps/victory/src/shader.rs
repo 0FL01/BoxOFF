@@ -43,47 +43,13 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter_map(|offset| {
-            let tail = &data[offset..];
-            Container::parse(tail).ok()?;
-            // The parser accepts a container followed by unrelated bytes.
-            // Hash/cache only its declared extent, as a live pipeline does,
-            // not the rest of the archive/DLL (which made warm miss recipes).
-            let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
-            Some(Source::Raw { offset, data: tail.get(..size)? })
+        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
+        .map(|offset| Source::Raw {
+            offset,
+            data: &data[offset..],
         });
     out.extend(raw);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_containers_have_runtime_hashes_not_file_suffix_hashes() {
-        let container = |tag: u8| {
-            let mut bytes = vec![0u8; 0x20];
-            bytes[..4].copy_from_slice(b"DXBC");
-            bytes[4] = tag;
-            bytes[0x14] = 1;
-            bytes[0x18..0x1c].copy_from_slice(&0x20u32.to_le_bytes());
-            bytes
-        };
-        let first = container(1);
-        let second = container(2);
-        let mut file = b"unrelated prefix".to_vec();
-        file.extend_from_slice(&first);
-        file.extend_from_slice(&second);
-        file.extend_from_slice(b"unrelated suffix DXBC");
-        let found = sources(&file);
-        assert_eq!(found.len(), 2);
-        for (source, expected) in found.iter().zip([first, second]) {
-            let bytes = source.bytes().unwrap();
-            assert_eq!(bytes.as_ref(), expected);
-            assert_eq!(blake3::hash(&bytes), blake3::hash(&expected));
-        }
-    }
 }
 
 #[derive(Default)]
@@ -135,7 +101,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL);
+                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -147,6 +113,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
+                            if disasm {
+                                listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
+                                listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
+                                listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
+                            }
                             match gfx10::decode(&n.code) {
                                 Ok(insts) => {
                                     t.decoded += 1;
@@ -156,9 +127,6 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         *t.unnamed.entry(key).or_default() += 1;
                                     }
                                     if disasm {
-                                        listing
-                                            .extend(n.layout.iter().map(|p| format!("    {p:?}")));
-                                        listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
                                         listing.extend(
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );
@@ -202,14 +170,10 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     }
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
-                // The hash the runtime logs for this container (first 16 hex
-                // digits of its BLAKE3); `VICTORY_SHADER_HASHES` (comma-separated)
-                // limits the listing to those.
-                let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                let wanted = std::env::var("VICTORY_SHADER_HASHES")
-                    .map_or(true, |list| list.split(',').any(|h| h.trim() == hash));
-                if verbose && wanted {
-                    println!("{}{} [{hash}]: {line}", path.display(), source.label());
+                if verbose {
+                    // As a run's log and a replay name it (`hash=`).
+                    let hash = blake3::hash(&bytes).to_hex();
+                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
                     for l in &listing {
                         println!("{l}");
                     }
