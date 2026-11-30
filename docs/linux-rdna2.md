@@ -1075,3 +1075,33 @@ binary, namespace and control schedule. It starts tiles in cached L0 rather than
 evicting live data; GPU lifetime and fences do not change. Measure zero L1 usage,
 GPU timestamps and VRAM/GTT/CPU-copy cost before considering any default. This
 is not the inapplicable CARD_BUFFERS budget experiment or a new allocator.
+
+### L0-only result and overnight handoff
+
+`night-tiles-l0-timing-042018` completed300 s (124), helpers0/0; config/full target
+matched and tutorial-gated camera/locomotion stayed coherent. Compared to the
+matched query-mode041259 arm: actual L1 tiles **832→0 MiB**, GPU timestamp sum
+**126.4→126.1 ms/f**, last PSS **9726.2→9722.1 MiB**. Driver local **11964→11444**
+but system **4398→5035 MiB**; reported local budget also differs12272→11967 MiB.
+This is not a controlled memory saving or meaningful GPU improvement. Keep normal
+tile placement; all overrides were process-local. No lifetime guard changed.
+
+Overnight source results are pushed: **deb2d95** lowers measured copy-back merge
+self CPU; **1443e77** distinguishes real card/snapshot memory; **79c35db** removes
+per-owner retirement metadata, with31 Windows tests, matched builds/keys and
+old/new/reverse control checks. Basic camera/locomotion is verified, but ordinary
+gameplay remains around5 fps;35 unsupported recipes and earlier cutscene defects
+are not claimed fixed. Marks remain on, sweep off, budgets/driver unchanged.
+
+Further narrow correction is not supported by these distributed command timings.
+The next decision is whether to add an **isolated AMD RDTS/RGP analyzer**, not a
+driver package. No analyzer is installed. Official AMD documentation confirms
+RADV's integrated `MESA_VK_TRACE=rgp` capture path can use the existing driver;
+normal RDP capture is not supported with RADV. A synthetic capture plus usable
+headless/export analysis must pass before collecting another game trace. Nothing
+has been downloaded/installed or traced for this step, and the desktop remains
+locked. Overnight continuation pauses at this third-party-tooling decision rather
+than inventing more presets or unverifiable captures; the repo goal stays blocked.
+
+References: [AMD RGP README](https://github.com/GPUOpen-Tools/radeon_gpu_profiler),
+[Mesa trace controls](https://docs.mesa3d.org/envvars.html#envvar-MESA_VK_TRACE).

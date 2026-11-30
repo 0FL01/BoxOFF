@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
-Status: active
+Status: blocked
 Source: user work packages P0–P5, “Boxon — Linux/RDNA2 compatibility, Quick Boot & donor integration”
 Last updated: 2026-11-30
 
@@ -161,7 +161,7 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     budgets, ASK_QUIET and placed memory without whole xmem integration.
   - Primary evidence: existing diagnostics plus scoped resource/memory series
     correlated with scene/perf observations, then isolated checks if changed.
-  - Status: in_progress
+  - Status: blocked
   - Evidence: 55 existing B resource samples show real pressure: local usage
     peak 11927 MiB, system 5074 MiB; textures 9308→6724 MiB and upload
     2031→1295 MiB peak-to-last, so high usage is not proof of leak. Added
@@ -174,6 +174,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     Textures peak-to-last fall, tile slots instead remain ~99% assigned, so
     trimming empty heaps cannot address the observed tile footprint. Retired
     records peak in the millions and later fall; no monotonic-leak verdict.
+    Overnight79c35db reduces retirement metadata without early release; marks,
+    sweep and actual sparse-L1 comparisons document distinct tradeoffs. Remaining
+    broad physical-memory/sustained-performance work stops at the analyzer/tooling
+    decision below, not at a claimed leak fix or playable-world completion.
 - R12 (A1): Prepare WRITE_MARKS=0 correctness comparison in its own matching
   shader/pipeline namespace; compare geometry/light, copy-back and frametime.
   - Source: user's additional EpicCrash05 31393ec65975 RECON, docs/run-amd-6700xt.md
@@ -338,14 +342,15 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     Overnight timebox ends 09:00 local (+03); do not equate it with wider goal completion.
   - Primary evidence: correlated profiles/resource series, targeted regressions,
     bounded isolated comparisons, commit IDs and morning report.
-  - Status: in_progress
+  - Status: blocked
   - Evidence: same-session continuation every20 min through09:00 scheduled;
     no new agents. Tested/pushed SIMD merge deb2d95 reduces measured copy-back
     CPU cost; metadata batching79c35db preserves owner/dual guards, passes31
     Windows checks and old/new/reverse runtime control gates. Native allocation
     component shows about64 MiB less metadata per2M owners; whole-game physical
     savings/FPS remain workload-confounded. Separate marks/sweep negatives and
-    coherent basic control are recorded; overnight reporting remains pending.
+    coherent basic control are recorded. Early-stop report below preserves the
+    unresolved performance goal; continuation awaits the analyzer/tooling decision.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -535,8 +540,15 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   tests already use the L0 path; fresh config/full-key validation first. Expect
   zero L1 bytes and compare timestamp/VRAM/GTT/copy tradeoff. Keep default if no
   repeatable benefit; no DRED/STEP, sweep, mark, card or driver change.
-  The immutable tiles-l0-timing arm has been launched behind fresh offline
-  config/full-key checks; await automatic completion, no other build/game.
+  Tiles-l0-timing042018 completed300 s (124), helpers0/0, full identity/config
+  matched and coherent tutorial/control preserved. In the matched query arms,
+  L1 bytes832→0 MiB, GPU timestamps126.4→126.1 ms/f, PSS last9726.2→9722.1
+  MiB; local11964→11444 MiB while system4398→5035 MiB. Dynamic local budgets
+  also differ12272→11967 MiB. This is a placement tradeoff, not a memory/FPS
+  improvement. Reject the override; normal tiering remains unchanged.
+  No further narrow correction follows from these traces. Do not cycle through
+  more presets/pass skips or weaken guards. Next requires a separate decision
+  on isolated third-party AMD RGP analysis tooling; see blocker/early stop below.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -553,8 +565,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   but no FPS improvement; physical-memory limits are stated above. Active next
   evidence marks-off-world600 is now complete and closes R12 without an emitter
   change. Remaining work is evidence-led sustained performance/physical pressure.
-  GPU-timing041259 exposes distributed GPU work; the isolated L0 placement arm
-  is active, with no concurrent build or second game.
+  GPU-timing041259 exposes distributed GPU work; isolated L0 placement042018
+  is complete and rejected. No active game/build. Existing ordinary profiles
+  remain marks1, sweep0, default tile placement; the diagnostic overrides were
+  per-process only, not written into the ignored baseline configuration.
 - Latest world-control032404 verifies basic camera and locomotion in a coherent
   jail room through the existing keyboard-to-pad/recording pipeline.55 resource /
   50 nonbusy snapshot samples: active886 MiB, free0; PSS10161.5 MiB last/peak,
@@ -670,22 +684,40 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   subsequent marked/marks-off and overnight observations are recorded above.
 
 ## R&D Handoff
-- Confirmed: latest null-write offsets/bytes are the deliberate watchdog.
-  Existing hook can suppress timeout, not an actual deadlock. Both mesh-only
-  offline reproductions pass; prepared dxil-spirv includes #371 and recipe
-  compilation finishes without pipeline-worker stack overflow.
-- Confirmed follow-up: host-mask SCC lost the high ballot half; alpha/history
-  resource bindings exist in locally recorded containers and lacked the donor
-  guards. Missing indirect-role coverage is fixed without removing RayMiss.
-- Cause unknown: contribution of each fix to the full white/purple frame is not
-  measured. The NIR thread snapshot is not a deadlock proof; late frame logs
-  also show large upload/texture/copy-back time. Historical #371 fault attribution
-  remains unproven. No playable-world/performance claim from these checks.
-- Run next: current checkpoint, then one authorized bounded game observation.
-  Logs must show actual Resolve/Alpha/History activity, not merely recipe presence;
-  compare visible surfaces/air/history with prior captures and confirm control.
-- Check result at: docs/linux-rdna2.md; external compat-approved run artifacts
-  and boxon-light-wave / light-wave-* logs. All proprietary artifacts stay external.
+- Confirmed: basic jail-room control and coherent frames, prompt-contained input,
+  lower copy-back CPU cost (deb2d95) and retirement metadata (79c35db); neither
+  a playable FPS result nor universal rendering correctness.35 unsupported recipes
+  remain. Driver/prefix/settings/input/replay and every lifetime guard are retained.
+- Did not yield a free win: marks-off lowers snapshot RAM but greatly increases
+  copying; card budget is inapplicable; unmapped sweep returns logical tiles but
+  does not release whole heaps; L0-only moves local use to system without GPU gain.
+- Run next: none automatically. A decision on isolated AMD RGP analyzer tooling
+  is needed before collecting a hardware trace that can actually be analyzed.
+  No new RT/xmem/driver package or speculative emitter/preset work is authorized
+  by this handoff. See current checkpoint and blocker below.
+- Check result at: latest external night-* artifacts and docs/linux-rdna2.md;
+  GPU-timing-summary/placement-comparison and retirement allocation-check JSON.
+
+## Blocker / early overnight stop (R11, R21)
+- Existing command timestamps show distributed GPU work (~126 ms/f across over
+  1400 command/pipeline kinds); no single semantic-preserving correction is yet
+  demonstrated. Current safe placement/copy variants are measured and resolved.
+- `command -v umr`, `rgp`, `radeon_gpu_profiler`, `rocprof` finds no analyzer.
+  AMD's official RGP README confirms built-in RADV MESA_VK_TRACE capture can be
+  analyzed without replacing the driver; local26.2.6 library strings confirm the
+  trace/trigger support. RDP's normal proprietary-driver capture path is NOT used.
+- Missing decision: download/run the separate proprietary AMD RDTS/RGP analyzer
+  and establish an isolated headless/export analysis path. No package was installed,
+  no new driver/service, root/global GPU setting, desktop unlock or trace launched.
+  A trace without a usable analyzer is not another justified game experiment.
+- Smallest unlock: approve that isolated external analysis-tool step (not a driver
+  change), or provide an existing analyzer/export workflow. Then first validate
+  one synthetic capture and offline analysis, recheck matching target/config, and
+  only then one bounded prompt-gated gameplay trace. Keep captures/artifacts external.
+- Overnight execution pauses early at this tooling/approval boundary. Both
+  aut_2299b3e500017uakLhp5Jdn7gr and the duplicate morning trigger
+  aut_229a39ef6001PD1Qwy5UZNWOBc are now paused; no child needs stopping.
+  Commit/push this report. The bring-up goal is blocked, NOT complete.
 
 ## Checkpoint History
 - 2026-11-29: contract frozen after named local docs/config and latest experiment
