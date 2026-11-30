@@ -41,7 +41,7 @@ contract before changing runtime, driver, input, caches or profiling scope.
   stale reads (stock68608/67584 → patched0/0); image case and existing regressions
   pass. RAW_TYPED_LOADS1/PUBLISH_SAFE1/marks1/sweep0/default placement remain.
   There are still35 unsupported SGPR/root-address recipes and unverified scenes.
-- **Latest game:** patched-frame103301 completed300 s/124, helpers0/0 and integrity
+- **Existing gameplay RGP:** patched-frame103301 completed300 s/124, helpers0/0 and integrity
   checks pass. Fresh movement tutorial and16 recorded L/S pulses confirm coherent
   room control; frame6124 RGP is saved externally (687,084,388 bytes).
 - **Critical quality limit:** AMD decoder reports **DATA_LOST + WAVE_INCOMPLETE on

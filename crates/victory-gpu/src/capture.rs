@@ -1,7 +1,7 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
-//! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
-//! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics.
+//! `VICTORY_CAPTURE=<folder>` saves `frame-<n>.png` at half size. Release
+//! only honors one-shot `want` requests; `stop` disarms capture for the run.
+//! Diagnostics additionally support periodic frames and render-target dumps.
 
 use std::path::PathBuf;
 
@@ -18,13 +18,16 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn listed(n: u64) -> bool {
     n == ASKED.load(std::sync::atomic::Ordering::Relaxed) || in_list(n)
 }
 
 /// The frame whose targets `wantall` in the folder asked for.
+#[cfg(feature = "diagnostics")]
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
 fn in_list(n: u64) -> bool {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
@@ -37,6 +40,7 @@ fn in_list(n: u64) -> bool {
 }
 
 /// Whether frame `n` is saved.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some_and(|f| {
         // A memory-only census must not dump every render target or add readbacks.
@@ -51,6 +55,23 @@ pub(crate) fn wanted(n: u64) -> bool {
         }
         n.is_power_of_two() || listed(n) || std::fs::remove_file(f.join("want")).is_ok()
     })
+}
+
+/// On-demand scene verification without diagnostic probes or periodic readbacks.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn wanted(_: u64) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static STOPPED: AtomicBool = AtomicBool::new(false);
+    !STOPPED.load(Relaxed)
+        && folder().is_some_and(|f| {
+            if std::fs::remove_file(f.join("stop")).is_ok() {
+                STOPPED.store(true, Relaxed);
+                tracing::info!("one-shot frame capture disarmed");
+                false
+            } else {
+                std::fs::remove_file(f.join("want")).is_ok()
+            }
+        })
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -224,16 +245,19 @@ pub(crate) fn save_read_back(
 /// structure: floats scaled by their largest value, depth by its range).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
+#[cfg(feature = "diagnostics")]
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// What the frame whose targets are dumped runs, as recorded: list, text.
+#[cfg(feature = "diagnostics")]
 static PASSES: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// Copies of the first render target taken within the frame (`VICTORY_SNAP`:
 /// names of programs, before the first draw of which), with the target the
 /// tiled lighting drew to.
 #[allow(clippy::type_complexity)]
+#[cfg(feature = "diagnostics")]
 static SNAPS: std::sync::Mutex<(
     usize,
     Vec<(
@@ -243,6 +267,7 @@ static SNAPS: std::sync::Mutex<(
     )>,
 )> = std::sync::Mutex::new((0, Vec::new()));
 
+#[cfg(feature = "diagnostics")]
 fn snap(list: &crate::host::HostList, text: &str, target: usize) {
     let Ok(wanted) = std::env::var("VICTORY_SNAP") else {
         return;
@@ -276,6 +301,7 @@ fn snap(list: &crate::host::HostList, text: &str, target: usize) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn save_snaps() {
     let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(folder) = folder() else { return };
@@ -307,6 +333,7 @@ fn save_snaps() {
 }
 
 /// Notes a draw or dispatch of `list`.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn pass(list: &crate::host::HostList, target: usize, text: impl FnOnce() -> String) {
     if dump_on()
         && std::env::var_os("VICTORY_DUMP_RAW").is_some()
@@ -321,6 +348,7 @@ pub(crate) fn pass(list: &crate::host::HostList, target: usize, text: impl FnOnc
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_TARGETS").is_some())
@@ -331,6 +359,7 @@ fn dump_on() -> bool {
 /// the frame renders to or writes, in place of what the title presents, to
 /// see a pass the final image does not show (e.g. the G-buffer while lighting
 /// is still black). Frames without such a texture present as usual.
+#[cfg(feature = "diagnostics")]
 fn present_spec() -> Option<(u64, u32, i32, usize)> {
     static SPEC: std::sync::OnceLock<Option<(u64, u32, i32, usize)>> = std::sync::OnceLock::new();
     *SPEC.get_or_init(|| {
@@ -351,11 +380,13 @@ fn present_spec() -> Option<(u64, u32, i32, usize)> {
 /// The frame being built and the textures it used that match
 /// [`present_spec`], in first-use order.
 #[allow(clippy::type_complexity)]
+#[cfg(feature = "diagnostics")]
 static PRESENTED: std::sync::Mutex<(
     u64,
     Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>,
 )> = std::sync::Mutex::new((0, Vec::new()));
 
+#[cfg(feature = "diagnostics")]
 fn note_present(resource: crate::object::This) {
     let Some((w, h, format, _)) = present_spec() else {
         return;
@@ -383,6 +414,7 @@ fn note_present(resource: crate::object::This) {
 
 /// At the present of `frame`: the texture to show in place of the title's,
 /// if [`present_spec`] names one the frame used.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn present_override(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
     let (.., n) = present_spec()?;
     let mut p = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,6 +426,7 @@ pub(crate) fn present_override(frame: u64) -> Option<std::sync::Arc<crate::resou
 }
 
 /// Notes a title texture the frame being built renders to or writes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_target(resource: crate::object::This) {
     if !resource.is_null() {
         note_present(resource);
@@ -410,6 +443,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
 }
 
 /// At the present of frame `frame`: saves the noted targets.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -505,6 +539,7 @@ pub(crate) fn dump_targets(frame: u64) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,
@@ -573,6 +608,7 @@ fn dump_one(
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = (
         (h >> 15) as u32,
@@ -589,6 +625,7 @@ fn half(h: u16) -> f32 {
 
 /// A float packed in `bits` with a 5-bit exponent and `man` mantissa bits
 /// (the 11- and 10-bit floats of R11G11B10).
+#[cfg(feature = "diagnostics")]
 fn small_float(bits: u32, man: u32) -> f32 {
     let (exp, m) = ((bits >> man) & 0x1f, (bits & ((1 << man) - 1)) as f32);
     match exp {
@@ -602,6 +639,7 @@ fn small_float(bits: u32, man: u32) -> f32 {
 /// as channel values scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
+#[cfg(feature = "diagnostics")]
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
@@ -694,13 +732,16 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
 }
 
 /// Pixels per side of the grid [`probe`] reads.
+#[cfg(feature = "diagnostics")]
 const GRID: u32 = 4;
 /// Bytes between the grid's pixels in the readback buffer (placement
 /// alignment).
+#[cfg(feature = "diagnostics")]
 const SLOT: u64 = 512;
 
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn probe(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -785,6 +826,7 @@ pub(crate) fn probe(
 }
 
 /// Whether every pixel [`probe`] read is (near) black.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished (every submission is waited for).
@@ -811,15 +853,17 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
 
 /// The brightest probed channel of the last frames, oldest first: a fade
 /// darkens over several, a glitch drops at once.
+#[cfg(feature = "diagnostics")]
 static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     #[test]
     fn crc_matches_the_png_check_value() {

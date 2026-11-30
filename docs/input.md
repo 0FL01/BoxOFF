@@ -190,9 +190,14 @@ specifically intended.
 On a locked Wayland desktop, Xwayland windows can be unmapped even while
 `_NET_ACTIVE_WINDOW` still names the title. That stale property is not permission
 to inject XTest input, unlock the desktop or fall back to desktop-wide capture.
-For diagnostics, use the existing `VICTORY_CAPTURE` game-resource capture and
-one-shot `want` requests instead; keep its Windows/Wine destination outside the
-repository. This preserves the user's desktop lock and does not capture it.
+Use `VICTORY_CAPTURE` game-resource capture instead, with a Windows/Wine
+destination outside the repository. In release, create `want` in the capture
+folder for one frame, then create `stop` to disarm capture and marker polling for
+the rest of the run. For a benchmark, start the measurement after the
+`one-shot frame capture disarmed` log line and exclude the overlapping report
+interval. Release does not perform periodic captures, black-frame probes or
+target dumps. Diagnostics retain their existing capture behavior. None of these
+paths capture the desktop or change its lock state.
 
 ## Donor decisions / provenance (GPL-3.0-or-later)
 
@@ -378,11 +383,12 @@ using the existing configuration and one persistent prefix/profile.
   it was not enabled in those runs. Disarming it will not cure a real deadlock.
 - Both original Proton 11 DLLs and the new matched pair were retained externally.
   The interrupted post-run pinned-runtime HLE check did **not** finish and is not
-  additional passing evidence. The later Linux/RDNA2 goal owns the next no-game
-  stack/prewarm checks; any new game launch requires fresh explicit approval.
+  additional passing evidence. These were the conditions of the first smoke
+  tests. Later bring-up and current standing launch/profiling authorization are
+  in the [Linux/RDNA2 goal](goals/2026-11-29-linux-rdna2-bringup.md).
 
 Logs, input recordings and game-only screenshots are outside the source tree,
 under the local `BOXON_INPUT_DIR` in `smoke-*` directories. Menu/loading FPS is
-not reported as gameplay performance. In-world walking/aim/fire/vehicles,
-subjective sensitivity, map/phone semantics and gameplay replay remain unverified
-until a separately approved run reaches a valid, controllable world frame.
+not reported as gameplay performance. Later controlled runs verified basic room
+camera and locomotion, not aim/fire/vehicles, subjective sensitivity, map/phone
+semantics or gameplay replay in a wider scene.

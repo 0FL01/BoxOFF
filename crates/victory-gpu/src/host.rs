@@ -9224,13 +9224,11 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state as i32);
+        let want_save = crate::capture::wanted(frame);
         #[cfg(feature = "diagnostics")]
-        let (want_save, want_capture) = {
-            let save = crate::capture::wanted(frame);
-            (save, save || crate::capture::listed(frame))
-        };
+        let want_capture = want_save || crate::capture::listed(frame);
         #[cfg(not(feature = "diagnostics"))]
-        let want_capture = false;
+        let want_capture = want_save;
         let slot = if free_present && !want_capture {
             let finished = FINISHED.load(Ordering::Acquire);
             p.ahead
@@ -9272,7 +9270,6 @@ impl Host {
                 ),
             ]);
             list.CopyResource(&back, texture);
-            #[cfg(feature = "diagnostics")]
             let capture = want_save
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
@@ -9282,8 +9279,6 @@ impl Host {
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             list.ResourceBarrier(&[
                 transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
                 transition(
@@ -9302,11 +9297,12 @@ impl Host {
             // The capture and the black-frame probe read what the copy wrote
             // and are dropped when this returns: with `VICTORY_ASYNC_SUBMIT`
             // the copy may not have run yet.
+            let needs_wait = capture.is_some();
             #[cfg(feature = "diagnostics")]
-            if capture.is_some() || probe.is_some() {
+            let needs_wait = needs_wait || probe.is_some();
+            if needs_wait {
                 self.wait_in_flight();
             }
-            #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -9393,13 +9389,11 @@ impl Host {
             return scene.and_then(|s| self.present(s.0, s.1, frame)).map(|_| ());
         }
         let planes = [planes[0], Some(planes[1].expect("checked above"))];
+        let want_save = crate::capture::wanted(frame);
         #[cfg(feature = "diagnostics")]
-        let (want_save, want_capture) = {
-            let save = crate::capture::wanted(frame);
-            (save, save || crate::capture::listed(frame))
-        };
+        let want_capture = want_save || crate::capture::listed(frame);
         #[cfg(not(feature = "diagnostics"))]
-        let want_capture = false;
+        let want_capture = want_save;
         let slot = if free_present && !want_capture {
             let finished = FINISHED.load(Ordering::Acquire);
             p.ahead
@@ -9459,7 +9453,6 @@ impl Host {
                 drop(presenter);
                 return scene.and_then(|s| self.present(s.0, s.1, frame)).map(|_| ());
             }
-            #[cfg(feature = "diagnostics")]
             let capture = if want_save {
                 list.ResourceBarrier(&[transition(&back, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let capture = crate::capture::read_back(&self.device, list, &back);
@@ -9468,8 +9461,6 @@ impl Host {
             } else {
                 None
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             list.ResourceBarrier(&out);
             copy.close();
             if let Some(i) = slot {
@@ -9479,12 +9470,8 @@ impl Host {
                 self.execute(&[&p.copy]);
             }
             // As in `present`: the capture reads what the copy wrote.
-            #[cfg(feature = "diagnostics")]
-            if capture.is_some() {
-                self.wait_in_flight();
-            }
-            #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
+                self.wait_in_flight();
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             let flags = if p.presents_tearing {

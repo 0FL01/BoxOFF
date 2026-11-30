@@ -14,7 +14,7 @@ negative result counts; a preset, loading-screen FPS or a cross-scene ratio does
 | Outcome | Acceptance and primary evidence | Status |
 |---|---|---|
 | P0 (user §P0) | Pin upstream ancestry, effective flags and build profile; clean release and isolated upstream/Legendary reference measurements, same own save/scene, console, output/render scale, interleaved A/B/A; record unavailable comparisons separately | in_progress |
-| P1 (user §P1) | Establish eligibility and real path use for relay/submit/thread/thin, placed, cold skip, WC no-back and heap worker; one change per arm, with bytes/submissions/fences/correctness/pressure. Series S and resolution arms are workload scaling, not runtime wins | pending |
+| P1 (user §P1) | Establish eligibility and real path use for relay/submit/thread/thin, placed, cold skip, WC no-back and heap worker; one change per arm, with bytes/submissions/fences/correctness/pressure. Series S and resolution arms are workload scaling, not runtime wins | in_progress; eligibility audited, A/B/A pending |
 | P2 (user §P2) | Existing gameplay RGP: per-SE INFO classification and bounded AMD 0.1.6 streaming aggregates, queue/SPM observations and attribution/quality limits. Stop at actionable coarse evidence; no new decoder/full instruction export | verified; [streaming evidence](gpu-profiling.md#p2-streaming-aggregation) |
 | P3 (user §P3) | Compare native placed-memory companions and lazy-readback donor; measure CPU demand for GPU-written pages before overwrite/remap and prototype an evidence-backed copy-elimination path without weakening correctness guards | in_progress |
 
@@ -73,6 +73,16 @@ First local checkpoint (`boxon-performance-pivot`, external):
 | Prep with new isolated caches | Target `eb959ad9b1480a43`, lanes 32–64, 2,294,784 views, 2,048 samplers, native16; 2,885 recipes matched, 2,557 built / 293 loaded, 35 unsupported, 0 missing; only declarative recipes copied |
 | `clean-release-startup` | Isolated prefix and data copied from one immutable, hashed private save seed. 55 s bound/124, no prompt injection, no captures, RGP, GPU timing or DRED; no game-world result. Three resolution sites applied, actual presenter 1920×1080, Series X. Do not count the 13-draw account/menu-rate intervals as gameplay |
 | Guard baseline | Patched Mesa 26.3.1; raw typed loads, publish-safe and write marks retained; relay, submit thread, thin lists, placed, cold skip, WC no-back, heap worker and sweeping explicitly 0 |
+| `release-want-scene-series-x` | Opt-in release `want`/`stop` prototype built, diagnostics configuration checked, same full cache target and repeat warm: 2,850 loaded, 0 built, 3,099 DXIL hits/0 misses. 300 s/124. Verified boot, cutscene and room tutorial from copied save data after one visually gated process-contained Enter. `stop` was consumed; a later `want` remained unconsumed with no extra PNG. No FPS accepted: late Enter and not a matched scene window |
+
+At native 1080p, the old 4K-relative template did not cover the same title UI
+pixels. The capture-only observer now uses the actual 1080p regions. Tested
+against five real account-prompt positives and logo/loading negatives; the
+movement-prompt crop recognizes the tutorial in the room (IoU 0.999, error 3.27)
+without relaxing thresholds. Use a fresh account match before one `KEYS_FILE`
+Enter, then the same room/camera and consecutive movement tutorial observations
+before disarming `VICTORY_CAPTURE`. Exclude the first report interval crossing
+disarm. No diagnostics build, RGP, timing or per-frame capture in the window.
 
 ## P1: eligibility before toggling
 
