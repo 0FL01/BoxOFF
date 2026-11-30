@@ -568,7 +568,6 @@ impl Memory {
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
-                if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
                 if has(ash::khr::fragment_shader_barycentric::NAME) { exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr()); g2 = g2.push_next(&mut bary); }
                 if has(ash::khr::shader_quad_control::NAME) { exts.push(ash::khr::shader_quad_control::NAME.as_ptr()); g2 = g2.push_next(&mut quad); }
                 if has(ash::khr::shader_maximal_reconvergence::NAME) { exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr()); g2 = g2.push_next(&mut maxrec); }
@@ -594,7 +593,7 @@ impl Memory {
                 // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
                 // (resource.c:8505-8540, without format).
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
-                // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
+                // All queried core features stay on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
                 // Device memory by owner (UMEM_MEMREPORT=1, diagnostics; memreport.rs): full_features devices only.
@@ -606,6 +605,13 @@ impl Memory {
                 let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
                 if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
                 instance.get_physical_device_features2(pdev, &mut g2);
+                if has(ash::ext::mesh_shader::NAME) {
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh));
+                    // This device does not enable primitiveFragmentShadingRate (VUID 07033).
+                    mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+                    exts.push(ash::ext::mesh_shader::NAME.as_ptr());
+                    g2 = g2.push_next(&mut mesh);
+                }
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }

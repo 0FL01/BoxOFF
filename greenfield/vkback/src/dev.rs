@@ -1,5 +1,5 @@
-//! Vulkan instance/device with every feature RADV offers (the title's shaders
-//! need bindless arrays, BDA, the memory model, typed UAV access).
+//! Vulkan instance/device for the renderer (the title's shaders need bindless
+//! arrays, BDA, the memory model and typed UAV access).
 use ash::{Device, Entry, Instance, vk};
 
 pub struct Dev {
@@ -75,7 +75,7 @@ impl Dev {
             let mut pexf = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
             }
@@ -83,6 +83,10 @@ impl Dev {
                 f2 = f2.push_next(&mut pexf);
             }
             instance.get_physical_device_features2(phys, &mut f2);
+            instance.get_physical_device_features2(phys, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh));
+            // Same mesh contract as umem: no primitiveFragmentShadingRate dependency (VUID 07033).
+            mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+            f2 = f2.push_next(&mut mesh);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
             let prio = [1.0f32];
             let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];

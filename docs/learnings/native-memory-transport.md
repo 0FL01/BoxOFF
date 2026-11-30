@@ -8,6 +8,23 @@ The sparse buffer repair passed source review, final hardware byte checks and a 
 promotion is recorded in the goal. Linear-image external-memory and lifetime gates remain open.
 No new memory FPS gain is claimed.
 
+### Device initialization is not sparse-window qualification (2026-12-01)
+
+The full-feature shared and standalone renderer device constructors query mesh
+capabilities but do not enable primitive fragment shading rate. Enabling all
+queried mesh bits together violated
+`VUID-VkPhysicalDeviceMeshShaderFeaturesEXT-primitiveFragmentShadingRateMeshShader-07033`.
+They now clear only that unused dependent bit. Mesh/task and the other queried
+features are unchanged. Any future primitive-shading-rate path must enable and
+check the actual dependency, not just detect hardware support.
+
+Both actual root constructors passed on Navi22 with VVL loaded and no reported
+validation warnings or errors (`E/mesh-device-fixed-vvl.txt`). The probe creates
+no sparse windows. The separate 128 GiB buffer valid-usage failure against the
+driver's 4 GiB−4 `maxBufferSize` and the 64 KiB sparse granule versus umem's 4 KiB
+mapping contract remain open; see the active goal. The historical threading
+diagnostic below has its own [device-idle fix](native-queue-idle.md).
+
 ## Exported backing must be declared on sparse aliases
 
 Reference: Vulkan `VkSparseMemoryBind`, VUID-memory-02730; sparse resource aliasing rules and
