@@ -412,7 +412,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     backend2544 identifier successes/10 compile-required fallbacks. New-driver
     synthetic bindless/RGP/all-SE native quality and AMD0.1.6 agree (all3 tiny
     captures have0 instruction samples, not nonzero timing evidence).
-    One300 s patched gameplay attempt is active. P2 guard is false on actual Navi22 (noncoherent=1),
+    Patched-frame103301 completed300 s/124, helpers0/0 and binary/driver/HUD
+    integrity passed. Movement tutorial6051 IoU1/error1.08 gates16 recorded L/S
+    pulses and coherent camera/room response6088/6119. Trigger10:36:54 saves
+    frame6124 RGP687084388 bytes. Native quality export times out180 s before
+    JSON; official AMD0.1.6 decodes in9.60 s but reports3 info records whose
+    codes must be checked before metrics. P2 guard is false on Navi22 (noncoherent=1),
     so exact lazy-L2 donor path is a no-op here and is not imported. P3 remains
     a comparison only, not an approved Wine/VKD3D/memory-backend replacement.
 
@@ -515,13 +520,26 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
    VKD3D and Mesa caches, only declarative recipes copied, no opaque cache transfer.
    Ordinary/RGP/repeat offline warm is complete and new-driver synthetic RGP gate
    passes (0 instruction samples; prior nonzero AMD validation remains separate).
-   One300 s patched-frame game is active with unchanged79c35db executable,
+   One300 s patched-frame103301 game completed with unchanged79c35db executable,
    fresh config/full-target/binary+driver SHA checks and same128 MiB/SE timing-on
    capture mode; PER_SUBMIT unset. Two consecutive system attempts lacked
    capture: no blind third system rerun. The observed later cellmate tutorial is
    now an exact alternate template in the same helper (2 positives/5 negative
    loading/menu/cutscene frames pass, thresholds unchanged); it does not bypass
-   fresh capture or finite KEYS_FILE control. R22 remains open.
+   fresh capture or finite KEYS_FILE control. It now passes the ORIGINAL movement
+   tutorial and saves one687 MB RGP after finite recorded control. No new game is
+   needed. Native quality export hits180 s timeout without JSON. Container-only
+   info succeeds:2 SE/528895712 SQTT bytes/2005 CO+PSO+loader/394 queue events/
+   14 derived-SPM counters. A25 s CPU diagnosis samples72.53% in native decode_sqtt,
+   RSS6.84 GiB already; container loading is not the blocker. Official AMD0.1.6
+   decodes in9.60 s/RSS1.34 GiB with112238 traced waves/124645705 instructions,
+   but3 info codes require checking and PCs are unidentified. Next use the existing
+   AMD adapter per SE to expose those codes; OpenRGP container/SPM + existing PAL
+   reader can be used without the impractical full native walk. No custom decoder.
+   Last10 interval frame160.15 ms/prepare61.3/copy22.55, PSS9082 MiB last;
+   process swap405 MiB appeared, unlike older zero-swap controls. These are
+   diagnostic/history-confounded figures, not patched-driver FPS improvement.
+   R22 remains open; exact guest indexing/labels and hardware bottlenecks pending.
   Touch RADV trigger only after confirmed tutorial/control.
   PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
   Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling

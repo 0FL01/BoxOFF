@@ -1367,6 +1367,32 @@ template supplements the movement prompt (2 positives,5 menu/loading/cutscene
 negatives pass with unchanged thresholds); only a fresh match and the existing
 finite process-contained control probe may touch the trigger. No trace is assumed.
 
+`night-rgp-patched-frame-103301` has now completed300 s/124, helpers0/0,
+binary/driver/HUD/template integrity all pass. Observer Enter23706 ms is recorded.
+Fresh **movement** tutorial6051 matches IoU1/error1.08;16 L/S pulses at~219–229 s
+are recorded and6088/6119 show coherent camera/room response. Trigger at10:36:54
+produces **diag.exe frame6124 RGP,687084388 bytes**, retained outside the repo.
+The alternate cellmate template was not needed for this successful control gate.
+This is the first confirmed gameplay hardware capture, not yet a validated decode.
+
+Native OpenRGP quality export (16 GiB virtual-memory bound) **times out after180 s
+with no JSON/stderr**. Container-only `info` succeeds:2 SE/528895712 bytes SQTT,
+2005 code objects/loader/PSO records,394 queue events and14 derived-SPM counters.
+A separate25 s CPU diagnosis has72.53% self in decode_sqtt, already6.84 GiB RSS;
+container reading is not the blocker. Official AMD0.1.6 via the existing donor
+adapter completes in**9.60 s,1.34 GiB RSS**,112238 traced waves/124645705
+instructions. It reports3 INFO records and unidentified PCs: expose/check the
+codes per SE before claiming quality or interpreting instruction percentages.
+The full native multi-export/ISA walk is not an appropriate next step at this
+trace size. Keep OpenRGP for container/SPM, official AMD adapter for streaming
+decode and existing LLVM PAL reader for metadata; no replacement SQTT code.
+
+Latest last10 interval medians: frame160.15 ms,prepare61.3,copy-back22.55 ms at55 MB;
+RSS10215.5/PSS9082.2 MiB last, PSS9832.8 peak. Process swap reaches~405 MiB,
+unlike earlier zero-swap controls; whole-machine pressure/scene progression and
+capture overhead prevent a driver FPS-ratio claim. Basic control/correctness in
+this room is verified, not universal rendering correctness or playable performance.
+
 #### P2/P3 applicability decisions (no transfer)
 
 Actual RADV device info: **Navi22,12 TCC blocks,8 RB,tcc_rb_non_coherent=1**.
