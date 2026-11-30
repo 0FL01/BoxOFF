@@ -36,10 +36,11 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P1/P3 placed-memory correctness/repeatability.** Hardware and
-  gameplay eligibility pass. In the first controlled pair, A passes but B does
-  not pass visual equivalence. Run the reverse A′ with the same layer, conditions
-  and visual gate to check repeatability. No placed-memory FPS ratio yet.
+- **Target: P0 reference preparation.** Placed-memory is functional but its
+  first controlled comparison has no visually equivalent B; the reverse A′
+  reproduces A. Keep placement off. Finish the upstream prep-only scanner
+  test and native Legendary book smoke before claiming reference coverage.
+  The next independent runtime experiment is `COLD_SKIP`, not a flag bundle.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -167,9 +168,9 @@ arm; relay-dependent switches need an already separately measured relay control.
 | `WC_NO_BACK` | Deferred shader write, WC range endpoints, default ≥64 KiB and known guarded/watched card **or sparse** shadow. Sparse eligibility means zero card bytes alone does not disprove it. Require exact skips/exclusions plus correctness evidence, not just lower copy-back totals. |
 | `HEAP_WORKER` | Eligible staged bindless texture, actual worker/queue creation, dirty refresh and texture in `COMMON` for COPY. DIRECT is fence-gated on COPY work; distinguish actual COPY batches from pre-detile and inline fallback using diagnostic counters. |
 
-The first structural candidate is the [placed-memory eligibility run](#p3-copy-elimination-not-a-faster-copy-primitive)
-after its hardware synthetic pass. A lower-risk independent candidate is
-`COLD_SKIP=0/1/0`, relay off. Verify nonzero skipped pages in a separate diagnostic
+The first structural candidate, [placed-memory](#p3-copy-elimination-not-a-faster-copy-primitive),
+is exercised but not accepted for performance or enabled by default. The next
+independent candidate is `COLD_SKIP=0/1/0`, relay off. Verify nonzero skipped pages in a separate diagnostic
 witness, then test whether lower preparing and frame time exceed control spread
 with comparable work and no scene/control or tail regression. Neither arm is a
 measured win yet.
@@ -247,6 +248,16 @@ The sequence stopped before A′; the unchanged reverse control is a separate
 repeatability check. The brightness difference is observed, but neither a
 placed-induced rendering defect nor ordinary exposure drift is established.
 
+`placed-aba-A2` passes the unchanged gate with zero placed bytes and six clean
+intervals: **146.75 ms/frame**, 50.0 preparing, 14.6 copy-back at 42.15 MB,
+4,976 draws / 354.5 drops, no compile or pipeline wait. A and A′ differ by
+3.60 ms (2.5% of their midpoint); the stationary image differs by 0.86 RGB
+levels on the room anchor and 0.76 on the fixed bunk-side crop. B versus A′
+differs by 8.41 and 19.02 on those crops. Both controls record only startup A,
+no movement. This narrows the repeatability envelope but does not establish
+the cause of the rejected B or admit a placed-memory performance ratio. Keep
+the default unchanged; do not erase the visual mismatch to award a speedup.
+
 **Measurement before switching to lazy copy-back:** keep eager `Shadow::sparse_back`
 and sample successful changed-data landings, not submitted marks or runtime merge
 reads. Track a bounded cohort by section/page, mapping generation and completed
@@ -260,11 +271,14 @@ eligible/total landed bytes. Keep completion publication after landing and
 preserve three-way merge, fences, alias and retirement guards. First prove the
 classifications and byte parity synthetically. No demand fraction is available yet.
 
-An external synthetic fixture has passed source-only checks. Its test uses
-a real fenced D3D12 copy and an eagerly landed private section; asserts six
-versions, attributed title read-first versus host-read/store censoring, unread
-whole overwrite and same-VA remap, and byte parity through a side alias. These
-are test assertions until the hardware run succeeds. No live title page is
-instrumented: first require an exclusive section/page-generation lease spanning
-landing, alias publication, kernel I/O and remap. A callback after `write_beside`
-alone cannot pin the title VA or establish the access denominator.
+The external synthetic fixture passes **1/1 under Proton on RX 6700 XT**
+(`demand-synthetic/run.log`, 0.57 s). The D3D12 copy/fence and eager private
+section landing preserve full-page bytes in six scripted versions: two
+attributed title read-first, one runtime-read-censored, one store-censored,
+one unread full overwrite and one unread remap with identical numeric VA and
+new backing. The side-alias comparison yields no title-demand event. This
+validates the measurement primitive, **not** the game's read-demand fraction.
+No live title page is instrumented. First require an exclusive
+section/page-generation lease spanning landing, alias publication, kernel I/O
+and remap. A callback after `write_beside` alone cannot pin the title VA or
+establish the access denominator.
