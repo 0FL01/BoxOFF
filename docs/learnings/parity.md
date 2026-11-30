@@ -6,6 +6,10 @@ for it. vkback must now do that work itself. Update a row in the same commit tha
 
 ## Current state
 
+- **Phoenix sparse-buffer transport (2026-11-30):** native umem windows now declare the DMA_BUF
+  export handle of their existing chunk backing, query the exact external-buffer combination and
+  require/enable sparse alias residency. This is a Vulkan contract repair, not a D3D12 shadow port
+  or a memory-placement change. [Qualification and separate linear-image limits](native-memory-transport.md).
 - Audit of greenfield/main **9fa32428**, read-only, no runs. vkback paths are under `greenfield/`:
   `vkback/src/...`, `frame/src/...` and `umem/src/...`. vkd3d-proton is the fork at
   `<vkd3d-proton checkout>/libs/vkd3d` (fa4d61c1), read from source.

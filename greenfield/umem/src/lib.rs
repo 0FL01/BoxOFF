@@ -6,6 +6,7 @@
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
 mod freelist;
+mod external;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
@@ -509,6 +510,7 @@ impl Memory {
             let sparse_ok = {
                 let f = instance.get_physical_device_features(pdev);
                 f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE
+                    && f.sparse_residency_aliased == vk::TRUE
             };
             let capture_replay = sup12.buffer_device_address_capture_replay == vk::TRUE;
             // Timeline semaphores: sparse binds are ordered on the GPU (`binds`).
@@ -525,7 +527,7 @@ impl Memory {
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
             }
             let feats = vk::PhysicalDeviceFeatures::default()
-                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok).sparse_residency_aliased(sparse_ok);
             let device = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -595,7 +597,7 @@ impl Memory {
             let fdx = ash::khr::external_memory_fd::Device::new(&instance, &device);
 
             if !(sparse_ok && capture_replay) {
-                return Err(Error::Setup("umem needs sparse binding + capture replay (the title windows)".into()));
+                return Err(Error::Setup("umem needs sparse binding + buffer residency + aliased residency + capture replay (the title windows)".into()));
             }
             let sparse_queue = match bind_qf {
                 Some(b) => device.get_device_queue(b, 0),
@@ -735,21 +737,21 @@ impl Memory {
         let _t = crate::span!("vk new_chunk");
         let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
         let ty = self.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
+        use vk::BufferUsageFlags as U;
+        let usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
+            | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
+            | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER;
+        // Reject an unsupported external resource before allocating its backing.
+        let mut ext = external::buffer_info(&self.instance, self.pdev, vk::BufferCreateFlags::empty(), usage)?;
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut exp = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            .handle_types(external::HANDLE);
         let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
             .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None)
             .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
                 { Error::OutOfMemory(kind) } else { e.into() })?;
-        let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        use vk::BufferUsageFlags as U;
         let buffer = match self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
-            .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-                | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
-                | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
-            .push_next(&mut ext), None) {
+            .usage(usage).push_next(&mut ext), None) {
             Ok(b) => b,
             Err(e) => { self.device.free_memory(memory, None); return Err(e.into()); }
         };
@@ -759,7 +761,7 @@ impl Memory {
         if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) { return Err(fail(e.into())); }
         let da = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
         let fd = match self.fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory)
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) {
+            .handle_type(external::HANDLE)) {
             Ok(fd) => fd,
             Err(e) => return Err(fail(e.into())),
         };
@@ -927,13 +929,15 @@ impl Memory {
         let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
         use vk::BufferUsageFlags as U;
+        let flags = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
+            | vk::BufferCreateFlags::SPARSE_ALIASED | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+        let usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
+            | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER;
+        // Shared exported backing needs the same external declaration on every sparse alias.
+        let mut ext = unsafe { external::buffer_info(&self.instance, self.pdev, flags, usage)? };
         let buffer = unsafe {
             self.device.create_buffer(&vk::BufferCreateInfo::default().size(WIN_SIZE)
-                .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
-                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
-                .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-                    | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER)
-                .push_next(&mut cap), None)?
+                .flags(flags).usage(usage).push_next(&mut cap).push_next(&mut ext), None)?
         };
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.

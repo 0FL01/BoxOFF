@@ -341,7 +341,7 @@ if not fs: sys.exit('no frames in the window')
 pc = lambda q: fs[min(len(fs) - 1, int(q * len(fs)))]
 over = [x for x in frames if x['f'] > MIN]
 print(f'{len(fs)} frames, world {A:.0f}..{min(B, frames[-1]["w"]):.0f} s: mean {sum(fs)/len(fs):.1f} ms ({1000*len(fs)/sum(fs):.2f} fps), '
-      f'p50 {pc(.5):.1f} p90 {pc(.9):.1f} p99 {pc(.99):.1f} max {fs[-1]:.1f}; over {MIN:g} ms: {len(over)} frames '
+      f'p50 {pc(.5):.1f} p90 {pc(.9):.1f} p95 {pc(.95):.1f} p99 {pc(.99):.1f} max {fs[-1]:.1f}; over {MIN:g} ms: {len(over)} frames '
       f'({100*len(over)/len(fs):.1f} %), {sum(x["f"]-MIN for x in over):.0f} ms above the line')
 mean = lambda k, fr_: sum(y[k] for y in fr_) / max(1, len(fr_))
 print(f'per frame (mean): renderer busy {mean("r", frames):.1f}, title wait {mean("tw", frames):.1f}, GPU busy {mean("g", frames):.1f} ms; '
@@ -355,7 +355,7 @@ print(f'frames with fresh shader work (exempt, not counted above): {len(ovlf)}, 
       f'{sum(1 for x in ovlf if x["f"] > MIN)} over {MIN:g} ms; PE cache misses {sm("pexl")}, vkback translations {sm("xl")}, '
       f'pipelines made {sm("pipe")}' + (f'; world {ovlf[0]["w"]:.1f}..{ovlf[-1]["w"]:.1f} s' if ovlf else ''))
 qs = sorted((b - a_) / 1e6 for a_, b in zip(qpres, qpres[1:]) if A <= (b - world) / 1e9 < B)
-if qs: print(f'display side (qpresent): {len(qs)} shown, p50 {qs[len(qs)//2]:.1f} p90 {qs[int(.9*len(qs))]:.1f} p99 {qs[int(.99*len(qs))]:.1f} max {qs[-1]:.1f} ms')
+if qs: print(f'display side (qpresent): {len(qs)} presentation attempts, p50 {qs[len(qs)//2]:.1f} p90 {qs[int(.9*len(qs))]:.1f} p95 {qs[int(.95*len(qs))]:.1f} p99 {qs[int(.99*len(qs))]:.1f} max {qs[-1]:.1f} ms')
 cl = collections.defaultdict(lambda: [0, 0.0])
 for x in over: cl[x['cls']][0] += 1; cl[x['cls']][1] += x['f'] - MIN
 print(f'classes of the frames over {MIN:g} ms (frames, ms above the line): ' + ', '.join(f'{k} {v[0]} ({v[1]:.0f})' for k, v in sorted(cl.items(), key=lambda z: -z[1][1])))

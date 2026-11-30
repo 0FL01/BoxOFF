@@ -7,8 +7,9 @@ Status: **open — architectural priority for sustained 30+ rendered FPS**.
 Evidence checkpoint: 2026-11-30, Boxon [1c5f394](https://github.com/0FL01/Boxon/commit/1c5f39447c3f3ee41f09a1b56fc671916b9d98ec).
 This is the durable problem statement, not a run authorization, implementation
 specification, or claim that one memory change guarantees 30 FPS. The
-[active native Vulkan goal](goals/2026-11-30-native-vulkan.md)
-owns execution, experiments and checkpoints. Revise the solution as evidence
+[native memory residency goal](goals/2026-11-30-native-memory-residency.md)
+owns current execution, experiments and checkpoints; the [cutover goal](goals/2026-11-30-native-vulkan.md)
+retains bring-up history. Revise the solution as evidence
 changes; keep the problem open until its performance and correctness are measured.
 
 ## The root problem
