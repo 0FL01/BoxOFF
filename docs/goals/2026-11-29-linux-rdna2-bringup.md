@@ -401,8 +401,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Evidence: matching26.3.1 stock/patched RADV-only Release builds/install-prefixes
     pass in `.artifacts/mesa`; archive SHA verified, P0 patch byte-identical to
     donor, separate source trees/builds. Both load via process-local VK_DRIVER_FILES
-    on NAVI22 and advertise descriptor_heap. No system installation. New coherence
-    regressions and existing GPU checks are next; no adoption/performance claim yet.
+    on NAVI22 and advertise descriptor_heap. Final nonvacuous reproduction: stock
+    typed68608/raw-setting67584 stale reads of163840 each, patched0 in all3 cases;
+    image case0 on both. Every lane's8-round completion marker checked on each
+    dispatch. Existing bindless1 + d16 typed/raw2 pass on both; native shader273/0/6
+    ignored, Windows test build passes. Ignored default input profile now selects
+    patched driver with fresh external caches; system binary/profile retained.
+    No runtime executable rebuilt. Ordinary/RGP/repeat matching warm is active
+    before any patched game. P2 guard is false on actual Navi22 (noncoherent=1),
+    so exact lazy-L2 donor path is a no-op here and is not imported. P3 remains
+    a comparison only, not an approved Wine/VKD3D/memory-backend replacement.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -497,10 +505,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
    Captures show room progression and input record contains other keys not requested
    by observer; do not claim autonomous control or hardware metrics for this run.
    Latest user prioritizes R23: matching26.3.1 stock/patched builds now pass.
-   Next compile/run the new cross-wave image/texel-buffer reproduction (typed/raw
-   arms) and existing GPU regressions, with independent synthetic driver caches.
-   Before a patched game: validated profile, matching offline preparation, then
-   bounded game capture through a fresh confirmed tutorial gate. R22 remains open.
+   New cross-wave tests reproduce stock failures and pass patched with per-lane
+   execution sentinels; existing bindless/d16 and native checks pass (see R23).
+   Patched driver selected by ignored default profile; fresh external Boxon PSO,
+   VKD3D and Mesa caches, only declarative recipes copied, no opaque cache transfer.
+   Ordinary/RGP/repeat offline warm is active. After success, bounded patched game
+   using the unchanged79c35db executable. Two consecutive system attempts lacked
+   capture: no blind third system rerun. The observed later cellmate tutorial is
+   now an exact alternate template in the same helper (2 positives/5 negative
+   loading/menu/cutscene frames pass, thresholds unchanged); it does not bypass
+   fresh capture or finite KEYS_FILE control. R22 remains open.
   Touch RADV trigger only after confirmed tutorial/control.
   PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
   Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling

@@ -1308,3 +1308,61 @@ for non-L2 destination consumers (including indirect/host/transfer), and drains
 pending WB at command-buffer end. Navi22 eligibility depends on the measured
 tcc_rb_non_coherent field, not merely GFX10.3. Queue/secondary-buffer/readback
 correctness and actual RGP writeback cost are unvalidated; do not enable it here.
+
+#### P0 hardware result and baseline adoption
+
+Final `coherence-sentinel-results.json` (not the earlier exploratory build) proves
+all1024 lanes finished8 rounds in each of20 dispatches, per case. Each lane writes
+a nonzero completion marker into a separate output half; readback lengths, markers
+and stale-count bounds are checked. Missing hardware is an error, not a skip.
+
+| Same test executable / RX6700XT | Stock26.3.1 stale /163840 | Patched26.3.1 stale /163840 |
+|---|---:|---:|
+| Typed R16_UINT texel-buffer | 68608 | **0** |
+| Same program, RAW_TYPED_LOADS enabled | 67584 | **0** |
+| Storage-image cross-wave case | 0 | **0** |
+
+Stock exits101 with exactly the two texel-buffer failures; patched has **3/3
+passing**. Initial pre-sentinel counts were69632/70656; scheduling-dependent counts
+are not deterministic or performance metrics. Existing bindless **1/1** and d16
+typed/raw **2/2** pass on each driver. Native shader suite **273 passed,6 ignored**;
+the Windows shader test binary cross-build passes. Test commands/logs/binaries and
+SHA manifests are in `.artifacts/mesa/tests`; synthetic-only WRITE_MARKS=0 preserves
+the existing test binding ABI, not a gameplay change. This reproduces a real
+coherence failure missed by the small existing d16 test; it does not prove every
+image format or in-game mouth deformation is fixed. RAW_TYPED_LOADS remains on.
+
+The ignored default input profile now chooses **26.3.1-boxon-nir-image-mm** via
+VK_DRIVER_FILES (and matching VK_ICD_FILENAMES), with separate external Mesa,
+VKD3D and Boxon cache roots. `.env.boxon-mesa` selects the retained stock/patched
+arms; `.env.boxon-input.system-radv` preserves the old profile. Explicitly unset
+inherited VK_DRIVER_FILES/VK_ICD_FILENAMES when selecting the system control.
+System driver SHA is unchanged. The marks-off experiment points to a new,
+**unprepared** PSO namespace rather than invalidating its historical cache.
+Only declarative used-pipelines.bin is copied for preparation; no old opaque
+driver, shader or pipeline blobs are moved/renamed between namespaces.
+The archived79c35db game binary/PDB/SHA stays fixed; new tests do not rebuild it.
+Matching ordinary/RGP/new-process-repeat warm is running before a patched game.
+No gameplay FPS or RGP hardware gain is claimed by this adoption checkpoint.
+
+#### P2/P3 applicability decisions (no transfer)
+
+Actual RADV device info: **Navi22,12 TCC blocks,8 RB,tcc_rb_non_coherent=1**.
+The exact xmem `cd811c1b5ce8` lazy-L2 guard requires GFX9 or GFX10+ with
+`!tcc_rb_non_coherent`; it is therefore **false here**. Importing those two diff
+sections would be a no-op on this card. Do not remove the guard to manufacture
+an experiment; there is no RGP writeback-cost evidence yet. No lazy-L2 code or
+option is enabled in the new baseline, and no indirect/queue/readback correctness
+claim is inferred from a dormant path.
+
+P3 donor anoyarou/rx9070xt-wine pinned at
+`8ca47229ef9aad7f1d333f7c5dffff3a2a8ff785` has three coupled Wine/VKD3D patches:
+sealable section memfds, host external_memory_dma_buf enablement, udmabuf section
+import plus OpenExistingHeapFromFileMapping importing the section rather than a
+temporary userptr view. This preserves existing section backing and requires
+matching handle/size/seal/lifetime semantics in Wine and VKD3D; having /dev/udmabuf
+alone is not verification. Boxon's optional port_placed instead maps a new L0
+allocation over a title reservation using map_memory_placed; it does not import
+an existing arbitrary section. Xmem's custom RADV alias pNext/GPU mirror arena is
+a third, non-equivalent ABI. P0 requires none of them; no shim, Wine, VKD3D or
+placed-memory mode changed. Keep this future memory-backend lead separate.

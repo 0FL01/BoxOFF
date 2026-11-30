@@ -31,3 +31,22 @@ for stock/patched arms; never copy opaque cache blobs between them. Keep Boxon
 translation settings, prefix, input/recording and RAW_TYPED_LOADS unchanged for
 game comparisons. A successful build is not a correctness or performance result;
 see `docs/goals/2026-11-29-linux-rdna2-bringup.md` for current validation status.
+
+## Coherence reproduction
+
+Cross-build the existing shader test target (no game/runtime rebuild needed):
+
+```sh
+cargo xwin test --release --target x86_64-pc-windows-msvc \
+    -p victory-shader --lib --no-run
+```
+
+Run the reported test executable through the existing prepared Proton/prefix,
+filter `emit::coherence_tests:: --nocapture --test-threads=1`, once per driver.
+Set `VICTORY_WRITE_MARKS=0` for the synthetic test binding ABI, and separate
+`MESA_SHADER_CACHE_DIR`/`VKD3D_SHADER_CACHE_PATH` per arm. Keep RGP and shader-dump
+variables unset. The tests select typed/raw lowering independently of the caller's
+RAW_TYPED_LOADS default and require real hardware/per-lane completion markers.
+Stock26.3.1 is expected to fail the reproduced texel-buffer checks on NAVI22;
+do not suppress these failures or report the small existing d16 test as equivalent
+coverage. Current measured results and limitations are in `docs/linux-rdna2.md`.
