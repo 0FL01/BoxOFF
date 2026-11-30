@@ -440,10 +440,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   previous tooling pause/report below is historical, not the current blocker.
   At09:27 ScreenSaver.GetActive returned false; no unlock/lock/focus/input was
   performed by this agent. Continue using only game-resource captures and KEYS_FILE.
-- R22 current next action: synthetic/AMD0.1.6 gate above is passed. Use pinned
-  OpenRGP (no Qt) for one300 s tutorial-gated gameplay frame trace, after fresh
-  baseline config/full-target and saved binary SHA checks. Reuse existing observer
-  and finite input probe; touch RADV trigger only after confirmed tutorial/control.
+- R22 current next action: synthetic/AMD0.1.6 gate above is passed. First300 s
+  gameplay attempt093848 ended124, observer0/profiler1: no Resolve/tutorial, no
+  input probe or RGP trigger/capture. Prompt Enter is recorded at33720 ms. Images
+  remain loading art; hundreds of pending pipelines and20–34 s pipeline waits
+  explain a failed scene gate, not a GPU-profile result. Config/full-target/SHA
+  passed, but prior full warm did not use RGP flags. A serialized600 s-bounded
+  offline `warm --used` WITH identical tracing flags is active (game-gate/warm-rgp.log).
+  Only if it succeeds: one600 s gameplay attempt justified by that measured compile
+  overhead, existing extended tutorial gate and finite probe; no further extension.
+  Touch RADV trigger only after confirmed tutorial/control.
   PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
   Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling
   limits and distinguish exact guest attribution from heuristic ISA matches.

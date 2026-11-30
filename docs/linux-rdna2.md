@@ -1172,3 +1172,19 @@ namespace, fresh config/full-key/SHA checks first. Existing observer triggers th
 RADV file only after tutorial-gated finite input completes. **Unset PER_SUBMIT**
 for gameplay; it captures every submission regardless of trigger. No source fix
 or FPS gain is claimed by this tooling checkpoint.
+
+`night-rgp-frame-093848` ended at300 s/124, observer0/profiler1. Fresh baseline
+config/full identity (`d31e24d39693c6e1`, lanes32–64/views2294784/samplers2048/
+native16=true) and archived binary SHA passed. Enter at33720 ms followed a fresh
+account-footer match. Captures remain loading art; no Resolve/tutorial match,
+no finite L/S probe, **no trigger and no .rgp**. The CPU profiler correctly refuses
+a scene sample. Runtime logs show hundreds of pending pipelines and20–34 s
+pipeline waits while translated-shader cache reports hits with0 misses. Profiling
+pipeline preparation is not equivalent to ordinary warming. Sampled RSS/PSS last
+9348.8/8421.7 MiB, swap0; driver local10559 of11137/system3546 MiB last. These
+loading figures cannot be compared to gameplay as a memory or performance gain.
+
+Next gate is full `warm --used` under identical `MESA_VK_TRACE=rgp`, instruction
+timing and128 MiB/SE buffer (no trigger/PER_SUBMIT). Only on success, one600 s
+gameplay attempt to accommodate observed profiling compilation overhead, still
+tutorial-gated; do not relax phase validation or extrapolate synthetic bottlenecks.
