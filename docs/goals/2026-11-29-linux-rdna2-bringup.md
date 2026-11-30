@@ -407,8 +407,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     dispatch. Existing bindless1 + d16 typed/raw2 pass on both; native shader273/0/6
     ignored, Windows test build passes. Ignored default input profile now selects
     patched driver with fresh external caches; system binary/profile retained.
-    No runtime executable rebuilt. Ordinary/RGP/repeat matching warm is active
-    before any patched game. P2 guard is false on actual Navi22 (noncoherent=1),
+    No runtime executable rebuilt. Ordinary/RGP/repeat matching warm passes:
+    2877 recipes/2842 supported/35 unsupported, repeat3096 DXIL hits/0 misses;
+    backend2544 identifier successes/10 compile-required fallbacks. New-driver
+    synthetic bindless/RGP/all-SE native quality and AMD0.1.6 agree (all3 tiny
+    captures have0 instruction samples, not nonzero timing evidence).
+    One300 s patched gameplay attempt is active. P2 guard is false on actual Navi22 (noncoherent=1),
     so exact lazy-L2 donor path is a no-op here and is not imported. P3 remains
     a comparison only, not an approved Wine/VKD3D/memory-backend replacement.
 
@@ -509,8 +513,11 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
    execution sentinels; existing bindless/d16 and native checks pass (see R23).
    Patched driver selected by ignored default profile; fresh external Boxon PSO,
    VKD3D and Mesa caches, only declarative recipes copied, no opaque cache transfer.
-   Ordinary/RGP/repeat offline warm is active. After success, bounded patched game
-   using the unchanged79c35db executable. Two consecutive system attempts lacked
+   Ordinary/RGP/repeat offline warm is complete and new-driver synthetic RGP gate
+   passes (0 instruction samples; prior nonzero AMD validation remains separate).
+   One300 s patched-frame game is active with unchanged79c35db executable,
+   fresh config/full-target/binary+driver SHA checks and same128 MiB/SE timing-on
+   capture mode; PER_SUBMIT unset. Two consecutive system attempts lacked
    capture: no blind third system rerun. The observed later cellmate tutorial is
    now an exact alternate template in the same helper (2 positives/5 negative
    loading/menu/cutscene frames pass, thresholds unchanged); it does not bypass

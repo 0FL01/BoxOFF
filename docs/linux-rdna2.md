@@ -1345,6 +1345,28 @@ The archived79c35db game binary/PDB/SHA stays fixed; new tests do not rebuild it
 Matching ordinary/RGP/new-process-repeat warm is running before a patched game.
 No gameplay FPS or RGP hardware gain is claimed by this adoption checkpoint.
 
+Patched offline preparation has now completed: all**2877 recipes matched**,35
+known unsupported,0 missing shaders. Fresh namespace ordinary warm builds2554 /
+loads288 host PSOs and translates3096 needed DXIL entries. Matching RGP warm then
+builds0 /loads2842 with**3096 DXIL hits,0 misses**, and a new-process repeat gives
+the same counts. Repeat VKD3D feedback:4193 cached SPIR-V stage loads,2544 successful
+module-identifier creations,10 compile-required fallbacks;2554 feedback durations
+sum822.19 ms, median0.271/max1.681 ms. No application-cache-hit bit is set; internal
+driver caching and parallel duration/wall-time limits still apply. This is warm
+of recorded recipes, not all possible future pipelines or zero backend compilation.
+
+New-driver synthetic `synthetic-patched-103241` bindless check passes and saves3
+RGP traces. Every SE decodes without desync/unknown/incomplete waves; native/AMD0.1.6
+agree exactly, but all3 tiny captures have**zero instruction samples**. This proves
+capture/backend/container compatibility, not a new nonzero timing cross-check or
+zero GPU work. Prior sampled55-wave/4016-instruction validation remains separate.
+One300 s patched gameplay attempt is active after fresh config/full-target/binary
+and driver SHA checks. Keep timing1/128 MiB per SE and `rgp,`+debug_utils, no
+PER_SUBMIT/shader dump/GPU_TIMING/DRED/STEP. An exact alternate cellmate-tutorial
+template supplements the movement prompt (2 positives,5 menu/loading/cutscene
+negatives pass with unchanged thresholds); only a fresh match and the existing
+finite process-contained control probe may touch the trigger. No trace is assumed.
+
 #### P2/P3 applicability decisions (no transfer)
 
 Actual RADV device info: **Navi22,12 TCC blocks,8 RB,tcc_rb_non_coherent=1**.
