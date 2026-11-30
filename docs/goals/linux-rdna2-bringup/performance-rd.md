@@ -131,6 +131,28 @@ this machine. Ancestor containment does not make feature sets, emitted shaders
 or workload coverage identical. The reference recipe or input gates are not
 reasons to stop useful independent work on the fork.
 
+**Smallest reference unlocks (prepared as procedures, not yet validated):**
+
+- Upstream counts 3,098/3,136 recipe-referenced containers. Its offline raw
+  DXBC scanner hashes the file suffix instead of the declared extent. The
+  CLI-only correction `2ccdaa4` applies cleanly to pristine `885ca1a`; build it
+  in a disposable **prep-only** export, require the full unchanged upstream
+  shader target and zero missing after `warm --used`. Keep the pristine
+  executable and source tree for launch. No new runtime preset follows.
+- Legendary must record its own pipeline book from an executed launch with
+  `VICTORY_PIPELINE_BOOK=1`, then warm the known/early intersection via
+  `warm --used`. A menu-only recording can establish book/worker plumbing,
+  not room coverage. Check actual selected work, refusal/hang counts and later
+  room coverage; a zero-work repeat alone does not prove successful warm.
+  Keep original shader containers and book data external and disable recording
+  in measured arms.
+- Upstream diagnostics have a `want` handler and the key-file transport
+  exists in release as well. Legendary diagnostics capture frames but lack
+  both that handler and a prompt-gated input file; timed `VICTORY_KEYS` is not
+  a readiness gate. A separate diagnostic witness cannot certify a later
+  stock process. If an opt-in same-process observer is needed, keep that
+  executable distinct from each pristine arm and explicitly label its results.
+
 ## P1: eligibility before toggling
 
 The isolated baseline explicitly leaves these paths off. Enable one mechanism per
