@@ -578,6 +578,13 @@ struct Retired {
     #[allow(dead_code)]
     object: Box<dyn std::any::Any>,
 }
+
+impl Retired {
+    fn ready(&self, finished: u64, now: u64) -> bool {
+        self.submission <= finished && now.saturating_sub(self.frame) >= KEEP_FRAMES
+    }
+}
+
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
@@ -613,9 +620,7 @@ fn bury(finished: u64) {
         // In the order they came: the old ones are at the front.
         let n = retired
             .iter()
-            .take_while(|r| {
-                r.submission <= finished && now.saturating_sub(r.frame) >= KEEP_FRAMES
-            })
+            .take_while(|r| r.ready(finished, now))
             .count();
         retired.drain(..n).collect()
     };
@@ -1079,6 +1084,34 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retired_owner_vectors_keep_every_owner_until_both_guards_pass() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Owner(Arc<AtomicUsize>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let owners = |n| (0..n).map(|_| Owner(dropped.clone())).collect::<Vec<_>>();
+        let retired = super::Retired {
+            submission: 41,
+            frame: 80,
+            object: Box::new((owners(3), owners(4))),
+        };
+        assert!(!retired.ready(40, 112), "age alone cannot release the owners");
+        assert!(!retired.ready(41, 111), "completion alone cannot shorten 32 frames");
+        assert!(!retired.ready(41, 79), "an earlier frame must not underflow");
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert!(retired.ready(41, 112));
+        drop(retired);
+        assert_eq!(dropped.load(Ordering::Relaxed), 7);
+    }
+
     #[test]
     fn chunks_trim_after_idle_window() {
         let (mut peak, mut window) = (0, 0);

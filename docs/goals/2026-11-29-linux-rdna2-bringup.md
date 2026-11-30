@@ -481,6 +481,31 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   existing descriptor checks, serialized builds/config/full identity validation
   then baseline300 s compare against032404, SWEEP back off and marks/card fixed.
   Judge actual PSS/allocation effects, not the smaller container count alone.
+  Prototype source is in descriptor/host.rs + host.rs. Windows
+  guard/ownership1 and existing descriptor30 tests pass; serialized release/diag
+  builds, configs, full prepared target identity and binary/PDB SHA checks pass.
+  Artifacts: boxon-night-retire-batch. Retire-batch034400 completed300 s (124),
+  helpers0/0, with matching finite control/visual response. Records peak974701
+  vs2223852 in032404; PSS peak9784.6 vs10161.5 MiB, but tileheaps3008 vs3264
+  and uploads988 vs1092 MiB final differ. Do not attribute the entire377 MiB
+  PSS change to this patch. An isolated native allocation check with the exact
+  production Retired layout/guards and identical2M pointer-sized owners measures
+  live requested bytes83108864→16000176 (about64 MiB metadata reduction),
+  enqueue allocations2000020→2, every owner retained through both guards.
+  Reverse old-v2 arm035154 completed300 s (124), helpers0/0, same control:
+  records return to2218085 peak/2201898 last, versus974701/971214 new. PSS
+  peak9930.2/last9827.4 versus9784.6/9784.6 MiB new; final anon6910.7 versus
+  6880.8 MiB. First old arm's much larger PSS is partly workload/history drift.
+  Reverse old frame201.05 vs new202.35 ms interval medians: NO FPS improvement
+  claim. Component allocation reduction and owner lifetime are validated;
+  commit this narrow metadata fix, not a broad leak/VRAM fix.
+  Next closes remaining R12 phase uncertainty: new validated binary marks-off
+  in its already-prepared261fa3ce7c86b0a8 namespace, after fresh config/full-key
+  checks.600 s specifically to seek the same jail-room tutorial/control phase;
+  extend tutorial gate/captures only within that fixed bound. Compare actual
+  matched gameplay images/input and memory/copy cost with new marked034400.
+  If no same phase within600 s, record the comparison limit; do not infer an
+  emitter defect or extend again. All other settings fixed, SWEEP0/card unchanged.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.

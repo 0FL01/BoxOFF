@@ -981,3 +981,44 @@ enqueue every element separately. Retaining those vectors as one tuple through
 the existing retirement queue can remove per-owner records/boxes without dropping
 any owner early; the guard is captured after collection. Validate ownership and
 both existing guards, then compare actual PSS/CPU, not merely fewer containers.
+
+### Descriptor-owner retirement prototype: component saving validated
+
+The prototype retains the two existing `keep_owner_batch` outgoing vectors as
+one tuple in the existing retirement queue, instead of allocating a separate
+`Box` and queue record for every element. All owners remain held. The unchanged
+submission/32-presented-frame predicate is shared with a new ownership/boundary
+regression; **1 new +30 existing descriptor tests pass** under Proton. Serialized
+release/diagnostics builds, configs, full prepared baseline identity and matching
+binary/PDB manifests pass. No shader, input, sweep, resource-eviction or budget change.
+
+`night-retire-batch-034400` completed300 s (124), helpers0/0, preserving prompt-gated
+camera/locomotion and coherent room captures. Compared with old032404: retirement
+containers peak **2223852→974701**, sampled PSS peak **10161.5→9784.6 MiB**.
+However final tileheaps **3264→3008 MiB**, upload **1092→988 MiB**, textures
+**7697→7754 MiB** differ; whole-run PSS is not an isolated377 MiB patch saving.
+Snapshots remain885 MiB and no GPU-lifetime guard was shortened. Interval frame
+medians209.85→202.35 ms are not a controlled FPS result.
+
+An external native counting-allocator component check uses the exact production
+Retired layout/guard with **the same2M pointer-sized owners** in both arms:
+live requested allocation bytes **83108864→16000176**, about **64 MiB less
+metadata**; enqueue allocation calls **2000020→2**. Every owner remains held
+until submission completion AND32 frames; all references release afterwards.
+This excludes allocator bookkeeping/RSS and is not a whole-game RAM measurement.
+The reverse old-v2 run `retire-old-reverse-035154` now completes300 s (124),
+helpers0/0, preserving the same tutorial-gated control response. Records return
+to **2218085 peak /2201898 last**, versus **974701 /971214** with batching.
+PSS is **9930.2 peak /9827.4 last MiB**, versus **9784.6 /9784.6** with batching;
+final anon6910.7 versus6880.8 MiB. The initial old arm's much larger PSS is partly
+history/workload drift, not a repeatable377 MiB saving. Reverse-old frame201.05
+versus new202.35 ms interval medians show **no established FPS improvement**.
+The narrow metadata reduction is supported by the component allocator measurement
+and repeatable container-count change, with control/lifetimes preserved. No broad
+leak or VRAM fix is claimed.
+
+Next, a600 s marks-off check with this same validated new binary (and freshly
+rechecked prepared marks-off identity) seeks the **same jail-room tutorial phase**
+to finish R12's visual comparison, rather than compare unrelated office/night
+frames. Longer observation is solely for slower unfiltered-copy progression;
+no extension beyond600 s or emitter bisect without a confirmed local defect.

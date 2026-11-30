@@ -2308,11 +2308,12 @@ impl HostHeap {
             }
             i = j;
         }
-        for old in retired_res {
-            crate::host::retire(old);
-        }
-        for old_tex in retired_tex {
-            crate::host::retire(old_tex);
+        if !retired_res.is_empty() || !retired_tex.is_empty() {
+            // Keep the already-collected owners together, rather than allocating
+            // one Box and queue record per displaced descriptor. Capture the
+            // usual submission + frame guards after every slot displacement;
+            // all owners remain held and all shard locks have been released.
+            crate::host::retire((retired_res, retired_tex));
         }
     }
 
