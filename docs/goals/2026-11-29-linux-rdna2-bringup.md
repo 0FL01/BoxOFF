@@ -1,7 +1,7 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
 Status: active
-Source: user P0–P5 compatibility/Quick Boot work packages and R7–R23 follow-ups
+Source: user P0–P5 compatibility/Quick Boot work packages, R7–R23 follow-ups and Performance R&D pivot
 Last updated: 2026-11-30
 
 ## Objective
@@ -19,9 +19,10 @@ contract before changing runtime, driver, input, caches or profiling scope.
 | Document | Owns |
 |---|---|
 | [Execution contract](linux-rdna2-bringup/contract.md) | Finish line, R1–R23 status ledger, constraints and change envelope |
+| [Performance R&D pivot](linux-rdna2-bringup/performance-rd.md) | Active P0–P3 research program, evidence and next checkpoint |
 | [Compatibility and control](linux-rdna2-bringup/compatibility.md) | Resolved stack/translator/ABI/storage/input outcomes and primary evidence |
 | [Memory and performance](linux-rdna2-bringup/memory-performance.md) | R11–R15/R21, measured component fixes and rejected/tradeoff experiments |
-| [GPU profiling](linux-rdna2-bringup/gpu-profiling.md) | R22 tools/cache gates, gameplay capture, **data-loss verdict**, attribution and next experiment |
+| [GPU profiling](linux-rdna2-bringup/gpu-profiling.md) | R22 tools/cache gates, gameplay capture, **data-loss verdict** and attribution limits |
 | [Mesa baseline](linux-rdna2-bringup/mesa-baseline.md) | R23 stock/patched builds, coherence regression, local adoption/preparation and deferred donors |
 | [Material history](linux-rdna2-bringup/history.md) | Completed milestones, superseded approval boundaries and historical limitations |
 | [Technical evidence log](../linux-rdna2.md) | Earlier source comparisons, preparation commands and detailed dated measurements |
@@ -50,24 +51,16 @@ contract before changing runtime, driver, input, caches or profiling scope.
   prepare61.3/copy-back22.55 ms; process swap~405 MiB. This is not a controlled
   FPS improvement over older scenes/drivers. CPU copying and expensive GPU work
   remain; SPM/PCIe/register-pressure findings are leads, not a final diagnosis.
-- **Execution:** no game, build or analysis job is active at this checkpoint.
-  Overnight timers remain done; this documentation cleanup launched no experiment.
+- **Execution:** the user grants standing authorization to launch games, profile
+  and prototype during performance R&D without asking again. The orchestrator
+  may use `general` subagents; game runs and full builds remain serialized.
+  Overnight timers remain closed.
 
 ## Current checkpoint
 
-- Targets: **R22**, providing evidence for R11/R23 rather than another preset.
-- Smallest next experiment: matching preparation and synthetic validation for
-  a **coarse, instruction-timing-off capture on both SE**, then at most one
-  ordinarily300 s tutorial/control-gated game. Explicit buffer budget; PER_SUBMIT
-  stays unset. This candidate was authorized under A3 but **has not been run**.
-- Expected evidence: per-SE decoder quality without DATA_LOST, explicit
-  incomplete/sample limits, machine-readable SPM/queue/occupancy scope and retained
-  labels. Check quality before using measurements or ranking shaders.
-- Attribution follow-up, not an untested performance fix: finish the external
-  guest-hash→cached DXIL→VKD3D hash/label index and prove
-  synthetic joins. [Detailed R22 handoff](linux-rdna2-bringup/gpu-profiling.md#next-checkpoint-and-attribution-work).
-- Stop/replan on a failed preparation/scene/quality gate. Do not repeat the same
-  timing-heavy capture, extend the bound blindly or write another SQTT decoder.
+See the [Performance R&D checkpoint](linux-rdna2-bringup/performance-rd.md#current-checkpoint).
+The immediate priority is a reproducible clean-release reference, not a new RGP
+capture or exact identification of every guest shader.
 
 ## R&D handoff
 

@@ -5,8 +5,10 @@
 ## Authority and finish line
 
 Source: user P0–P5 compatibility/Quick Boot/donor work packages and subsequent
-R7–R23 instructions. Later explicit user decisions supersede earlier launch and
-driver restrictions; historical experiment notes are not current instructions.
+R7–R23 instructions. The [Performance R&D pivot](performance-rd.md) records
+the latest P0–P3 outcomes and working order. Later explicit user decisions
+supersede earlier launch and driver restrictions; historical experiment notes
+are not current instructions.
 
 Finish line: a correctly rendered, controllable GTA VI world under Boxon on
 Linux/RX 6700 XT, with evidence-led startup, memory and sustained-performance
@@ -57,8 +59,10 @@ waive, reopen or renumber requirements.
 
 ## Constraints
 
-- One agent; no subagents. Boxon remains the runtime. Preserve keyboard/mouse,
-  GameInput transport, input/capture record/replay, prefix, saves and settings.
+- The orchestrator may delegate independent Performance R&D work to `general`
+  subagents. Boxon remains the primary runtime; isolated references are allowed.
+  Preserve keyboard/mouse, GameInput transport, input/capture record/replay,
+  prefix, saves and settings.
 - Use existing process-contained `VICTORY_KEYS_FILE` and game-resource
   `VICTORY_CAPTURE` only. No XTest, desktop capture/unlock/focus manipulation or
   stale active-window targeting. Fresh title prompt/tutorial evidence gates input.
@@ -67,9 +71,10 @@ waive, reopen or renumber requirements.
   preparation. Match actual target/config/binary identity before game checks.
 - Serialize builds and profiling; one game at a time. Normally 300 s; at most
   600 s for a stated, falsifiable need. Use immutable launch-script/helper copies.
-- No repeated approval prompt is needed for previously authorized bounded checks.
-  The overnight window ended at 09:00 +03; its automations are done and must not
-  be recreated. Subsequent R22/R23 work has separate explicit approval.
+- The latest user instruction grants standing authorization to launch the game at
+  any point in Performance R&D, profile and prototype without asking again.
+  This does not replace scene, lifetime and coherence gates. The overnight
+  window ended at 09:00 +03; its automations are done and must not be recreated.
 - Do not weaken submission fences or 32-frame retirement guards, enable unsafe
   age-only eviction, skip passes to manufacture FPS, or resurrect intro skipping.
 - Keep implementation increments minimal, independently validated, committed and

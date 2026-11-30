@@ -1,0 +1,141 @@
+# Boxon performance R&D pivot
+
+Status: active · Source: user “Boxon — Performance R&D pivot”, P0–P3
+
+[Bring-up index](../2026-11-29-linux-rdna2-bringup.md) · [Execution constraints](contract.md#constraints)
+
+## Objective and acceptance
+
+Keep the validated compatibility baseline. Establish what performance is actually
+attainable on RX 6700 XT/Linux and test structural limits before further memory
+micro-optimizations. A repeatable measurement or a documented, falsifiable
+negative result counts; a preset, loading-screen FPS or a cross-scene ratio does not.
+
+| Outcome | Acceptance and primary evidence | Status |
+|---|---|---|
+| P0 (user §P0) | Pin upstream ancestry, effective flags and build profile; clean release and isolated upstream/Legendary reference measurements, same own save/scene, console, output/render scale, interleaved A/B/A; record unavailable comparisons separately | in_progress |
+| P1 (user §P1) | Establish eligibility and real path use for relay/submit/thread/thin, placed, cold skip, WC no-back and heap worker; one change per arm, with bytes/submissions/fences/correctness/pressure. Series S and resolution arms are workload scaling, not runtime wins | pending |
+| P2 (user §P2) | Existing gameplay RGP: per-SE INFO classification and bounded AMD 0.1.6 streaming aggregates, queue/SPM observations and attribution/quality limits. Stop at actionable coarse evidence; no new decoder/full instruction export | verified; [streaming evidence](gpu-profiling.md#p2-streaming-aggregation) |
+| P3 (user §P3) | Compare native placed-memory companions and lazy-readback donor; measure CPU demand for GPU-written pages before overwrite/remap and prototype an evidence-backed copy-elimination path without weakening correctness guards | in_progress |
+
+## Change envelope
+
+The user grants standing authorization to launch, profile and prototype without
+asking again. The orchestrator delegates independent audits/analysis to `general`
+subagents and serializes game runs and full builds. Use the [existing constraints](contract.md#constraints):
+process-contained input, game-resource-only captures, finite game runs, unchanged
+coherence and retirement guards, no opaque cache transfer. Preserve the original
+runtime/prefix/save; use isolated reference workspaces, cloned prefix and own save
+seed with per-arm working copies and persistent matching caches. Keep proprietary
+artifacts external. Record evidence and commit/push atomic, validated increments.
+
+Use release without diagnostics/RGP/GPU timing/DRED/heavy captures for the primary
+comparison. A separate diagnostic witness can establish scene/control, not FPS.
+After P0–P3, continue with the next falsifiable hypothesis supported by evidence;
+do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite.
+
+## Current checkpoint
+
+- **Target: P0.** Clean release startup and prep pass. Validate a scene from
+  the private save seed before accepting any cross-runtime ratio.
+- **Gate:** identical scene/control state, console, effective scale and output, no
+  profiling instrumentation in measurement windows, stable controls and matching
+  warm per runtime. If the scene cannot be demonstrated, retain startup evidence
+  only and resolve the smallest missing scene gate first.
+
+## P0: reference identities and measurement protocol
+
+- At fork `2d4de1c`, `git rev-list --left-right --count HEAD...885ca1a` gives
+  **55 ahead / 0 behind**. The extra commit since the reported 54/0 is the docs
+  split; the upstream head is `885ca1aa153ba80210462015e77d9d0eb964ff04`.
+- Clean upstream is staged in a detached worktree, and [Legendary](https://github.com/maakiopus/Legendary/tree/778f49bef2905dc8f9175b7dcc8148f7b2044dfe)
+  in a separate clone. Its [9.2 fps result](https://github.com/maakiopus/Legendary/blob/778f49bef290/docs/20fps.md)
+  uses a different save, Proton and settings. Upstream's report is also not a
+  result on this host. Treat reference runtimes as distinct arms, not presets.
+- All three Cargo manifests use thin LTO/1 CGU in `release`, vs no LTO/16 CGU
+  in `diag`. Diagnostic features are an additional independent difference.
+  Plain release has the built-in presentation meter and per-interval counters;
+  the `on the GPU` field is host execute/wait elapsed time, not a timestamp.
+- Target comparison: Series X, 1920×1080, title upscaler scale 0.667; confirm
+  the byte-checked title edits and actual presenter dimensions for each arm.
+  Use our own immutable save seed, separate disposable working data, warmed
+  namespace per binary/flags, and identical phase/camera. Compare medians and
+  tails only when A and A′ agree and the same work executed. Do not use an
+  elapsed-time offset, draw-count threshold alone or a replay file alone to
+  match phases. Stock release at `2d4de1c` does not handle `VICTORY_CAPTURE`;
+  automatic input still needs fresh in-game confirmation of the prompt.
+
+First local checkpoint (`boxon-performance-pivot`, external):
+
+| Evidence | Result |
+|---|---|
+| `2d4de1c` clean release build | `cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p victory` passed; archived executable/PDB SHA manifest |
+| Prep with new isolated caches | Target `eb959ad9b1480a43`, lanes 32–64, 2,294,784 views, 2,048 samplers, native16; 2,885 recipes matched, 2,557 built / 293 loaded, 35 unsupported, 0 missing; only declarative recipes copied |
+| `clean-release-startup` | Isolated prefix and data copied from one immutable, hashed private save seed. 55 s bound/124, no prompt injection, no captures, RGP, GPU timing or DRED; no game-world result. Three resolution sites applied, actual presenter 1920×1080, Series X. Do not count the 13-draw account/menu-rate intervals as gameplay |
+| Guard baseline | Patched Mesa 26.3.1; raw typed loads, publish-safe and write marks retained; relay, submit thread, thin lists, placed, cold skip, WC no-back, heap worker and sweeping explicitly 0 |
+
+## P1: eligibility before toggling
+
+The isolated baseline explicitly leaves these paths off. Enable one mechanism per
+arm; relay-dependent switches need an already separately measured relay control.
+
+| Path | Eligibility and evidence required |
+|---|---|
+| `RELAY` | `1` is conservative whole-line waiting; `2` adds range-specific waits/merge. Owned lists, successful signal and timing off are required for async landing. Check actual relay worker/merge/wait activity; late-present behavior is a confound. `RELAY_COPY` needs card-piece fetches, so zero `CardState` bytes rules out attributing a win to it. |
+| `SUBMIT_THREAD` / `THIN` | Windows/Proton, relay active and worker spawned; submit worker defaults on **only with relay**, so compare explicit `0`/`1` after measuring relay. Thin needs the live worker; prove nonzero replayed calls/chunks, not a startup string alone. |
+| `PORT_PLACED` | Qualifying whole 4 MiB–1 GiB title reservation, interop v3, exact-address offset-zero L0 map and working Vulkan/Wine companion. Count actual active placed heaps/bytes and GPU shadow use, plus fallbacks. Separate write-coherence validation from FPS. |
+| `COLD_SKIP` | Journal-backed `copy_stale` slices previously walked and unchanged since verification; bypasses are possible. Diagnostic `pages passed over` proves work, not the rate switch alone. `alt` keeps journal accounting in off epochs and is not a clean A arm. |
+| `WC_NO_BACK` | Deferred shader write, WC range endpoints, default ≥64 KiB and known guarded/watched card **or sparse** shadow. Sparse eligibility means zero card bytes alone does not disprove it. Require exact skips/exclusions plus correctness evidence, not just lower copy-back totals. |
+| `HEAP_WORKER` | Eligible staged bindless texture, actual worker/queue creation, dirty refresh and texture in `COMMON` for COPY. DIRECT is fence-gated on COPY work; distinguish actual COPY batches from pre-detile and inline fallback using diagnostic counters. |
+
+First candidate after P0 scene lock: `COLD_SKIP=0/1/0`, relay off. Verify nonzero
+skipped pages in a separate diagnostic witness, then test whether lower preparing
+and frame time exceed control spread in clean release with comparable work and
+no scene/control or tail regression. This is a proposed arm, not a measured win.
+Series S and lower output are distinct workload-scaling arms; do not force
+FidelityFX scale 0.5 (previous title divide by zero). Scale below 2/3 need not
+shrink the largest title-upscaler target.
+
+## P2: decision from the existing capture
+
+Coarse aggregation is done. Both SE are partial; the third combined decoder
+message is a second `DATA_LOST`, not `STITCH_INCOMPLETE`. The surviving SQTT and
+time-aligned SPM support vector-memory latency/traffic as a lead ahead of LDS
+bank conflicts. Command-buffer marker gaps alone cannot prove hardware idle;
+neither trace nor donor FPS proves whether our clean reference is GPU- or
+submission-bound. Do not start another capture or guess a shader fix for P0/P1.
+
+## P3: copy elimination, not a faster copy primitive
+
+- Boxon's `xmem::map_whole` → `port_placed` path maps an eligible whole L0
+  allocation at the **exact** reserved title address; direct shadows already
+  bypass GPU-write copy-back registration. No resource `Map`, write guards or
+  `GetWriteWatch` on that backing. Whole-reservation release/remap coverage is
+  not established; do not generalize this path to arbitrary aliases.
+- [boxon-radv-runtime `96eb4b0`](https://github.com/CaullenOmdahl/boxon-radv-runtime/tree/96eb4b02266ce65e892bf76c59e98e317c54a087)
+  pairs VKD3D R14 extension/feature negotiation with Wine R15 visibility and R18
+  placed-map dispatch. The repo's [host layer](../../../tools/vk-layer-placed/README.md)
+  can handle host-side negotiation, not missing PE exports or a thunk that
+  drops the request. Local `winevulkan.dll` exports `vkMapMemory2` and
+  `vkUnmapMemory2`; that does not validate the placed thunk. No layer manifest
+  was found in standard loader paths. Use only an isolated companion test;
+  actual map/direct-shadow/byte counters, not extension strings, prove use.
+- Lazy-readback donor is [LooperSalty/AnyXboxX PR 574](https://github.com/LooperSalty/AnyXboxX/pull/574),
+  merge `66b92fbe48c82ecbb334eba19c872f0c538ff1fb`, with upstream credit to
+  [project-flamingo PR 802](https://github.com/JMAN730/project-flamingo/pull/802).
+  Its guarded pager preserves completed GPU sources across reuse and handles
+  reads, writes, I/O, aliases and remaps; donor in-game A/B is unchecked. Its
+  materialization count is not a measurement of Boxon title read demand.
+
+**Measurement before switching to lazy copy-back:** keep eager `Shadow::sparse_back`
+and sample successful changed-data landings, not submitted marks or runtime merge
+reads. Track a bounded cohort by section/page, mapping generation and completed
+submission. Start with singly mapped ordinary pages with proved GPU-written
+coverage and exclude placed/direct, WC bypass, I/O and ambiguous owners. A fault
+observation must distinguish title load, title store/RMW, internal runtime access
+and unknown; only a confirmed load of changed bytes counts as demand. An
+ambiguous opened page is censored. Close a version only on proved full overwrite
+or mapping invalidation; separately report live and censored versions plus
+eligible/total landed bytes. Keep completion publication after landing and
+preserve three-way merge, fences, alias and retirement guards. First prove the
+classifications and byte parity synthetically. No demand fraction is available yet.

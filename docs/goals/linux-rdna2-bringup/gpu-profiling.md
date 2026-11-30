@@ -113,6 +113,50 @@ joins are exact metadata-hash joins; **none is an exact guest-shader join**.
 - No validated full occupancy, exact dispatch/barrier attribution, dominant guest
   program or patched-driver FPS improvement follows from this damaged trace.
 
+## P2 streaming aggregation
+
+AMD 0.1.6 streamed both SE in **11.44 s / 1.34 GiB peak RSS**, using the existing
+OpenRGP container reader and the pinned AMD callbacks. No full instruction export.
+On the pinned RDNA2 fixture the adapter reproduces 55 waves and 4,016 instruction
+records without INFO diagnostics. The gameplay combined pass emits `3,1,1`
+(one `WAVE_INCOMPLETE`, two `DATA_LOST`); isolated SE passes each emit `3,1`.
+There is no `STITCH_INCOMPLETE` in these runs. `SUCCESS` is not a quality pass.
+
+| Surviving SQTT scope | Waves / instruction records | EXEC / WAIT / STALL of emitted non-idle wave states |
+|---|---:|---:|
+| SE0 alone | 56,504 / 62,881,257 | 91.65% / 1.22% / 7.13% |
+| SE1 alone | 55,734 / 61,764,448 | 91.83% / 1.23% / 6.93% |
+| Sum | 112,238 / 124,645,705 | 91.74% / 1.22% / 7.03% |
+
+- Thirteen waves explain the 21.29% deficit in wave lifetime vs emitted state
+  cycles. These are overlapping wave-local counts, not frame time or an unbiased
+  breakdown. Most instruction records are VALU (76.42%) and SALU (15.03%). VMEM
+  is 1.67% of records and 46.77% of 612.22M emitted **instruction-stall** cycles
+  (distinct from wave-state STALL). PC and code-object ID are zero for every
+  instruction; no exact guest shader or barrier ranking is possible.
+- Instruction timing sampled CU/WGP 0, SIMD 0 per SE. Occupancy events cover
+  40 observed SIMD locations per SE. Unduplicated endpoint pairs give 4.92/4.90
+  mean paired wave slots per observed SIMD over the respective event spans, not
+  complete GPU occupancy or proof of a VGPR limit.
+- 300 timed command-buffer records, 61 signals, 31 waits and 2 presents. At the
+  100 MHz timestamp frequency, timed marker intervals cover 201.48 ms out of
+  426.18 ms, with a 110.42 ms largest uncovered gap. These are coverage gaps
+  between recorded queue markers; semaphore events have no GPU timestamps.
+  Do not interpret the gaps as measured GPU idle or exact semaphore/barrier time.
+- Linked SPM components reproduce the exported per-sample ratios. Over 208,591
+  samples / 426.47 ms, the ratio of sums gives **71.62% L2 hits per request**,
+  **56.41% memory-unit stall cycles per recorded GPU-busy cycle** and **0.118%
+  LDS bank conflict cycles per recorded GPU-busy cycle**. These denominators
+  differ from the unweighted means above; neither is a per-shader metric.
+  977,828,576 recorded PCIe bytes (97.30% in the timed marker union) describe
+  this window only, not saturation or bytes per normal frame.
+
+Raw aggregate evidence and reproduction code are external at
+`boxon-rgp/p2-stream-20261130/{aggregate.cpp,fixture.tsv,game.tsv,combined-info.tsv,queue-spm.py,queue-spm.json,inputs.sha256}`.
+This closes pivot P2: investigate vector-memory latency/traffic before LDS bank
+conflicts; do not infer a dominant GPU bottleneck or gate P0/P1 on exact shader
+attribution. R22's broader quality/attribution limits remain separate.
+
 ## External interface and artifact map
 
 Ignored `.env.boxon-rgp` locates the external `boxon-rgp` tool root and tested flags;
@@ -142,9 +186,14 @@ without uniqueness proof. Generic matmul/norm labels are not GTA pass names.
 Wave cycles/lifetimes overlap and are not frame time; inferred dispatch gaps are
 not exact API boundaries. A single-SE instruction sample is not whole-GPU scope.
 
-## Next checkpoint and attribution work
+## Deferred capture and attribution work
 
-1. A3 candidate, **not yet prepared or run**: matching warm and synthetic gate,
+The [Performance R&D pivot](performance-rd.md) supersedes the previous ordering:
+use the existing trace for bounded streaming aggregates first. Do not require a
+new capture or exact shader attribution before starting useful runtime experiments.
+
+1. A3 candidate, **not yet prepared or run**, only if a future decision needs it:
+   matching warm and synthetic gate,
    then one bounded coarse gameplay capture with instruction timing0, both SE,
    SPM/queues/labels retained and explicit buffer budget. Check loss/incomplete
    diagnostics before metrics. Prior A3 also permits timing on one SE via
