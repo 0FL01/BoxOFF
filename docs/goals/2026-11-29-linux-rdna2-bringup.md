@@ -101,7 +101,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     overexposure and purple lighting remain; control not verified. Live thread
     snapshot finds RADV compute/NIR compilation. User supplied matching images
     and requested investigation. User subsequently authorized further launches
-    without repeated approval prompts ("игру потом запускай ... yolo granted").
+     without repeated approval prompts ("игру потом запускай ... yolo granted").
+     Overnight marked031735 now reaches coherent jail-room gameplay with the
+     movement/camera tutorial visible for two captures and stable view through
+     290 s. No movement/camera input sent in that run; R7 control remains open.
 - R8: Remove nonworking intro skipping from source and local launch settings.
   - Source: user follow-up "скип интро убери, он не сработал".
   - Acceptance: no movie module/redirection or skip flags, Bink unchanged.
@@ -450,12 +453,20 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   VISUAL: both arms have coherent hands-up frames. Off5157 has a coherent car
   exterior,5512 is white,5677 is a clear office close-up. Marked5667 is an
   overexposed close-up, previously mislabelled car interior; exact camera/phase
-  equivalence remains unproven. Next: marked300 s with game-only captures every
-  10 s from170 through290 to distinguish persistent bad office rendering from
-  transient cut/exposure. Same v2 binary, prepared baseline key, no policy change;
-  denser captures add overhead and are NOT a controlled frametime benchmark.
-  Do not start emission bisect without a confirmed local phase-matched defect.
-  SWEEP/card remain unchanged until this correctness question is resolved.
+  equivalence remains unproven. Marked office-031735 completed300 s (124), helpers
+  0/0: dense captures5220–5842 show coherent jail-room gameplay, not the expected
+  office phase. Move-around/camera tutorial appears at5404–5459. No control input
+  beyond one prompt-matched Enter yet. Persistent title progression/cache history
+  changes phases between launches; never equate frame numbers or elapsed seconds
+  across these runs with identical scenes. This disproves a persistent marks-on
+  rendering failure; it does not prove all earlier corruption is resolved.
+  Next closes R7 first: same baseline binary/settings,300 s, finite camera-L then
+  backward-S pulses through existing KEYS_FILE ONLY after a fresh internal image
+  matches the observed move/camera tutorial. Capture before/between/after and check
+  recorded slot4 sticks plus visible camera/character response; no desktop input.
+  If no prompt or response, report that limit rather than declare control verified.
+  This is a correctness probe, not a performance A/B. SWEEP/card remain unchanged;
+  no emitter bisect without a confirmed local phase-matched defect.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -467,6 +478,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Keep atomic tested commits/pushes and update this checkpoint after each result.
 
 ## Current State
+- Latest marked031735 reached coherent jail-room gameplay and Move around /
+  Move the camera tutorial, not merely a moving cutscene. Control probe is active:
+  same v2 runtime/baseline target,300 s, fresh tutorial template gate, at most
+  eight L then eight S200 ms pulses through the existing per-process key file,
+  before/between/after game-only captures. Offline matcher accepts5459/5404 and
+  rejects5220/loading/account/black negatives. No emission or lifetime change.
 - Latest baseline: 55 resource/58 OS samples; final tile heaps 3840 MiB,
   assigned 60931/61440 slots, zero idle heaps. Host textures 9388 peak →6667 MiB
   final, upload 2352 peak →1622 MiB final; retirement backlog drains as well as

@@ -911,3 +911,24 @@ Final driver local/system usage12018/6371 MiB; target/write textures4178→4177�
 snapshot retention does not prevent later streaming/physical pressure. Its CPU
 sample is still at the ordinary late-profile trigger, not at600 s; do not describe
 it as an end-of-extended-run profile.
+
+### Marked phase-validation result: gameplay tutorial reached
+
+`night-office-marked-031735` completed300 s (124), helpers0/0. Dense captures
+5220–5842 instead show a coherent jail-room view;5404–5459 display **Move around /
+Move the camera**. The previous expected office sequence is not the current
+starting state. Persistent title progression and cache history invalidate
+cross-launch frame-number/time matching. No save/settings file was manually
+edited or restored, and input contains only the one startup Enter.
+
+This is stronger than a clear cutscene still, but is **not yet verified control**.
+It also prevents attributing persistent corruption to marks emission: marks on
+can render this gameplay view coherently. No emission bisect is justified yet.
+Next is a baseline300 s, process-contained control probe gated by this observed
+tutorial, with finite camera and movement pulses, recorded pad outputs and fresh
+game-resource before/after captures. No runtime/shader/lifetime policy changes.
+
+56 resource /52 nonbusy snapshot samples:878 MiB active snapshots, no idle pool;
+PSS9984.5→9953.7 MiB peak-to-last, swap0; tileheaps2912 MiB,46160/46592 assigned,
+no idle heap; textures9022→7693, upload2964→1040 MiB. These different live-scene
+figures are not an optimization result. Denser captures add readback overhead.
