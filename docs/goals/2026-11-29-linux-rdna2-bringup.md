@@ -365,7 +365,20 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Primary evidence: pinned external tool identities/help, synthetic/game traces,
     JSON/CSV exports and attribution/limitations in docs/linux-rdna2.md.
   - Status: in_progress
-  - Evidence: new post-cutoff authorization received; official suite staging begun.
+  - Evidence: official RDTS2026-10-02-1872/RGP2.7.1 staged externally, no setup or
+    service run. RGP bundled Qt has no offscreen plugin; system-Qt offscreen
+    --help times out, not a demonstrated analysis API. Official RDP CLI is capture,
+    not offline analysis. Latest user pins FireBurn/OpenRGP655a855433e33de5a846ed3f67be1bd3dadff2b3
+    as primary headless donor. Headless build passes; bundled RDNA2/RDNA4 decode
+    tests pass, full ctest2/3 because container_walk hardcodes absent author files.
+    Bundled RDNA2 fixture55 traced waves/4016 instructions matches AMD0.1.6 via
+    existing tools/rtd adapter exactly for wave fields/categories and every
+    instruction time/duration/stall. Existing bindless GPU test passes and yields
+    3 RADV traces:2 traced waves/34 instructions in submit0, zero traced in1/2.
+    All native streams decode with no desync/unknown/incomplete waves. Cross-check
+    against AMD matches all three, including zero-sample limits. JSON/CSV/ISA/SPM
+    exports work; legacy CLI tokens uses a different tokenizer and is not the
+    native quality gate. Read native SqttDecode quality via thin external API export.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -427,6 +440,14 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   previous tooling pause/report below is historical, not the current blocker.
   At09:27 ScreenSaver.GetActive returned false; no unlock/lock/focus/input was
   performed by this agent. Continue using only game-resource captures and KEYS_FILE.
+- R22 current next action: synthetic/AMD0.1.6 gate above is passed. Use pinned
+  OpenRGP (no Qt) for one300 s tutorial-gated gameplay frame trace, after fresh
+  baseline config/full-target and saved binary SHA checks. Reuse existing observer
+  and finite input probe; touch RADV trigger only after confirmed tutorial/control.
+  PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
+  Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling
+  limits and distinguish exact guest attribution from heuristic ISA matches.
+  No runtime source/performance change is justified yet; analyzer/core stays external.
 - Closes R11/R20/R21; R12 remains separate. Full transfer/offline gate was
   verified and pushed as 9c59768. Baseline review-baseline-20261130-015813 ended
   at 300 s (124), captures and both CPU profiles are usable; no correct world.

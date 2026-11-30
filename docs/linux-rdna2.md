@@ -1128,3 +1128,47 @@ trace after matching config/cache validation. No Mesa/driver/settings changes,
 desktop input/capture or new profiler. Tools, binaries and traces remain external.
 ScreenSaver.GetActive returned false at09:27; this agent performed no unlock or
 lock change and continues using only process-contained input and game captures.
+
+### R22 headless gate: pinned OpenRGP and AMD cross-validation
+
+Official RDTS2026-10-02-1872 (RGP2.7.1) is unpacked outside the repo with archive
+SHA256. No installer/setup/service/root script ran. Its RGP documentation describes
+GUI analysis/exports; RDP CLI documents headless **capture**, not offline analysis.
+RGP `--help` with bundled offscreen Qt fails (plugin absent); isolated system-Qt
+offscreen runs but times out without help. Do not call either a usable analysis API.
+
+User-selected [FireBurn/OpenRGP](https://github.com/FireBurn/OpenRGP) is pinned to
+**655a855433e33de5a846ed3f67be1bd3dadff2b3** in external `boxon-rgp/OpenRGP`.
+`cmake ... -DOPENRGP_GUI=OFF -DCMAKE_BUILD_TYPE=Release` and `--build ... -j4`
+pass. Full `ctest` is **2/3**: RDNA2/RDNA4 decode tests pass; `container_walk`
+hardcodes two absent author-local captures, not a decode regression. No upstream
+source was changed to mask it. Bundled `radv_rdna2_vkcube.rgp` has **55 traced
+waves,4016 instructions,4 dispatch events**. Existing `tools/rtd/rtd_summary.cpp`,
+linked externally with official AMD **rocprof-trace-decoder0.1.6**, matches every
+wave identity/lifetime/exec/wait/stall, category and instruction time/duration/stall.
+
+Existing Boxon bindless GPU regression passed under Proton with synthetic-only
+`WRITE_MARKS=0`, existing RADV `MESA_VK_TRACE=rgp`, instruction timing and
+`PER_SUBMIT=1`. Three traces are saved: submit0 has **2 traced waves/34 instructions**,
+submit1/2 have zero traced waves (tiny work missed selected CU/SIMD), not missing
+GPU work. AMD0.1.6 exactly matches all three. Native quality fields show **no desync,
+unknown tokens or incomplete waves**, all2 SE streams decoded. ASIC metadata is
+NAVI22/gfx10.3,2 SE×20 CU×2 SIMD,16 wave slots/SIMD,12 GiB VRAM; wave32/64 and
+per-stage register/LDS/scratch metadata are available in embedded PAL notes via
+the official bundled LLVM reader. Generic GNU readelf silently yields nulls in
+the earlier Python parser; it is not valid resource evidence.
+
+OpenRGP JSON plus CSV waves/insts/occupancy/dispatches/SPM exports and ISA-backed
+kernels/cycles work headlessly. Use the **native SqttDecode quality fields**, not
+legacy CLI `tokens` counts (different older tokenizer); a thin external API exporter
+exposes only existing fields, no new decoder/profiler. Detailed artifacts and
+`decoder-cross-validation.json` are under external `boxon-rgp`. Earlier Python
+parser `be7a9ba` provides container/loader/PSO/ELF reads but its RDNA3/4 SQTT lane
+is not used. AMD source decoder0.2.3 was also built externally, then superseded by
+the requested0.1.6 oracle; no ROCm installation or driver change.
+
+Next: one300 s gameplay trace, same validated79c35db executable and baseline
+namespace, fresh config/full-key/SHA checks first. Existing observer triggers the
+RADV file only after tutorial-gated finite input completes. **Unset PER_SUBMIT**
+for gameplay; it captures every submission regardless of trigger. No source fix
+or FPS gain is claimed by this tooling checkpoint.
