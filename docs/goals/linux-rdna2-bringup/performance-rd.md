@@ -36,11 +36,10 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P0 reference preparation.** Placed-memory is functional but its
-  first controlled comparison has no visually equivalent B; the reverse A′
-  reproduces A. Keep placement off. Finish the upstream prep-only scanner
-  test and native Legendary book smoke before claiming reference coverage.
-  The next independent runtime experiment is `COLD_SKIP`, not a flag bundle.
+- **Target: P0/P1.** Upstream's prep-only scanner now covers the entire recorded
+  recipe set; finish the native Legendary book smoke. Then qualify actual
+  `COLD_SKIP` work without diagnostics in a clean release. Placed-memory has
+  no visually equivalent B and stays off. No cross-runtime ceiling yet.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -132,14 +131,16 @@ this machine. Ancestor containment does not make feature sets, emitted shaders
 or workload coverage identical. The reference recipe or input gates are not
 reasons to stop useful independent work on the fork.
 
-**Smallest reference unlocks (prepared as procedures, not yet validated):**
+**Reference preparation and scene unlocks:**
 
-- Upstream counts 3,098/3,136 recipe-referenced containers. Its offline raw
-  DXBC scanner hashes the file suffix instead of the declared extent. The
-  CLI-only correction `2ccdaa4` applies cleanly to pristine `885ca1a`; build it
-  in a disposable **prep-only** export, require the full unchanged upstream
-  shader target and zero missing after `warm --used`. Keep the pristine
-  executable and source tree for launch. No new runtime preset follows.
+- Original upstream found 3,098/3,136 recipe-referenced containers. Its offline
+  raw DXBC scanner hashes the file suffix instead of the declared extent.
+  Applying just CLI-only `2ccdaa4` to a disposable **prep-only** export of
+  `885ca1a` preserved the full upstream target (`b0054b4bd16f92bf`) and now
+  matches **2,887/2,887 recipes, zero missing**, 5 built / 2,847 loaded, 35
+  unsupported. `upstream-scanner-prep/warm.log` is the external evidence.
+  The pristine launch executable, PDB and worktree passed integrity again.
+  This repairs offline coverage, not shader support or scene equivalence.
 - Legendary must record its own pipeline book from an executed launch with
   `VICTORY_PIPELINE_BOOK=1`, then warm the known/early intersection via
   `warm --used`. A menu-only recording can establish book/worker plumbing,
@@ -170,8 +171,8 @@ arm; relay-dependent switches need an already separately measured relay control.
 
 The first structural candidate, [placed-memory](#p3-copy-elimination-not-a-faster-copy-primitive),
 is exercised but not accepted for performance or enabled by default. The next
-independent candidate is `COLD_SKIP=0/1/0`, relay off. Verify nonzero skipped pages in a separate diagnostic
-witness, then test whether lower preparing and frame time exceed control spread
+independent candidate is `COLD_SKIP=0/1/0`, relay off. First require nonzero
+skipped pages, then test whether lower preparing and frame time exceed control spread
 with comparable work and no scene/control or tail regression. Neither arm is a
 measured win yet.
 Series S and lower output are distinct workload-scaling arms; do not force
