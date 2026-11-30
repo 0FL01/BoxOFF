@@ -251,10 +251,8 @@ fn cold_skip() -> bool {
 static COLD_SKIP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Logs [`cold_skip`] stats alongside periodic frame metrics when active.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn cold_skip_log(frames: f64) {
-    if crate::cold_skip::mode() == 0 {
-        return;
-    }
     let [walked, passed] = COLD_SKIP.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     if walked + passed == 0 {
         return;

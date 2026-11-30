@@ -6,13 +6,14 @@ This is the **historical technical evidence log** for the bring-up stages below.
 Their “next”, “not yet verified” and approval statements describe those checkpoints,
 not today's execution plan. Current state and navigation:
 
-- [Goal index and next checkpoint](goals/2026-11-29-linux-rdna2-bringup.md).
+- [Goal index and pause status](goals/2026-11-29-linux-rdna2-bringup.md).
+- [Performance R&D closeout](goals/linux-rdna2-bringup/performance-rd.md).
 - [Execution constraints and outcome ledger](goals/linux-rdna2-bringup/contract.md).
 - [Current patched-Mesa baseline](goals/linux-rdna2-bringup/mesa-baseline.md):
   process-local26.3.1-boxon-nir-image-mm; system Mesa unchanged.
 - [Gameplay RGP quality/attribution](goals/linux-rdna2-bringup/gpu-profiling.md):
   capture saved, **DATA_LOST/WAVE_INCOMPLETE on both SE**, no valid full hot-shader
-  ranking or occupancy claim. Coarse capture is proposed, not running.
+  ranking or occupancy claim. Streaming analysis completed; no new capture queued.
 - [Consolidated memory/performance decisions](goals/linux-rdna2-bringup/memory-performance.md).
 
 Boxon remains the runtime. Local machine paths belong in ignored configuration;

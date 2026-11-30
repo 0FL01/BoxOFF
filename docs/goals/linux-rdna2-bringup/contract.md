@@ -71,10 +71,10 @@ waive, reopen or renumber requirements.
   preparation. Match actual target/config/binary identity before game checks.
 - Serialize builds and profiling; one game at a time. Normally 300 s; at most
   600 s for a stated, falsifiable need. Use immutable launch-script/helper copies.
-- The latest user instruction grants standing authorization to launch the game at
-  any point in Performance R&D, profile and prototype without asking again.
-  This does not replace scene, lifetime and coherence gates. The overnight
-  window ended at 09:00 +03; its automations are done and must not be recreated.
+- The user granted standing authorization to launch, profile and prototype
+  during Performance R&D without asking again. It does not replace scene,
+  lifetime or coherence gates, or override the subsequent user-directed pause.
+  The overnight window ended at 09:00 +03; its automations must not be recreated.
 - Do not weaken submission fences or 32-frame retirement guards, enable unsafe
   age-only eviction, skip passes to manufacture FPS, or resurrect intro skipping.
 - Keep implementation increments minimal, independently validated, committed and

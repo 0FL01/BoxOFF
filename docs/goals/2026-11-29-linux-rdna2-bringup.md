@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
-Status: active
+Status: active objective; execution paused by user after the current round
 Source: user P0–P5 compatibility/Quick Boot work packages, R7–R23 follow-ups and Performance R&D pivot
 Last updated: 2026-11-30
 
@@ -19,7 +19,7 @@ contract before changing runtime, driver, input, caches or profiling scope.
 | Document | Owns |
 |---|---|
 | [Execution contract](linux-rdna2-bringup/contract.md) | Finish line, R1–R23 status ledger, constraints and change envelope |
-| [Performance R&D pivot](linux-rdna2-bringup/performance-rd.md) | Active P0–P3 research program, evidence and next checkpoint |
+| [Performance R&D closeout](linux-rdna2-bringup/performance-rd.md) | P0–P3 results, rejected approaches and unresolved measurements |
 | [Compatibility and control](linux-rdna2-bringup/compatibility.md) | Resolved stack/translator/ABI/storage/input outcomes and primary evidence |
 | [Memory and performance](linux-rdna2-bringup/memory-performance.md) | R11–R15/R21, measured component fixes and rejected/tradeoff experiments |
 | [GPU profiling](linux-rdna2-bringup/gpu-profiling.md) | R22 tools/cache gates, gameplay capture, **data-loss verdict** and attribution limits |
@@ -52,16 +52,14 @@ contract before changing runtime, driver, input, caches or profiling scope.
   draws. See [P0 evidence](linux-rdna2-bringup/performance-rd.md#p0-reference-identities-and-measurement-protocol).
   It is not a controlled speedup over the older 4K diagnostic/RGP run or a
   hardware ceiling. CPU copying and GPU work remain; trace findings are leads.
-- **Execution:** the user grants standing authorization to launch games, profile
-  and prototype during performance R&D without asking again. The orchestrator
-  may use `general` subagents; game runs and full builds remain serialized.
-  Overnight timers remain closed.
+- **Execution:** the user paused work before choosing a different vector.
+  Standing authorization to launch, profile and prototype without asking again
+  does not override the pause. Overnight timers remain closed.
 
 ## Current checkpoint
 
-See the [Performance R&D checkpoint](linux-rdna2-bringup/performance-rd.md#current-checkpoint).
-The immediate priority is a reproducible clean-release reference, not a new RGP
-capture or exact identification of every guest shader.
+See the [round closeout](linux-rdna2-bringup/performance-rd.md#current-checkpoint).
+No new work is queued. Open outcomes remain open; the next vector is not chosen.
 
 ## R&D handoff
 

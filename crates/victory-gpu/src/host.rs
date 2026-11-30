@@ -8996,6 +8996,7 @@ impl Meter {
             self.log_frames = 0;
             #[cfg(feature = "diagnostics")]
             tracing::info!("sparse writes since: {}", crate::shadow::sparse_writes_text());
+            #[cfg(feature = "diagnostics")]
             crate::shadow::cold_skip_log(beside_frames);
             crate::port_placed::log();
             crate::list::thin::line(beside_frames);

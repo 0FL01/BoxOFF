@@ -186,27 +186,10 @@ without uniqueness proof. Generic matmul/norm labels are not GTA pass names.
 Wave cycles/lifetimes overlap and are not frame time; inferred dispatch gaps are
 not exact API boundaries. A single-SE instruction sample is not whole-GPU scope.
 
-## Deferred capture and attribution work
+## Unresolved, not queued
 
-The [Performance R&D pivot](performance-rd.md) supersedes the previous ordering:
-use the existing trace for bounded streaming aggregates first. Do not require a
-new capture or exact shader attribution before starting useful runtime experiments.
-
-1. A3 candidate, **not yet prepared or run**, only if a future decision needs it:
-   matching warm and synthetic gate,
-   then one bounded coarse gameplay capture with instruction timing0, both SE,
-   SPM/queues/labels retained and explicit buffer budget. Check loss/incomplete
-   diagnostics before metrics. Prior A3 also permits timing on one SE via
-   RADV_THREAD_TRACE_INSTRUCTION_TIMING_SE_MASK=0x1 when a specific shader needs it;
-   do not treat that sample as complete GPU occupancy.
-2. A2 pending: external guest-hash→cached DXIL→VKD3D FNV-1 index; use exact DXIL
-   bytes and existing shader labels/UserEventTrigger, bind/PSO/CO metadata. Prove
-   joins on synthetic first. Staged helper source is not a tested attribution
-   result. No forced-recompile shader dump in the main arm.
-3. A4 donor leads remain conditional: EpicCrash05 `2d7cac5dbf90` only after confirmed
-   evicted-texture churn; xmem `cd811c1b5ce8` loop_probe only after identifying a
-   concrete expensive guest shader. No whole xmem, Windows preset or speculative
-   runtime performance patch follows from the present trace.
-
-Stop/replan if a matching gate fails or loss remains. Do not blind-repeat the same
-timing-heavy capture, relax tutorial/quality guards or invent missing metrics.
+[Round closeout](performance-rd.md): streaming closes P2, not the broader R22
+quality and attribution gaps. No coarse or single-SE follow-up was prepared or
+run. Exact guest hash → cached DXIL → VKD3D label → hardware pipeline joins
+were not validated. The full native export is rejected for this capture;
+neither another trace nor a speculative donor shader patch is queued.
