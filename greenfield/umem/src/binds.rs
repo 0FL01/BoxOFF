@@ -368,6 +368,18 @@ impl Memory {
         unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }.is_ok()
     }
 
+    /// Waits for submitted device work while excluding the sparse sender's queue calls.
+    /// The caller must serialise the device's other queues (vkback: `dev::queue_lock`) and
+    /// settle any queued callbacks before taking that lock. Pending CPU-side binds are not
+    /// flushed: this waits for work already submitted, like `vkDeviceWaitIdle` itself.
+    pub fn device_wait_idle(&self) -> ash::prelude::VkResult<()> {
+        // Same order as a reader submission: caller's queue lock -> sending. Never take
+        // `state` here: a sender finishing its call needs it to publish, and idle must not
+        // prevent a reader from preparing/sending the binds its submission waits for.
+        let _s = crate::lockwait::lock(&self.order().sending).unwrap();
+        unsafe { self.device.device_wait_idle() }
+    }
+
     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
     pub(crate) fn queue_bind(&self, st: &mut State, start: usize, len: u64, memory: vk::DeviceMemory, moff: u64) -> Result<()> {
         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {

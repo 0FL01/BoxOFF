@@ -78,7 +78,7 @@ fn sparse_window_aliases_title_pages() {
         // unbound read: bind nothing at 512 MiB, GPU copy from there must not hang
         // 4 KiB granularity bind?
         match bind(&h, s2, 200 * MIB + 4096, ext.memory, ext.memory_offset, 4096) { Ok(_) => println!("  4 KiB sparse bind: accepted"), Err(e) => println!("  4 KiB sparse bind: {e}") }
-        h.mem.device().device_wait_idle().unwrap();
+        h.mem.device_wait_idle().unwrap();
         h.mem.device().destroy_buffer(s1, None);
         h.mem.device().destroy_buffer(s2, None);
         h.mem.decommit(&blk).unwrap();

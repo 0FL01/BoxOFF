@@ -348,6 +348,15 @@ impl VulkanBackend {
         }
     }
 
+    /// Teardown: drain held batches and worker callbacks before waiting for device-idle.
+    /// The worker needs the queue locks to finish, so it must drain before `Dev::wait_idle`
+    /// takes them. No later renderer work can be queued while the backend is dropping.
+    pub(crate) fn wait_submitted_idle(&self) -> ash::prelude::VkResult<()> {
+        self.flush_held();
+        self.drain_submits();
+        self.d.wait_idle()
+    }
+
     /// Waits until the submission thread has submitted everything handed to it (before any
     /// other submission to the queue, which must come after it).
     pub fn drain_submits(&self) {

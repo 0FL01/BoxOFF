@@ -159,6 +159,8 @@ struct Presenter {
     presented: u64,
     /// The swapchain's device: freed with the presenter.
     dev: ash::Device,
+    /// Keeps the shared device alive and serialises device-idle against its sparse sender.
+    mem: Option<Arc<umem::Memory>>,
     /// The presenter's own command pool, for `cb` alone. Made, used (reset, record) and destroyed
     /// on the thread that calls `Window::show` (the renderer); the submission thread only submits
     /// `cb` (vkQueueSubmit needs no pool synchronisation). Before cmdpool-2 `cb` came from the
@@ -246,6 +248,7 @@ impl Presenter {
                 cb: vk::CommandBuffer::null(),
                 presented: 0,
                 dev: d.dev.clone(),
+                mem: d.keep.clone(),
                 pool: vk::CommandPool::null(),
                 format: vk::Format::UNDEFINED,
                 keep: crate::pipewait::hold_on(),
@@ -294,7 +297,7 @@ impl Presenter {
             // Only at a size change (or a stale swapchain): the old swapchain's images may still be
             // presented, and without VK_EXT_swapchain_maintenance1 only an idle device says they
             // are done.
-            let _ = d.dev.device_wait_idle();
+            let _ = d.wait_idle();
             self.free_held();
             // The device is idle: the last blit's copy is done.
             if let Some(t) = self.pending.take() {
@@ -821,7 +824,7 @@ impl Drop for Presenter {
         self.settle();
         unsafe {
             // The swapchain's images may still be presented (see `recreate`).
-            let _ = self.dev.device_wait_idle();
+            let _ = crate::dev::wait_idle_on(&self.dev, self.mem.as_deref());
             self.free_held();
             // The device is idle: a recorded copy is done; the ring goes with the presenter (a buffer the
             // writer threads still read is freed when they let go).

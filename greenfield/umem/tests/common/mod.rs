@@ -75,7 +75,7 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         unsafe {
-            self.mem.device().device_wait_idle().ok();
+            self.mem.device_wait_idle().ok();
             self.mem.device().destroy_command_pool(self.pool, None);
         }
     }

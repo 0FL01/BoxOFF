@@ -113,7 +113,7 @@ fn scenario(kind: Kind, layout: Layout) {
     println!("  {kind:?} {:<17} stream {:7.1} GB/s   chase {:6.1} ns/dependent access (65536 threads x {steps})   [setup {setup:.2}s]",
         match layout { Layout::SparseContiguous => "sparse contiguous", Layout::Sparse64K => "sparse 64K scatter", Layout::Sparse4K => "sparse 4K scatter" },
         LEN as f64 / ts / 1e9, tc * 1e9 / steps as f64);
-    unsafe { h.mem.device().device_wait_idle().ok(); }
+    h.mem.device_wait_idle().ok();
 }
 
 #[test]

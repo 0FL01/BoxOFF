@@ -245,6 +245,21 @@ impl Dev {
     pub fn submit(&self, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
         submit_on(&self.dev, self.queue, self.keep.as_deref(), cbs, signal, fence)
     }
+
+    /// Waits for submitted work on all queues (`wait_idle_on`).
+    pub fn wait_idle(&self) -> ash::prelude::VkResult<()> {
+        wait_idle_on(&self.dev, self.keep.as_deref())
+    }
+}
+
+/// Device-idle needs external synchronisation of *all* queues, not only the graphics queue.
+/// Settle/drain queued worker callbacks before calling: they need the graphics lock to finish.
+pub(crate) fn wait_idle_on(dev: &Device, mem: Option<&umem::Memory>) -> ash::prelude::VkResult<()> {
+    let _q = queue_lock();
+    match mem {
+        Some(m) => m.device_wait_idle(),
+        None => unsafe { dev.device_wait_idle() },
+    }
 }
 
 /// Every submission to the device queue goes here. With umem owning the device, it waits for the

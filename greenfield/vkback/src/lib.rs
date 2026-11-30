@@ -4159,7 +4159,7 @@ impl Drop for VulkanBackend {
         // The helper writes the descriptor buffers freed below.
         self.aside_join();
         unsafe {
-            let _ = self.d.dev.device_wait_idle();
+            let _ = self.wait_submitted_idle();
             self.vk.shutdown();
             for (_, p) in self.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);

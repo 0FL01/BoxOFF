@@ -18,9 +18,9 @@ Make native Vulkan memory ownership, lifetime, transport and placement correct a
     actual native capabilities, room progression/pictures and warm quiet A1 retained below.
 - R2 — Implement evidence-backed fundamental memory fixes; inspect reservation/raw-retirement and transport first.
   - Acceptance/evidence: relevant crate tests, hardware byte/lifetime checks and independent review; no new placement/migration claim without nonzero representative admission and complete consumer closure.
-  - Status: in_progress. Sparse repair pushed; reservation/raw-retirement implemented/reviewed,
-    actual concurrent-allocation discriminator and production room check passed. Comparison/commit
-    and broader transport/owner/coherence closure remain open; component results are not full closure.
+  - Status: in_progress. Sparse-alias, raw-retirement cap and capacity-safe self reads are pushed.
+    The real concurrent-allocation discriminator and room checks passed; broader
+    transport/owner/coherence closure remains open.
 - R3 — Measure real gameplay correctness and performance against the initial native control, including streaming, tails and pressure; build, commit and push each qualified improvement to main.
   - Acceptance/evidence: production binary hashes, actual game checks, frame distributions, RAM/VRAM/GTT/PSS/swap/PSI, coverage and qualified comparison; commit/remote IDs.
   - Status: in_progress. First original and sparse-candidate game/picture traces retained; they are diagnostic observations, not an ABBA speedup result.
@@ -80,20 +80,14 @@ Further waves deepen measured leads and independently review implementations, co
 
 ## Current checkpoint
 
-Reprofiles the committed lifecycle baseline, then selects the next bounded R2/R3 iteration.
-
-1. Commit the independently reproduced capacity-safe self-reader repair separately; its 32 KiB
-   contract cannot assume a 32 KiB pipe. Then qualify the merged queue-idle fix in production with
-   controlled renderer-child resize and picture checks. Reader detach remains a separate open issue.
-2. Native gpuprof/coarse RGP discriminate pressure/locality versus shader execution before changing
-   headroom/placement. D1 owner attribution is complete; no unadopted arena blocks in its rated-time
-   analysis interval. Keep measured p99 signal/convoy exposure open.
-3. Private buffer-backed texture prototype now passes hardware data/clean component checks; close
-   native window-limit/feature contracts and consumer/lifetime coverage before production integration.
-3. Integrate independently qualified idle fix as its own correctness checkpoint, not a full reader
-   semaphore shutdown claim. Per-type arena observation and native gpuprof/RGP discriminate next policy.
-4. Keep LINEAR buffer/image ownership, generation/subrange reuse and asynchronous I/O closure explicit;
-   the new external-native image component does not establish the present live alias protocol.
+1. Rebuild and hash-verify the now-qualified idle checkpoint in `bin/current`. Queue-idle
+   synchronization is separate from reader/semaphore detach.
+2. Compare the actual native gpuprof and one coarse RGP/SPM diagnostic before changing headroom or
+   placement. D1 found no unadopted arena blocks in its analysis window; p99/convoy exposure remains open.
+3. Keep the private buffer-backed prototype and production Vulkan limit separate. A blind 128 GiB
+   RADV advertisement and a flat-only segmented application change both have concrete correctness gaps.
+4. Close reader/semaphore destruction, then proceed on evidence for subrange lifetime and I/O;
+   synchronous invalidation does not establish pending-I/O or generation closure.
 
 Replan on validation/byte/lifetime failure, device loss, lost progression, mixer failure, or unsafe pressure. Stop own run and preserve evidence, never replace missing counters with zero. Current spare memory and pre-existing swap are host state, not attributed to Boxon without deltas.
 
@@ -127,25 +121,36 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   B p99 remained90.3–96.1ms versus A84.1–89.1ms: unresolved tail signal, no neutrality/gain claim.
 - Guard stops only the owned PID on8s below2GiB MemAvailable or above95% stock GTT use. PSS sampled
   after world190, outside rated90..180. No capture/trace/build in quiet windows. Max3 active subagents.
-- Ready separately: idle/sender candidate VVL3/3 clean repeats; minimized per-type arena census146/3
-  CPU+6policy; synchronous-I/O final invalidation candidate (host test not yet run).
+- Ready separately: minimized per-type arena census 146 passed/3 ignored CPU + 6 policy;
+  synchronous-I/O final invalidation candidate (private host test in qualification).
 - D1 owner diagnostic completed: `20261201-010213`, exit124, no captures, explicitly unrated.
   World90–180 has30 owner rows: callback arena31=adopted31 throughout (zero unadopted), umem11954 MiB,
   arena7936 MiB, other callback allocations2091–<2093 MiB. Same-client resident minus callback total
   leaves nominal711–714 MiB unclassified, plus rounding/asynchronous alignment; not proven RT scratch.
   Extra owners include twins611, BAR descriptors472, exact256, fill ring256, staging192, detile138,
   run-table ring64 MiB. Exact live-home bytes exclude retirement; no constant-only shrinking justified.
-- Separate uncommitted source: reviewed eight-file idle wrapper merge; small-pipe self-reader repair
-  has146/3 ignored library and6 policy passes. Earlier line287 integration failure's cause is unknown;
-  forced4/8 KiB pipes independently prove the old valid32 KiB false-read defect.
+- Pushed source `d51ac71` fixes small-pipe self reads: 146 passed/3 ignored library, 6 policy;
+  forced 4/8 KiB pipes independently proved the old valid 32 KiB false read. The specific cause of
+  an earlier line287 integration failure remains unknown.
+- D2 `20261201-014120` used `E/bin-idle` (loaded Unix module verified), drew intro and room frames,
+  had no pressure stop and cleaned up the private mixer. Child-only resize changed geometry but
+  did not demonstrate parent-driven swapchain recreation; manual child restoration was attempted.
+  A rescued gpuprof frame was obtained; D2 is not a quiet performance comparison or teardown test.
+- D3 `20261201-014825` verified **two** WSI recreations (1833×1002 then 1920×1008) and correct-looking
+  room output before/after. KWin did not grant the exact requested target size, so the helper's
+  exact-geometry assertion failed independently of the observed recreation. Repeated targeted
+  VVL sender checks and merged review qualify the narrow lock fix. See [native queue idle](../learnings/native-queue-idle.md).
 - Private RADV buffer-image component: six formats/pitches cases,108 fenced submissions,270 assertion
   groups,42 rejection checks; filtering error0 over4910 boundary footprints, no VkImages/pixel replicas.
   Clean rerun uses an explicitly modified external64 MiB-window umem clone; three further private
   image cases cross adjacent-BDA windows. Original128 GiB/two-VUID witness retained. Native default
   still has128 GiB window versus maxBufferSize0xFFFFFFFC and feature dependency gates; standard raw-BDA
   cross-window loads, flat descriptor ranges2 GiB+64 KiB and `title_window()` are not qualified by it.
-- Next: one-frame gpuprof, per-type census and
-  coarse RGP/SPM with headroom/stop guard before choosing a new VRAM/GTT policy. No full goal closure.
+- Native limit analysis (`E/reports/sparse-window-limit.md`, `sparse-alias-window-alternative.md`):
+  Vulkan 1.3 size VUID persists without maintenance4. Raising the RADV property alone exposes
+  32-bit transfer, descriptor range and index-count truncation. Separate-VA flat aliases preserve
+  the sparse SSBO overlap without extra shader lookup instructions, but do not cover seam-crossing
+  physical root vectors or ordinary vertex/index/view ranges. Neither shortcut is a production fix.
 
 ## Decisions and checkpoint history
 
@@ -182,7 +187,11 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   buffer-backed texture data path passed; clean component scope and unresolved native API limits are
   explicit in `E/reports/buffer-image-clean-baseline.md`. Capacity-sensitive self reads independently
   reproduced/fixed (see [learning](../learnings/fault-safe-self-reads.md)); not attributed to measured
-  quota exhaustion or called an FPS improvement. Idle integration remains a separate checkpoint.
+  quota exhaustion or called an FPS improvement. Pushed as `d51ac71`.
+- 2026-12-01: independent idle review and targeted VVL 3/3 after merge; actual game-window parent
+  resize and restore drove both swapchain recreations. Retain the queue-idle fix without claiming
+  reader detach or complete shutdown safety. Qualified `.so` SHA-256
+  `549243388d3a27b48b9d7b5dbf84c6667a8dadf503cbbdaf66d729875b6b3516` (`E/bin-idle`).
 
 ## Completion
 
