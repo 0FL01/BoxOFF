@@ -23,6 +23,7 @@ extern "system" fn create_device(
         victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
         victory_gpu::use_page_writer(super::xmem::write_beside);
         super::xmem::register_physical_page_capture();
+        victory_gpu::set_physical_page_inspector(super::xmem::inspect_physical_pages);
         victory_gpu::on_failure(host_gpu_failed);
     }
     device::create(adapter, parameters, iid, out)

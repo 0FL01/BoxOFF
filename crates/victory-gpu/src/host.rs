@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod large;
+mod owner_access;
+mod owner_census;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1819,6 +1821,16 @@ impl Drop for Scratch {
 }
 
 /// One piece of submission-time work, in recorded order.
+enum HostAccess {
+    /// The callback has no declared title-memory footprint.
+    Unknown,
+    /// The callback only accesses private host memory.
+    HostOnly,
+    /// All title bytes the callback can read; it cannot write title memory.
+    Read { at: usize, len: usize },
+}
+
+/// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
     /// buffer copies, which later refreshes must see.
@@ -1828,8 +1840,8 @@ enum Step {
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
-    /// Work that writes host memory only.
-    Host(Box<dyn Fn() + Send>),
+    /// Submission-time CPU work and its declared title-memory footprint.
+    Host(HostAccess, Box<dyn Fn() + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy; when
     /// `unmarked` is true (e.g. `ResolveQueryData`), no shader write-mark is
     /// emitted on GPU so the host marks the pages itself.
@@ -3186,6 +3198,18 @@ impl Host {
             && !each
             && (relay_on
                 || (async_submit() && (card_writes.is_empty() || crate::card::fetch_inflight())));
+        let owner_census = if owner_census::enabled()
+            && !allow_multi && !relay_on && !can_async && !each && !runs.is_empty()
+        {
+            // SAFETY: the prior queue point must be complete before sampling
+            // the live bitmap; a warning-only drain does not establish that.
+            let done = unsafe { self.fence.GetCompletedValue() };
+            (done != u64::MAX && done >= *submitted)
+                .then(|| owner_census::Submission::observe(runs, &cpu_back))
+                .flatten()
+        } else {
+            None
+        };
         let mut order_guard = relay_on.then(|| {
             let mut g = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
             *g += 1;
@@ -3599,6 +3623,13 @@ impl Host {
                 self.removal_data(runs),
                 last_notes(runs)
             ));
+        }
+        if let Some(census) = owner_census {
+            // SAFETY: same live fence the synchronous submission just waited on.
+            let done = unsafe { self.fence.GetCompletedValue() };
+            if done != u64::MAX && done >= *submitted {
+                census.after_gpu();
+            }
         }
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
@@ -5789,9 +5820,10 @@ impl HostList {
                         deferred.budget_zeroed = true;
                         let at = *data;
                         // SAFETY: the list's own mapped words, zeroed before it runs.
-                        deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                            std::ptr::write_bytes(at as *mut u8, 0, 12);
-                        })));
+                        deferred.copies.push(Step::Host(
+                            HostAccess::HostOnly,
+                            Box::new(move || unsafe { std::ptr::write_bytes(at as *mut u8, 0, 12) }),
+                        ));
                     }
                 }
                 b
@@ -5986,9 +6018,19 @@ impl HostList {
         self.deferred().bindless.iter().map(|&(_, w)| w).collect()
     }
 
-    /// As [`HostList::defer`], for work that writes only host memory.
+    /// Queues CPU work with an unknown title-memory footprint.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        self.deferred()
+            .copies
+            .push(Step::Host(HostAccess::Unknown, Box::new(work)));
+    }
+
+    /// Queues CPU work whose only title-memory access is a read of this span.
+    pub(crate) fn defer_host_reads(&self, at: usize, len: usize, work: impl Fn() + Send + 'static) {
+        self.deferred()
+            .copies
+            .push(Step::Host(HostAccess::Read { at, len }, Box::new(work)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -6133,7 +6175,7 @@ impl HostList {
                     }
                     batch.add_or_late(shadow, *address, *len);
                 }
-                Step::Host(work) => {
+                Step::Host(_, work) => {
                     flush_fills(
                         &mut pending_fills,
                         &mut copy_bytes,

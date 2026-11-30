@@ -4105,6 +4105,19 @@ impl std::hash::Hasher for Mix {
     }
 }
 
+/// Scalar view of a sparse root's registered GPU routes for the owner census.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SparseOwnerCensusRoot {
+    /// Same process-local key as `Shadow::root_key`, not a physical owner ID.
+    pub(crate) key: usize,
+    /// Canonical root's half-open title address range.
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Union of registered shifted GPU views is `[covered_from, end)` when
+    /// present. This does not establish tile bindings or any xmem alias state.
+    pub(crate) covered_from: Option<usize>,
+}
+
 struct Sparse {
     /// By tile: where the CPU writes it, and where it is in which heap.
     tiles: Mutex<std::collections::HashMap<u32, Tile, Mix>>,
@@ -5353,6 +5366,42 @@ fn map_tiles(buffer: &ID3D12Resource, tiles: &[(u32, Tile)]) {
     }
 }
 
+/// Publishes a new sparse view after its initial mappings have been queued.
+/// Holding `tiles` through publication serializes creators and sweep, while
+/// leaving `aliases` available to readers during the mapping call.
+fn get_or_map_sparse_alias<A: Clone>(
+    tiles: &Mutex<std::collections::HashMap<u32, Tile, Mix>>,
+    aliases: &Mutex<Vec<A>>,
+    matches: impl Fn(&A) -> bool,
+    allocate: impl FnOnce() -> Option<A>,
+    map: impl FnOnce(&A, &std::collections::HashMap<u32, Tile, Mix>),
+) -> Option<A> {
+    let existing = || {
+        aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|alias| matches(alias))
+            .cloned()
+    };
+    if let Some(alias) = existing() {
+        return Some(alias);
+    }
+
+    let candidate = allocate();
+    let tiles = tiles.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(alias) = existing() {
+        return Some(alias);
+    }
+    let candidate = candidate?;
+    map(&candidate, &tiles);
+    aliases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(candidate.clone());
+    Some(candidate)
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.1")]
 unsafe fn copy_wc_page_sse41(src: *const u8, dst: *mut u8) {
@@ -5423,6 +5472,29 @@ impl Shadow {
             Some(root) => Some((root, root.sparse.as_ref()?)),
             None => Some((self, s)),
         }
+    }
+
+    /// Snapshots the canonical root and its shifted views under one alias lock.
+    /// Initial bindings may still be pending on the GPU, and a new view can
+    /// appear after this snapshot. This is census metadata, not a route lease.
+    pub(crate) fn owner_census_root(&self) -> Option<SparseOwnerCensusRoot> {
+        let (root, sparse) = self.sparse_root()?;
+        let start = usize::try_from(root.start).ok()?;
+        let end = usize::try_from(root.start.checked_add(root.len)?).ok()?;
+        // `sparse_on_element` makes every shifted view end at the root's end.
+        let covered_from = sparse
+            .aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|alias| alias.start as usize)
+            .min();
+        Some(SparseOwnerCensusRoot {
+            key: std::ptr::from_ref(root) as usize,
+            start,
+            end,
+            covered_from,
+        })
     }
 
     /// The CPU's view of the tile `address` is in, with memory behind it,
@@ -5661,24 +5733,24 @@ impl Shadow {
         let mut base = self.start + page;
         while base <= address && base - self.start <= 4096 * page {
             if (address - base) % element == 0 {
-                let mut aliases = s.aliases.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(a) = aliases.iter().find(|a| a.start == base) {
-                    return Some(a.clone());
-                }
-                let len = self.start + self.len - base;
-                let made = Arc::new(sparse_buffer(base, len, Some(self.clone()))?);
-                aliases.push(made.clone());
-                drop(aliases);
-                let shift = ((base - self.start) / page) as u32;
-                let tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
-                let known: Vec<(u32, Tile)> = tiles
-                    .iter()
-                    .filter(|(at, _)| **at >= shift)
-                    .map(|(at, t)| (at - shift, *t))
-                    .collect();
-                map_tiles(&made.buffer, &known);
-                drop(tiles);
-                return Some(made);
+                return get_or_map_sparse_alias(
+                    &s.tiles,
+                    &s.aliases,
+                    |alias| alias.start == base,
+                    || {
+                        let len = self.start + self.len - base;
+                        sparse_buffer(base, len, Some(self.clone())).map(Arc::new)
+                    },
+                    |alias, tiles| {
+                        let shift = ((base - self.start) / page) as u32;
+                        let known: Vec<(u32, Tile)> = tiles
+                            .iter()
+                            .filter(|(at, _)| **at >= shift)
+                            .map(|(at, t)| (at - shift, *t))
+                            .collect();
+                        map_tiles(&alias.buffer, &known);
+                    },
+                );
             }
             base += page;
         }
@@ -7426,6 +7498,49 @@ mod tests {
         assert_eq!(old, vec![(7, 10)]);
         assert_eq!(*events.lock().unwrap(), vec![("unmap", 7), ("map", 7)]);
         assert_eq!(tiles.lock().unwrap().get(&7), Some(&700));
+    }
+
+    #[test]
+    fn sparse_alias_is_hidden_during_mapping_and_published_once() {
+        let tiles = Mutex::default();
+        let aliases = Mutex::new(vec![(1, "other")]);
+        let is_target = |alias: &(u32, &str)| alias.0 == 2;
+
+        let found = get_or_map_sparse_alias(
+            &tiles,
+            &aliases,
+            is_target,
+            || {
+                // A competing creator wins while this creator allocates off-lock.
+                assert!(tiles.try_lock().is_ok());
+                assert!(aliases.try_lock().is_ok());
+                let winner = get_or_map_sparse_alias(
+                    &tiles,
+                    &aliases,
+                    is_target,
+                    || Some((2, "winner")),
+                    |alias, _| {
+                        assert_eq!(*alias, (2, "winner"));
+                        assert!(matches!(
+                            tiles.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
+                        let published = aliases
+                            .try_lock()
+                            .expect("mapping must leave aliases unlocked");
+                        assert!(
+                            !published.iter().any(is_target),
+                            "alias visible before mapping finished"
+                        );
+                    },
+                );
+                assert_eq!(winner, Some((2, "winner")));
+                Some((2, "loser"))
+            },
+            |_, _| panic!("the losing creator must not enqueue mappings"),
+        );
+        assert_eq!(found, Some((2, "winner")));
+        assert_eq!(*aliases.lock().unwrap(), [(1, "other"), (2, "winner")]);
     }
 
     // cargo test --release -p victory-gpu benchmark_overlapping_copy_back -- --ignored --nocapture

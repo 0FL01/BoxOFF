@@ -94,7 +94,8 @@ mod wc;
 #[cfg(windows)]
 pub use backing::{
     PHYSICAL_PAGE_BYTES, PhysicalPageAccess, PhysicalPageBacking, PhysicalPageCapture,
-    PhysicalPageIdentity, capture_physical_page, set_physical_page_capture,
+    PhysicalMappingClass, PhysicalPageIdentity, PhysicalPageInspection, capture_physical_page,
+    set_physical_page_capture, set_physical_page_inspector,
 };
 #[cfg(windows)]
 pub use host::on_failure;

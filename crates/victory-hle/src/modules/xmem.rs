@@ -10,9 +10,10 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
+use victory_gpu::{PhysicalMappingClass, PhysicalPageIdentity, PhysicalPageInspection};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
     SetLastError,
@@ -1006,6 +1007,10 @@ struct Section {
     generation: Box<[AtomicU32]>,
     fallback_noted: OnceLock<()>,
     holding: [Mutex<Vec<(usize, usize)>>; HOLD_SHARDS],
+    /// Retained owners pin slice assignments against initial whole mapping.
+    captured_owners: AtomicUsize,
+    /// Once shown whole, page numbers can be reassigned within this section.
+    whole_mapped: AtomicBool,
     /// Base address when a whole reservation is backed by a placed L0 heap (`0` = none).
     placed: AtomicUsize,
 }
@@ -1124,6 +1129,8 @@ impl Section {
             generation: (0..pages).map(|_| AtomicU32::new(0)).collect(),
             fallback_noted: OnceLock::new(),
             holding: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            captured_owners: AtomicUsize::new(0),
+            whole_mapped: AtomicBool::new(false),
             placed: AtomicUsize::new(0),
         }
     }
@@ -1424,14 +1431,22 @@ struct Slice {
     index: usize,
 }
 
+struct GuestView {
+    len: usize,
+    slice: Slice,
+    /// Changes only when the indexed host view is removed and re-created.
+    map_incarnation: u64,
+}
+
 #[derive(Default)]
 struct Physical {
     next_page: usize,
     pages: HashMap<usize, Slice>,
     /// Freed physical page numbers recycled before advancing `next_page` (`Marvisak #1935`).
     free: Vec<usize>,
-    /// Mapped views by address: their length and what they show.
-    views: BTreeMap<usize, (usize, Slice)>,
+    /// Installed section-backed guest views by address.
+    views: BTreeMap<usize, GuestView>,
+    last_map_incarnation: u64,
     /// Reverse index for non-whole views: `(section_ptr, slice_index)` -> view VA bases.
     view_pages: HashMap<(usize, usize), Vec<usize>>,
     /// Reservations that take physical pages: start, length.
@@ -1447,6 +1462,34 @@ struct Physical {
 }
 
 impl Physical {
+    fn view_page(&self, at: usize, end: usize) -> Option<(&GuestView, usize)> {
+        let (&base, view) = self.views.range(..=at).next_back()?;
+        let offset = at - base;
+        if end > base.checked_add(view.len)? || !offset.is_multiple_of(PAGE) {
+            return None;
+        }
+        let index = view.slice.index.checked_add(offset / PAGE)?;
+        (index < view.slice.section.size / PAGE).then_some((view, index))
+    }
+
+    /// Records one successfully installed guest view. Whole section views use
+    /// only this forward entry; ordinary views also update the reverse index.
+    fn insert_guest_view(&mut self, base: usize, len: usize, slice: Slice) {
+        let map_incarnation = self
+            .last_map_incarnation
+            .checked_add(1)
+            .expect("guest mapping incarnation exhausted");
+        self.last_map_incarnation = map_incarnation;
+        self.views.insert(
+            base,
+            GuestView {
+                len,
+                slice,
+                map_incarnation,
+            },
+        );
+    }
+
     fn insert_view(&mut self, base: usize, len: usize, slice: Slice) {
         let sec = Arc::as_ptr(&slice.section) as usize;
         let pages = len / PAGE;
@@ -1456,11 +1499,11 @@ impl Physical {
                 .or_default()
                 .push(base + k * PAGE);
         }
-        self.views.insert(base, (len, slice));
+        self.insert_guest_view(base, len, slice);
     }
 
     fn remove_view(&mut self, base: usize) -> Option<(usize, Slice)> {
-        let (len, slice) = self.views.remove(&base)?;
+        let GuestView { len, slice, .. } = self.views.remove(&base)?;
         let sec = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (sec, slice.index + k);
@@ -1531,7 +1574,7 @@ pub(crate) fn may_be_guarded_view(at: usize, len: usize) -> bool {
         .views
         .range(..end)
         .next_back()
-        .is_some_and(|(&base, &(size, _))| base + size > at)
+        .is_some_and(|(&base, view)| base + view.len > at)
     {
         return true;
     }
@@ -1861,7 +1904,7 @@ fn collect_shown_runs(physical: &Physical, runs: &[(Slice, usize)]) -> Vec<(usiz
     shown
 }
 
-fn runs_and_shown(
+fn legacy_runs_and_shown(
     pages: &[usize],
     offset: usize,
     len: usize,
@@ -1876,7 +1919,8 @@ fn runs_and_shown(
 
 #[cfg(test)]
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
-    runs_and_shown(pages, offset, len).map(|(r, _)| r)
+    let end = offset.checked_add(len)?;
+    collect_runs(&physical_read(), pages.get(offset / PAGE..end.div_ceil(PAGE))?)
 }
 
 /// Writes title memory `[at, at + len)` where one title view of physical
@@ -1901,12 +1945,13 @@ pub fn write_beside(at: usize, len: usize, write: &mut dyn FnMut(*mut u8)) -> bo
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => return false,
         };
-        let Some((&base, &(size, ref slice))) = physical.views.range(..=at).next_back() else {
+        let Some((&base, view)) = physical.views.range(..=at).next_back() else {
             return false;
         };
-        if end > base + size {
+        if end > base + view.len {
             return false;
         }
+        let slice = &view.slice;
         let offset = slice.index * PAGE + (at - base);
         (slice.section.clone(), offset / PAGE, offset)
     };
@@ -1922,18 +1967,18 @@ pub fn write_beside(at: usize, len: usize, write: &mut dyn FnMut(*mut u8)) -> bo
     true
 }
 
-/// Copies `data` into physical pages, from `offset` bytes into the first,
-/// whether or not they are mapped anywhere (DirectStorage destinations).
-/// One view per run of consecutive pages, not one per page: each view
-/// costs a map, a commit and an unmap (which flushes every core's TLB).
-/// False if a page is unknown or the host fails.
 #[cfg(test)]
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     write_physical_with(Mapping::Default, pages, offset, data)
 }
 
-pub(crate) fn write_physical_and_notify(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(shown) = write_physical_inner(Mapping::Default, pages, offset, data) else {
+#[cfg(test)]
+fn write_physical_with(mapping: Mapping, pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    legacy_write_physical(mapping, pages, offset, data).is_some()
+}
+
+pub(crate) fn legacy_write_physical_and_notify(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let Some(shown) = legacy_write_physical(Mapping::Default, pages, offset, data) else {
         return false;
     };
     for (at, len) in shown {
@@ -1942,34 +1987,30 @@ pub(crate) fn write_physical_and_notify(pages: &[usize], offset: usize, data: &[
     true
 }
 
-#[cfg(test)]
-fn write_physical_with(mapping: Mapping, pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    write_physical_inner(mapping, pages, offset, data).is_some()
-}
-
-fn write_physical_inner(
+fn legacy_write_physical(
     mapping: Mapping,
     pages: &[usize],
     offset: usize,
     data: &[u8],
 ) -> Option<Vec<(usize, usize)>> {
-    let (runs, shown) = runs_and_shown(pages, offset, data.len())?;
-    // Open guarded blocks before writing through DirectStorage mappings so
-    // the watch saves original bytes and holds the blocks open during writes.
+    let (runs, shown) = legacy_runs_and_shown(pages, offset, data.len())?;
     for &(at, len) in &shown {
         victory_gpu::kernel_will_write(at, len);
     }
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let mut view = mapping.view(slice, *n)?;
-        let k = (n * PAGE - within).min(data.len() - done);
-        view.bytes_at(within, k).copy_from_slice(&data[done..done + k]);
-        slice
-            .section
-            .bump_range(slice.index + within / PAGE, (within + k).div_ceil(PAGE));
-        (within, done) = (0, done + k);
+        let len = (n * PAGE - within).min(data.len() - done);
+        view.bytes_at(within, len).copy_from_slice(&data[done..done + len]);
+        slice.section.bump_range(slice.index, (within + len).div_ceil(PAGE));
+        (within, done) = (0, done + len);
     }
     Some(shown)
+}
+
+pub(crate) fn legacy_physical_pages_known(pages: &[usize]) -> bool {
+    let physical = physical_read();
+    pages.iter().all(|page| physical.pages.contains_key(page))
 }
 
 /// Registers [`va_generation_digest`] as the GPU crate's page-generation oracle.
@@ -1987,6 +2028,12 @@ pub fn register_physical_page_capture() {
 struct CapturedPhysicalPage {
     section: Arc<Section>,
     index: usize,
+}
+
+impl Drop for CapturedPhysicalPage {
+    fn drop(&mut self) {
+        self.section.captured_owners.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Completes write publication even if the bounded merge callback unwinds.
@@ -2024,8 +2071,8 @@ impl Drop for CapturedPageAccess {
 // writes only after the callback, releases the View, then notifies current aliases
 // on both normal return and unwind. Read access never publishes a write.
 unsafe impl victory_gpu::PhysicalPageBacking for CapturedPhysicalPage {
-    fn identity(&self) -> victory_gpu::PhysicalPageIdentity {
-        victory_gpu::PhysicalPageIdentity {
+    fn identity(&self) -> PhysicalPageIdentity {
+        PhysicalPageIdentity {
             section: self.section.id,
             index: self.index,
         }
@@ -2056,9 +2103,10 @@ unsafe impl victory_gpu::PhysicalPageBacking for CapturedPhysicalPage {
     }
 }
 
-/// Captures only an ordinary full page with exactly one indexed title alias.
-/// All identity lookup happens under PHYSICAL; mapping/commit and later byte
-/// access happen after releasing it. A concurrent remap cannot retarget `slice`.
+/// Captures an ordinary full page through any of its indexed title aliases.
+/// Identity lookup and the pin against whole promotion happen under PHYSICAL;
+/// mapping/commit and later byte access happen after releasing it. A concurrent
+/// remap cannot retarget the owner.
 pub fn capture_physical_page(
     at: usize,
 ) -> Option<Arc<dyn victory_gpu::PhysicalPageBacking + Send + Sync>> {
@@ -2070,11 +2118,11 @@ pub fn capture_physical_page(
         return None;
     }
     let end = at.checked_add(PAGE)?;
-    let slice = {
+    let owner = {
         let physical = physical_read();
-        let (&base, (len, first)) = physical.views.range(..=at).next_back()?;
-        if end > base.checked_add(*len)?
-            || first.section.placed.load(Ordering::Acquire) != 0
+        let (view, index) = physical.view_page(at, end)?;
+        let first = &view.slice;
+        if first.section.placed.load(Ordering::Acquire) != 0
             || physical
                 .whole
                 .iter()
@@ -2082,28 +2130,110 @@ pub fn capture_physical_page(
         {
             return None;
         }
-        let index = first.index.checked_add((at - base) / PAGE)?;
         let key = (Arc::as_ptr(&first.section) as usize, index);
         let shown = physical.view_pages.get(&key)?;
-        if shown.as_slice() != [at] {
+        if !shown.contains(&at) {
             return None;
         }
-        Slice {
+        first.section.captured_owners.fetch_add(1, Ordering::Relaxed);
+        CapturedPhysicalPage {
             section: first.section.clone(),
             index,
         }
     };
     // Resolve and commit the owned mapping before publishing an allocation
     // owner. Never retain this holding range across a future GPU wait.
-    drop(View::persistent_owned(
-        slice.section.clone(),
-        slice.index,
-        1,
-    )?);
-    Some(Arc::new(CapturedPhysicalPage {
-        section: slice.section,
-        index: slice.index,
-    }))
+    drop(View::persistent_owned(owner.section.clone(), owner.index, 1)?);
+    Some(Arc::new(owner))
+}
+
+/// Snapshots xmem's mappings of aligned title pages under one read lock.
+/// Entries outside xmem's tracked views, including private memory, external
+/// sections and holes, are `Other`. Unmatched output slots are also `Other`.
+/// Alias counts cover xmem's guest views only. A Section participating in a
+/// whole or placed mapping has that class even when queried at an ordinary
+/// view. A nonzero incarnation identifies the indexed guest view; it does not
+/// cover out-of-band host mapping changes. Inspection does not retain the view.
+pub fn inspect_physical_pages(addresses: &[usize], out: &mut [PhysicalPageInspection]) {
+    let placed_enabled = victory_gpu::port_placed::on();
+    let physical = physical_read();
+    for (i, inspection) in out.iter_mut().enumerate() {
+        *inspection = addresses
+            .get(i)
+            .and_then(|&at| inspect_physical_page(&physical, at, placed_enabled))
+            .unwrap_or_default();
+    }
+}
+
+fn inspect_physical_page(
+    physical: &Physical,
+    at: usize,
+    placed_enabled: bool,
+) -> Option<PhysicalPageInspection> {
+    if at == 0 || !at.is_multiple_of(PAGE) || at >= TITLE_MEMORY_CEILING {
+        return None;
+    }
+    let end = at.checked_add(PAGE)?;
+    let Some((view, index)) = physical.view_page(at, end) else {
+        let placed = placed_enabled
+            && physical.whole.iter().any(|(base, len, section)| {
+                *base <= at
+                    && base.checked_add(*len).is_some_and(|limit| end <= limit)
+                    && section.placed.load(Ordering::Acquire) == *base
+            });
+        return placed.then_some(PhysicalPageInspection {
+            // The original Section need not contain the placed bytes.
+            identity: None,
+            class: PhysicalMappingClass::Placed,
+            aliases: 1,
+            map_incarnation: 0,
+        });
+    };
+
+    let section = &view.slice.section;
+    let key = Arc::as_ptr(section) as usize;
+    let placed = section.placed.load(Ordering::Acquire) != 0;
+    let whole = if physical.whole_owners.contains_key(&key) {
+        physical
+            .whole
+            .iter()
+            .find(|(_, _, candidate)| Arc::ptr_eq(candidate, section))
+    } else {
+        None
+    };
+    // A section-backed whole view bypasses view_pages; count it only if it
+    // still maps this slice. A placed reservation is separate backing.
+    let whole_alias = !placed
+        && whole.is_some_and(|(base, len, _)| {
+            index < *len / PAGE
+                && physical.views.get(base).is_some_and(|view| {
+                    view.len == *len
+                        && view.slice.index == 0
+                        && Arc::ptr_eq(&view.slice.section, section)
+                })
+        });
+    let aliases = physical.view_pages.get(&(key, index)).map_or(0, Vec::len) + usize::from(whole_alias);
+    if aliases == 0 {
+        return None;
+    }
+    let class = if placed {
+        PhysicalMappingClass::Placed
+    } else if whole.is_some() {
+        PhysicalMappingClass::Whole
+    } else if aliases > 1 {
+        PhysicalMappingClass::MultiAlias
+    } else {
+        PhysicalMappingClass::Ordinary
+    };
+    Some(PhysicalPageInspection {
+        identity: Some(PhysicalPageIdentity {
+            section: section.id,
+            index,
+        }),
+        class,
+        aliases,
+        map_incarnation: view.map_incarnation,
+    })
 }
 
 /// Folded write generation for `[addr, addr + len)` across mapped physical-page
@@ -2117,11 +2247,12 @@ pub fn va_generation_digest(addr: usize, len: usize) -> Option<u64> {
     let mut cursor = addr;
     let mut digest = 0x517c_c1b7_2722_0a95u64;
     while cursor < end {
-        let (&base, (vlen, slice)) = phys.views.range(..=cursor).next_back()?;
-        let view_end = base.checked_add(*vlen)?;
+        let (&base, view) = phys.views.range(..=cursor).next_back()?;
+        let view_end = base.checked_add(view.len)?;
         if view_end <= cursor {
             return None;
         }
+        let slice = &view.slice;
         let within = cursor - base;
         let take = (view_end - cursor).min(end - cursor);
         let first_page = slice.index + within / PAGE;
@@ -2135,10 +2266,144 @@ pub fn va_generation_digest(addr: usize, len: usize) -> Option<u64> {
     Some(digest)
 }
 
-/// Bytes `[offset, offset + len)` of physical pages, writable in place
-/// until dropped: DirectStorage decodes into it instead of a buffer it
-/// would then copy.
-pub(crate) struct PageWindow {
+/// DirectStorage's retained destination. Page numbers are used only to
+/// capture these runs. This pins backing identity, not GPU or CPU access.
+pub(crate) struct PhysicalIoDestination {
+    runs: Vec<(Slice, usize)>,
+    within: usize,
+    len: usize,
+    next_run: usize,
+    written: usize,
+}
+
+impl PhysicalIoDestination {
+    pub(crate) fn capture(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+        let physical = physical_read();
+        let runs = collect_runs(&physical, pages)?;
+        // A whole section can still reassign an unbound page number after the
+        // reservation exists, even if the page is shown at an ordinary alias.
+        // A placed view also has no retained lifetime through Arc<Section>.
+        if runs.iter().any(|(slice, _)| {
+            slice.section.whole_mapped.load(Ordering::Acquire)
+                || slice.section.placed.load(Ordering::Acquire) != 0
+        }) {
+            return None;
+        }
+        // An initial whole/placed promotion can reassign slices or switch backing.
+        // Retain these assignments until all fills, retries and publications finish.
+        for (slice, _) in &runs {
+            slice.section.captured_owners.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Self {
+            runs,
+            within: offset % PAGE,
+            len,
+            next_run: 0,
+            written: 0,
+        })
+    }
+
+    /// Direct fill is possible when the destination is one contiguous run.
+    pub(crate) fn window(&self) -> Option<PageWindow<'_>> {
+        let [(slice, _)] = self.runs.as_slice() else {
+            return None;
+        };
+        PageWindow::open(slice, self.within, self.len)
+    }
+
+    /// Copy the scratch payload, or resume the same copy after a mapping failure.
+    pub(crate) fn write(&mut self, data: &[u8]) -> bool {
+        assert!(data.len() <= self.len);
+        while self.written < data.len() {
+            let (slice, pages) = &self.runs[self.next_run];
+            let within = if self.next_run == 0 { self.within } else { 0 };
+            let len = (pages * PAGE - within).min(data.len() - self.written);
+            let Some(mut window) = PageWindow::open(slice, within, len) else {
+                return false;
+            };
+            window.bytes().copy_from_slice(&data[self.written..self.written + len]);
+            drop(window);
+            self.written += len;
+            self.next_run += 1;
+        }
+        true
+    }
+}
+
+impl Drop for PhysicalIoDestination {
+    fn drop(&mut self) {
+        for (slice, _) in &self.runs {
+            slice.section.captured_owners.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// One write through a retained run, with completion publication.
+pub(crate) struct PageWindow<'a> {
+    view: Option<View>,
+    section: &'a Section,
+    first_page: usize,
+    within: usize,
+    len: usize,
+    written: usize,
+}
+
+impl Drop for PageWindow<'_> {
+    fn drop(&mut self) {
+        if self.written == 0 {
+            return;
+        }
+        let pages = (self.within + self.written).div_ceil(PAGE);
+        self.section.bump_range(self.first_page, pages);
+        drop(self.view.take());
+        for index in self.first_page..self.first_page + pages {
+            victory_gpu::title_physical_page_written(self.section.handle as usize, index);
+        }
+    }
+}
+
+impl<'a> PageWindow<'a> {
+    fn open(slice: &'a Slice, within: usize, len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let pages = (within + len).div_ceil(PAGE);
+        let view = Mapping::Default.view(slice, pages)?;
+        // Legacy guard opening uses current aliases before the fill. No
+        // alias addresses are retained for completion or used for stores.
+        let shown = collect_shown_runs(&physical_read(), &[(slice.clone(), pages)]);
+        for (at, len) in shown {
+            victory_gpu::kernel_will_write(at, len);
+        }
+        Some(Self {
+            view: Some(view),
+            section: &slice.section,
+            first_page: slice.index,
+            within,
+            len,
+            written: len,
+        })
+    }
+
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        self.view
+            .as_mut()
+            .expect("open view")
+            .bytes_at(self.within, self.len)
+    }
+
+    /// On success the fill knows its exact prefix. On error or unwind, drop
+    /// conservatively publishes the full attempted span.
+    pub(crate) fn finish_written(mut self, written: usize) {
+        assert!(written <= self.len);
+        self.written = written;
+    }
+}
+
+/// Original in-place path for destinations that cannot retain their identity.
+pub(crate) struct LegacyPageWindow {
     view: View,
     within: usize,
     len: usize,
@@ -2147,20 +2412,17 @@ pub(crate) struct PageWindow {
     shown: Vec<(usize, usize)>,
 }
 
-impl Drop for PageWindow {
+impl Drop for LegacyPageWindow {
     fn drop(&mut self) {
-        self.section
-            .bump_range(self.first_page, (self.within + self.len).div_ceil(PAGE));
+        self.section.bump_range(self.first_page, (self.within + self.len).div_ceil(PAGE));
     }
 }
 
-impl PageWindow {
+impl LegacyPageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
-        let (within, len) = (self.within, self.len);
-        self.view.bytes_at(within, len)
+        self.view.bytes_at(self.within, self.len)
     }
 
-    /// Drops the view (bumping page generations) and notifies GPU tracking once.
     pub(crate) fn finish_written(mut self) {
         let shown = std::mem::take(&mut self.shown);
         drop(self);
@@ -2170,43 +2432,23 @@ impl PageWindow {
     }
 }
 
-/// A window on bytes `[offset, offset + len)` of `pages` when they are
-/// consecutive pages of one allocation (how titles usually hand them out);
-/// `None` otherwise (pages of several allocations, out of order, or
-/// unknown, or a host failure), which `write_physical` then handles or
-/// reports.
-pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    page_window_with(Mapping::Default, pages, offset, len)
-}
-
-fn page_window_with(
-    mapping: Mapping,
-    pages: &[usize],
-    offset: usize,
-    len: usize,
-) -> Option<PageWindow> {
-    let (runs, shown) = runs_and_shown(pages, offset, len)?;
+pub(crate) fn legacy_page_window(pages: &[usize], offset: usize, len: usize) -> Option<LegacyPageWindow> {
+    let (runs, shown) = legacy_runs_and_shown(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    let view = mapping.view(slice, *n)?;
-    for &(at, shown_len) in &shown {
-        victory_gpu::kernel_will_write(at, shown_len);
+    let view = Mapping::Default.view(slice, *n)?;
+    for &(at, len) in &shown {
+        victory_gpu::kernel_will_write(at, len);
     }
-    Some(PageWindow {
+    Some(LegacyPageWindow {
         view,
         within: offset % PAGE,
         len,
         section: slice.section.clone(),
-        first_page: slice.index + (offset % PAGE) / PAGE,
+        first_page: slice.index,
         shown,
     })
-}
-
-/// Count of `pages` not known to this allocator.
-pub(crate) fn unknown_pages(pages: &[usize]) -> usize {
-    let physical = physical_read();
-    pages.iter().filter(|p| !physical.pages.contains_key(p)).count()
 }
 
 /// Count of 64 KiB pages skipped during `XMemMapPhysicalPages` / `map_alias`
@@ -2218,10 +2460,10 @@ fn same_slice_at(physical: &Physical, addr: usize, slice: &Slice) -> bool {
         .views
         .range(..=addr)
         .next_back()
-        .is_some_and(|(&vbase, (vlen, vslice))| {
-            addr < vbase + *vlen
-                && Arc::ptr_eq(&vslice.section, &slice.section)
-                && vslice.index + (addr - vbase) / PAGE == slice.index
+        .is_some_and(|(&base, view)| {
+            addr < base + view.len
+                && Arc::ptr_eq(&view.slice.section, &slice.section)
+                && view.slice.index + (addr - base) / PAGE == slice.index
         })
 }
 
@@ -2366,9 +2608,12 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
             let Some(first) = physical.pages.get(&pages[0]).cloned() else {
                 return false;
             };
-            tracing::debug!(at = format_args!("{at:#x}"), len, section = first.section.size, views = ?physical.views.range(..at + len).next_back().map(|(v, (n, _))| (*v, *n)), "whole?");
+            tracing::debug!(at = format_args!("{at:#x}"), len, section = first.section.size, views = ?physical.views.range(..at + len).next_back().map(|(base, view)| (*base, view.len)), "whole?");
+            // Initial whole mapping can reassign the section's page numbers to
+            // different slices. Capture pins under the same PHYSICAL lock.
             if len != first.section.size
-                || physical.views.range(..at + len).next_back().is_some_and(|(v, (n, _))| v + n > at)
+                || first.section.captured_owners.load(Ordering::Acquire) != 0
+                || physical.views.range(..at + len).next_back().is_some_and(|(base, view)| base + view.len > at)
                 || physical.whole.iter().any(|w| Arc::ptr_eq(&w.2, &first.section))
             {
                 return false;
@@ -2390,9 +2635,7 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
                         false
                     }
                 };
-            if placed_ok {
-                physical.whole.push((at, len, first.section.clone()));
-            } else {
+            if !placed_ok {
                 if !map_view(at, len, &all) {
                     return false;
                 }
@@ -2402,9 +2645,10 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
                     "a reservation of physical pages shown whole"
                 );
                 victory_gpu::title_memory_remapped(at, len);
-                physical.views.insert(at, (len, all));
-                physical.whole.push((at, len, first.section.clone()));
+                physical.insert_guest_view(at, len, all);
             }
+            first.section.whole_mapped.store(true, Ordering::Release);
+            physical.whole.push((at, len, first.section.clone()));
             (at, len, first.section.clone())
         }
     };
@@ -2428,7 +2672,13 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
             .whole_owners
             .get(&sec_key)
             .and_then(|t| t.get(wanted).copied())
-            .filter(|&o| o != 0 && physical.pages.contains_key(&o));
+            .filter(|number| {
+                // A freed number can now name another allocation, and an old
+                // table entry can still name a page that already moved.
+                physical.pages.get(number).is_some_and(|owner| {
+                    Arc::ptr_eq(&owner.section, &section) && owner.index == wanted
+                })
+            });
         let taken = owner.is_some_and(|o| o != *page && physical.bound.contains(&o));
         if !same || slice.index != wanted && (taken || physical.bound.contains(page)) {
             // shortcut: shown as it is; the title sees other bytes than it
@@ -2632,10 +2882,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             .views
             .range(..=at)
             .next_back()
-            .filter(|(base, (size, _))| at < *base + size)
-            .map(|(base, (_, s))| Slice {
-                index: s.index + (at - base) / PAGE,
-                section: s.section.clone(),
+            .filter(|(base, view)| at < *base + view.len)
+            .map(|(base, view)| Slice {
+                index: view.slice.index + (at - base) / PAGE,
+                section: view.slice.section.clone(),
             })
         else {
             return false;
@@ -2858,7 +3108,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .views
         .range(..=base)
         .next_back()
-        .filter(|(at, (size, _))| *at + size > base)
+        .filter(|(at, view)| *at + view.len > base)
         .map(|(at, _)| *at);
     let hit: Vec<usize> = first
         .into_iter()
@@ -3322,7 +3572,7 @@ mod tests {
         }
 
         // The view is still the one view it was.
-        let view = physical().views.get(&(a as usize)).map(|v| v.0);
+        let view = physical().views.get(&(a as usize)).map(|v| v.len);
         assert_eq!(view, Some(2 * PAGE));
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(query(second).host.State, MEM_COMMIT);
@@ -3409,7 +3659,8 @@ mod tests {
     #[test]
     fn page_windows_cover_one_run_in_place() {
         let (a, b) = (allocate(3), allocate(1));
-        let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
+        let destination = PhysicalIoDestination::capture(&a, PAGE + 3, PAGE).unwrap();
+        let mut window = destination.window().expect("one run");
         assert_eq!(window.bytes().len(), PAGE);
         window.bytes().fill(0x5a);
         drop(window);
@@ -3419,11 +3670,15 @@ mod tests {
         assert!(third[..3].iter().all(|&b| b == 0x5a));
         assert!(third[3..].iter().all(|&b| b == 0));
         // Several runs, or an unknown page: no window.
-        assert!(page_window(&[a[0], b[0]], 0, PAGE + 1).is_none());
-        assert!(page_window(&[a[1], a[0]], 0, PAGE + 1).is_none());
-        assert!(page_window(&[0x10], 0, 1).is_none());
+        let has_window = |pages: &[usize], len| {
+            PhysicalIoDestination::capture(pages, 0, len)
+                .is_some_and(|destination| destination.window().is_some())
+        };
+        assert!(!has_window(&[a[0], b[0]], PAGE + 1));
+        assert!(!has_window(&[a[1], a[0]], PAGE + 1));
+        assert!(!has_window(&[0x10], 1));
         // One page of several is still one run.
-        assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
+        assert!(has_window(&[a[0], b[0]], PAGE));
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
@@ -3468,6 +3723,67 @@ mod tests {
         );
         assert!(!va.is_null());
         va
+    }
+
+    #[test]
+    fn physical_io_destination_keeps_direct_and_scatter_runs_after_page_number_recycle() {
+        let (old, va) = pages_and_reservation(1);
+        let tail = allocate(1);
+        let replacement = allocate(1);
+        let old_alias = owned_test_reservation();
+        let late_alias = owned_test_reservation();
+        assert_eq!(XMemMapPhysicalPages(va, 1, old.as_ptr()), va);
+        assert_eq!(XMemMapPhysicalPages(old_alias, 1, old.as_ptr()), old_alias);
+        assert!(write_physical(&old, PAGE - 5, &[0x11; 5]));
+        assert!(write_physical(&tail, 0, &[0x22; 3]));
+        assert!(write_physical(&replacement, PAGE - 5, &[0x33; 5]));
+
+        let direct = PhysicalIoDestination::capture(&old, PAGE - 4, 1).unwrap();
+        let mut scatter = PhysicalIoDestination::capture(&[old[0], tail[0]], PAGE - 2, 4).unwrap();
+        assert!(scatter.window().is_none(), "two different sections");
+        {
+            // Recycle this exact number without another test taking it first.
+            let mut physical = physical();
+            let new_slice = physical.pages.get(&replacement[0]).unwrap().clone();
+            free_page_number(&mut physical, old[0]);
+            assert_eq!(take_page_number(&mut physical), old[0]);
+            physical.pages.insert(old[0], new_slice);
+            free_page_number(&mut physical, replacement[0]);
+        }
+        assert_eq!(XMemMapPhysicalPages(va, 1, old.as_ptr()), va);
+        assert!(map_alias(late_alias as u64, old_alias as u64, PAGE as u64));
+        let old_generation = va_generation_digest(old_alias as usize, PAGE).unwrap();
+        let new_generation = va_generation_digest(va as usize, PAGE).unwrap();
+
+        let mut window = direct.window().expect("retained single run");
+        window.bytes()[0] = 0x41;
+        window.finish_written(1);
+        assert!(scatter.write(&[0x51, 0x52, 0x53, 0x54]));
+        assert_ne!(
+            va_generation_digest(old_alias as usize, PAGE),
+            Some(old_generation)
+        );
+        assert_eq!(
+            va_generation_digest(va as usize, PAGE),
+            Some(new_generation)
+        );
+        // SAFETY: all three aliases are mapped and these spans are inside their pages.
+        unsafe {
+            for alias in [old_alias, late_alias] {
+                let bytes = std::slice::from_raw_parts(alias.cast::<u8>().add(PAGE - 5), 5);
+                assert_eq!(bytes, [0x11, 0x41, 0x11, 0x51, 0x52]);
+            }
+            assert_eq!(
+                std::slice::from_raw_parts(va.cast::<u8>().add(PAGE - 5), 5),
+                [0x33; 5]
+            );
+        }
+        assert_eq!(&page_bytes(tail[0])[..3], &[0x53, 0x54, 0x22]);
+        for alias in [va, old_alias, late_alias] {
+            assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        }
+        assert_eq!(XMemFreePhysicalPages(1, old.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, tail.as_ptr()), 1);
     }
 
     fn owned_test_read(owner: &dyn victory_gpu::PhysicalPageBacking) -> u8 {
@@ -3567,6 +3883,12 @@ mod tests {
         let owner = owned_test_capture(va);
         assert_eq!(epoch(), before, "capture only prepares a mapping");
         let other = View::persistent(&slice, 1).expect("capture does not keep its View");
+        assert!(capture_physical_page(va as usize).is_none());
+        assert_eq!(
+            slice.section.captured_owners.load(Ordering::Acquire),
+            1,
+            "contended capture releases its section pin"
+        );
         let mut called = false;
         // SAFETY: this callback would not access memory; contention must prevent it.
         assert!(!unsafe {
@@ -3662,34 +3984,156 @@ mod tests {
     }
 
     #[test]
-    fn physical_owner_capture_rejects_holes_unaligned_pages_and_multiple_aliases() {
+    fn physical_owner_capture_rejects_holes_and_unaligned_pages() {
         let (pages, va) = pages_and_reservation(1);
-        let alias = owned_test_reservation();
         assert!(
             capture_physical_page(va as usize).is_none(),
             "placeholder is a hole"
         );
         assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
-        let owner = owned_test_capture(va);
         assert!(capture_physical_page(va as usize + 1).is_none());
-        assert_eq!(XMemMapPhysicalPages(alias, 1, pages.as_ptr()), alias);
-        assert!(capture_physical_page(va as usize).is_none());
-        assert!(capture_physical_page(alias as usize).is_none());
-        // A new alias after capture sees writes to the original physical owner.
-        owned_test_write(&*owner, 0x5d);
-        // SAFETY: both title views are committed and readable.
-        unsafe {
-            assert_eq!(va.cast::<u8>().read(), 0x5d);
-            assert_eq!(alias.cast::<u8>().read(), 0x5d);
-        }
-        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
         assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
         assert!(capture_physical_page(va as usize).is_none());
         assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     #[test]
-    fn physical_owner_capture_rejects_whole_section_even_at_an_ordinary_alias() {
+    fn physical_mapping_incarnation_rejects_same_owner_remap_aba() {
+        let (a, va) = pages_and_reservation(1);
+        let b = allocate(1);
+        let alias = owned_test_reservation();
+        assert_eq!(XMemMapPhysicalPages(va, 1, a.as_ptr()), va);
+        assert_eq!(XMemMapPhysicalPages(alias, 1, a.as_ptr()), alias);
+        assert!(write_physical(&a, 0, &[0x31]));
+        assert!(write_physical(&b, 0, &[0x72]));
+
+        let inspect = || {
+            let mut out = [PhysicalPageInspection::default(); 2];
+            inspect_physical_pages(&[va as usize, alias as usize], &mut out);
+            out
+        };
+        let [before, alias_before] = inspect();
+        let generation = va_generation_digest(va as usize, PAGE).unwrap();
+        assert_eq!(before.class, PhysicalMappingClass::MultiAlias);
+        assert!(before.identity.is_some());
+        assert_ne!(before.map_incarnation, 0);
+        assert_ne!(alias_before.map_incarnation, 0);
+        assert_ne!(before.map_incarnation, alias_before.map_incarnation);
+
+        assert_eq!(XMemMapPhysicalPages(va, 1, b.as_ptr()), va);
+        let [replacement, _] = inspect();
+        assert!(replacement.identity.is_some());
+        assert_ne!(replacement.identity, before.identity);
+        assert_ne!(replacement.map_incarnation, before.map_incarnation);
+        // SAFETY: `va` now maps B and is committed.
+        assert_eq!(unsafe { va.cast::<u8>().read() }, 0x72);
+
+        assert_eq!(XMemMapPhysicalPages(va, 1, a.as_ptr()), va);
+        let [after, alias_after] = inspect();
+        assert_eq!(after.identity, before.identity);
+        assert_eq!(after.class, before.class);
+        assert_eq!(after.aliases, before.aliases);
+        assert_eq!(va_generation_digest(va as usize, PAGE), Some(generation));
+        assert_ne!(after.map_incarnation, 0);
+        assert_ne!(after.map_incarnation, before.map_incarnation);
+        assert_ne!(after.map_incarnation, replacement.map_incarnation);
+        assert_eq!(alias_after.map_incarnation, alias_before.map_incarnation);
+        // SAFETY: `va` again maps A and is committed.
+        assert_eq!(unsafe { va.cast::<u8>().read() }, 0x31);
+
+        assert_eq!(XMemMapPhysicalPages(va, 1, a.as_ptr()), va);
+        assert_eq!(inspect()[0].map_incarnation, after.map_incarnation);
+        assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
+        assert_eq!(inspect()[0].map_incarnation, 0);
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        assert_eq!(XMemFreePhysicalPages(1, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_owner_publishes_to_current_aliases_after_remap() {
+        let (pages, va) = pages_and_reservation(2);
+        let replacement = allocate(1);
+        let alias = owned_test_reservation();
+        let late_alias = owned_test_reservation();
+        let at = va.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(va, 2, pages.as_ptr()), va);
+        assert_eq!(XMemMapPhysicalPages(alias, 1, pages[1..].as_ptr()), alias);
+        assert!(write_physical(&pages, 0, &[0x29]));
+        assert!(write_physical(&pages, PAGE, &[0x31, 0x32]));
+        assert!(write_physical(&replacement, 0, &[0x47, 0x48]));
+
+        let owner = owned_test_capture(at);
+        assert_eq!(owner.identity(), owned_test_capture(alias).identity());
+        assert_eq!(owner.identity().index, 1);
+        assert_eq!(XMemMapPhysicalPages(at, 1, replacement.as_ptr()), at);
+        assert!(map_alias(late_alias as u64, alias as u64, PAGE as u64));
+
+        let replacement_owner = owned_test_capture(at);
+        assert_ne!(owner.identity(), replacement_owner.identity());
+        let sentinel = PhysicalPageInspection {
+            identity: Some(owner.identity()),
+            class: PhysicalMappingClass::Whole,
+            aliases: usize::MAX,
+            map_incarnation: u64::MAX,
+        };
+        let mut inspected = [sentinel; 5];
+        inspect_physical_pages(
+            &[at as usize, alias as usize, late_alias as usize, at as usize + 1],
+            &mut inspected,
+        );
+        assert_eq!(inspected[0].identity, Some(replacement_owner.identity()));
+        assert_eq!(inspected[0].class, PhysicalMappingClass::Ordinary);
+        assert_eq!(inspected[0].aliases, 1);
+        for view in &inspected[1..3] {
+            assert_eq!(view.identity, Some(owner.identity()));
+            assert_eq!(view.class, PhysicalMappingClass::MultiAlias);
+            assert_eq!(view.aliases, 2);
+        }
+        for view in &inspected[3..] {
+            assert_eq!(view.identity, None);
+            assert_eq!(view.class, PhysicalMappingClass::Other);
+            assert_eq!(view.aliases, 0);
+            assert_eq!(view.map_incarnation, 0);
+        }
+
+        let before = va_generation_digest(alias as usize, 1).unwrap();
+        let replacement_before = va_generation_digest(at as usize, 1).unwrap();
+        let notified = CAPTURED_PAGE_NOTIFICATIONS.with(|count| count.get());
+        assert_eq!(owned_test_read(&*owner), 0x31);
+        owned_test_write(&*owner, 0x5d);
+        assert_eq!(
+            CAPTURED_PAGE_NOTIFICATIONS.with(|count| count.get()),
+            notified + 1
+        );
+        let after = va_generation_digest(alias as usize, 1).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(va_generation_digest(late_alias as usize, 1), Some(after));
+        assert_eq!(
+            va_generation_digest(at as usize, 1),
+            Some(replacement_before)
+        );
+        // SAFETY: all four title views are committed and readable.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts(alias.cast::<u8>(), 2), [0x5d, 0x32]);
+            assert_eq!(
+                std::slice::from_raw_parts(late_alias.cast::<u8>(), 2),
+                [0x5d, 0x32]
+            );
+            assert_eq!(std::slice::from_raw_parts(at.cast::<u8>(), 2), [0x47, 0x48]);
+            assert_eq!(va.cast::<u8>().read(), 0x29);
+        }
+        assert_eq!(
+            XMemMapPhysicalPages(late_alias, 1, std::ptr::null()),
+            late_alias
+        );
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        assert_eq!(XMemMapPhysicalPages(va, 2, std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, replacement.as_ptr()), 1);
+    }
+
+    fn owned_test_whole_reservation() -> (Vec<usize>, *mut c_void) {
         assert!(
             !victory_gpu::port_placed::on(),
             "physical-owner tests require PORT_PLACED off"
@@ -3708,14 +4152,160 @@ mod tests {
             PAGE_READWRITE,
         );
         assert!(!va.is_null());
-        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
+        (pages, va)
+    }
+
+    fn owned_test_remove_whole(va: *mut c_void, pages: &[usize]) {
         let section = slice_of(pages[0]).section;
-        assert!(
-            physical_read()
-                .whole
-                .iter()
-                .any(|(_, _, s)| Arc::ptr_eq(s, &section))
+        {
+            // Test-only removal permits cleanup despite the existing whole-unmap shortcut.
+            let mut physical = physical();
+            physical.whole.retain(|(base, _, _)| *base != va as usize);
+            physical.whole_owners.remove(&(Arc::as_ptr(&section) as usize));
+            for page in pages {
+                physical.bound.remove(page);
+            }
+        }
+        assert_eq!(XMemMapPhysicalPages(va, pages.len(), std::ptr::null()), va);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_io_destination_refuses_existing_whole_before_unbound_page_swap() {
+        let (pages, va) = owned_test_whole_reservation();
+        let alias = owned_test_reservation();
+        let ordinary = allocate(1);
+        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
+        assert_eq!(XMemMapPhysicalPages(alias, 1, pages[2..].as_ptr()), alias);
+        assert!(slice_of(pages[2]).section.whole_mapped.load(Ordering::Acquire));
+        assert!(write_physical(&pages[1..], 0, &[0x21, 0x22, 0x23]));
+        assert!(write_physical(&pages[2..], 0, &[0x31, 0x32, 0x33]));
+        assert_eq!(slice_of(pages[2]).index, 2);
+
+        assert!(PhysicalIoDestination::capture(&pages[2..], 1, 2).is_none());
+        let mixed = [ordinary[0], pages[2]];
+        assert!(PhysicalIoDestination::capture(&mixed, PAGE - 1, 2).is_none());
+        assert_eq!(
+            slice_of(ordinary[0]).section.captured_owners.load(Ordering::Acquire),
+            0
         );
+
+        let slot_one = va.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(slot_one, 1, pages[2..].as_ptr()), slot_one);
+        assert_eq!(
+            slice_of(pages[2]).index,
+            1,
+            "whole mapping swapped the unbound page"
+        );
+        assert!(PhysicalIoDestination::capture(&pages[2..], 1, 2).is_none());
+        let mut window = legacy_page_window(&pages[2..], 1, 2).expect("resolve after the swap");
+        window.bytes()[0] = 0x91;
+        window.finish_written();
+
+        // SAFETY: the whole view and its ordinary alias are live and readable.
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(slot_one.cast::<u8>(), 3),
+                [0x21, 0x91, 0x23]
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(alias.cast::<u8>(), 3),
+                [0x31, 0x32, 0x33]
+            );
+        }
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        owned_test_remove_whole(va, &pages);
+        assert_eq!(XMemFreePhysicalPages(1, ordinary.as_ptr()), 1);
+    }
+
+    #[test]
+    fn whole_remap_does_not_displace_reused_number_in_another_section() {
+        let (whole, va) = owned_test_whole_reservation();
+        {
+            let mut physical = physical();
+            // This test specifically needs the whole fast path. Earlier tests
+            // can leave reservation hints at an address Wine has since reused.
+            // Select this fixture's live reservation without changing the
+            // runtime's first-match policy or other tests' hint order.
+            let active = physical
+                .reservations
+                .iter()
+                .rposition(|&(base, len)| base == va as usize && len == MIN_WHOLE_RESERVATION)
+                .expect("fixture's live reservation");
+            physical.reservations.swap(0, active);
+            let mapped = map_whole(&mut physical, va as usize, &whole[..1]);
+            physical.reservations.swap(0, active);
+            assert!(mapped, "the fixture requires a whole reservation");
+        }
+        let (ordinary, ordinary_va) = pages_and_reservation(1);
+        let reused = whole[1];
+        assert!(write_physical(&whole[1..], 0, &[0x11, 0x12, 0x13]));
+        assert!(write_physical(&whole[2..], 0, &[0x21, 0x22, 0x23]));
+        assert!(write_physical(&ordinary, 0, &[0x31, 0x32, 0x33]));
+
+        {
+            // Use the actual free/reuse operations under one lock so a parallel
+            // test cannot take the number between them.
+            let mut physical = physical();
+            let whole_key = Arc::as_ptr(&physical.pages[&whole[0]].section) as usize;
+            assert_eq!(physical.whole_owners[&whole_key][1], reused);
+            assert!(!physical.bound.contains(&reused));
+            let ordinary_slice = physical.pages[&ordinary[0]].clone();
+            free_page_number(&mut physical, reused);
+            assert_eq!(take_page_number(&mut physical), reused);
+            physical.pages.insert(reused, ordinary_slice);
+            free_page_number(&mut physical, ordinary[0]);
+            assert_eq!(physical.whole_owners[&whole_key][1], reused);
+        }
+        assert_eq!(XMemMapPhysicalPages(ordinary_va, 1, &reused), ordinary_va);
+        let original = slice_of(reused);
+        let io = PhysicalIoDestination::capture(&[reused], 1, 1).expect("ordinary I/O owner");
+
+        let slot_one = va.wrapping_byte_add(PAGE);
+        let slot_two = va.wrapping_byte_add(2 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(slot_one, 1, whole[2..].as_ptr()), slot_one);
+        assert_eq!(slice_of(whole[2]).index, 1);
+        let current = slice_of(reused);
+        assert!(Arc::ptr_eq(&current.section, &original.section));
+        assert_eq!(
+            current.index, 0,
+            "stale whole entry must not displace the ordinary page"
+        );
+
+        let alias = owned_test_reservation();
+        assert_eq!(XMemMapPhysicalPages(alias, 1, &reused), alias);
+        let mut window = io.window().expect("retained ordinary view");
+        window.bytes()[0] = 0x71;
+        window.finish_written(1);
+        assert!(legacy_write_physical_and_notify(&whole[2..], 1, &[0x81]));
+        // SAFETY: all four views are mapped and these spans lie within them.
+        unsafe {
+            for view in [ordinary_va, alias] {
+                assert_eq!(
+                    std::slice::from_raw_parts(view.cast::<u8>(), 3),
+                    [0x31, 0x71, 0x33]
+                );
+            }
+            assert_eq!(
+                std::slice::from_raw_parts(slot_one.cast::<u8>(), 3),
+                [0x11, 0x81, 0x13]
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(slot_two.cast::<u8>(), 3),
+                [0x21, 0x22, 0x23]
+            );
+        }
+
+        for view in [ordinary_va, alias] {
+            assert_eq!(XMemMapPhysicalPages(view, 1, std::ptr::null()), view);
+        }
+        owned_test_remove_whole(va, &whole);
+    }
+
+    #[test]
+    fn physical_owner_capture_rejects_whole_section_even_at_an_ordinary_alias() {
+        let (pages, va) = owned_test_whole_reservation();
+        assert_eq!(XMemMapPhysicalPages(va, 1, pages.as_ptr()), va);
         assert!(capture_physical_page(va as usize).is_none());
         let alias = owned_test_reservation();
         assert_eq!(XMemMapPhysicalPages(alias, 1, pages.as_ptr()), alias);
@@ -3723,20 +4313,48 @@ mod tests {
             capture_physical_page(alias as usize).is_none(),
             "Section is whole elsewhere"
         );
-        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
-        {
-            // Test-only removal permits cleanup despite the existing whole-unmap shortcut.
-            let mut physical = physical();
-            physical.whole.retain(|(base, _, _)| *base != va as usize);
-            physical
-                .whole_owners
-                .remove(&(Arc::as_ptr(&section) as usize));
-            for page in &pages {
-                physical.bound.remove(page);
-            }
+        let mut inspected = [PhysicalPageInspection::default(); 2];
+        inspect_physical_pages(&[va as usize, alias as usize], &mut inspected);
+        let identity = PhysicalPageIdentity {
+            section: slice_of(pages[0]).section.id,
+            index: 0,
+        };
+        assert_ne!(inspected[0].map_incarnation, inspected[1].map_incarnation);
+        for view in inspected {
+            assert_eq!(view.identity, Some(identity));
+            assert_eq!(view.class, PhysicalMappingClass::Whole);
+            assert_eq!(view.aliases, 2);
+            assert_ne!(view.map_incarnation, 0);
         }
-        assert_eq!(XMemMapPhysicalPages(va, pages.len(), std::ptr::null()), va);
-        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        owned_test_remove_whole(va, &pages);
+    }
+
+    #[test]
+    fn physical_owner_defers_initial_whole_promotion_until_last_capture_drops() {
+        let (pages, va) = owned_test_whole_reservation();
+        let alias = owned_test_reservation();
+        let second_page = pages[1..].as_ptr();
+        assert_eq!(XMemMapPhysicalPages(alias, 1, second_page), alias);
+        assert!(write_physical(&pages, PAGE, &[0x62]));
+        let first_owner = owned_test_capture(alias);
+        let last_owner = owned_test_capture(alias);
+        drop(first_owner);
+
+        // Without the pin this whole mapping would reassign page 1 to slice 0.
+        assert_eq!(XMemMapPhysicalPages(va, 1, second_page), va);
+        assert_eq!(slice_of(pages[1]).index, 1);
+        assert_eq!(owned_test_capture(va).identity(), last_owner.identity());
+        // SAFETY: on the ordinary fallback, `va` maps the captured page.
+        assert_eq!(unsafe { va.cast::<u8>().read() }, 0x62);
+        assert_eq!(XMemMapPhysicalPages(va, 1, std::ptr::null()), va);
+        assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
+        drop(last_owner);
+
+        assert_eq!(XMemMapPhysicalPages(va, 1, second_page), va);
+        assert_eq!(slice_of(pages[1]).index, 0);
+        assert!(capture_physical_page(va as usize).is_none());
+        owned_test_remove_whole(va, &pages);
     }
 
     /// Unmapping part of a run leaves the range as several host

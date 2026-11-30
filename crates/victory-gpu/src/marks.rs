@@ -153,6 +153,11 @@ pub(crate) fn words_ptr() -> Option<*const u32> {
     enabled().then(init).flatten().map(|m| m.data as *const u32)
 }
 
+/// Diagnostic observation must not allocate a bitmap that was never used.
+pub(crate) fn existing_words_ptr() -> Option<*const u32> {
+    MARKS.get()?.as_ref().map(|m| m.data as *const u32)
+}
+
 #[inline]
 pub(crate) unsafe fn is_word_bit_set(words: *const u32, page_addr: usize) -> (bool, u32) {
     let (word_idx, bit) = word_and_bit(page_addr);

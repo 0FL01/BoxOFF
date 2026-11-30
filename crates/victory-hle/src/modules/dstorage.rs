@@ -1097,18 +1097,30 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
-    let bc = ((options & BCPACK) >> 1) as u8;
-    let size = request.destination_size as usize;
-    if options & (ZLIB | BCPACK) == 0 {
+    let raw = options & (ZLIB | BCPACK) == 0;
+    let size = if raw {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
-        let size = request.source_size as usize;
-        return into_destination(request, size, &mut scratch.destination, |out| {
+        request.source_size as usize
+    } else {
+        request.destination_size as usize
+    };
+    let physical = if options & PAGE_DESTINATION != 0 {
+        let (pages, offset) = destination_pages(request, size)?;
+        // Try to retain before reading the source. An unsupported or unknown
+        // run keeps the entire request on the legacy late-resolution path.
+        super::xmem::PhysicalIoDestination::capture(pages, offset, size)
+    } else {
+        None
+    };
+    if raw {
+        return into_destination(request, size, physical, &mut scratch.destination, |out| {
             read_into(request, out).map(|()| size)
         })
         .map_err(|hr| fail(hr, "copying"));
     }
+    let bc = ((options & BCPACK) >> 1) as u8;
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let WorkerScratch {
         decompressor,
@@ -1129,7 +1141,7 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
     } else {
         source
     };
-    into_destination(request, size, destination, |out| match tables {
+    into_destination(request, size, physical, destination, |out| match tables {
         Some(tables) => bcpack::decode(bc, source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1265,6 +1277,17 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+fn destination_pages(request: &Request, len: usize) -> Result<(&[usize], usize), HRESULT> {
+    let offset = (request.page_offset & 0xffff) as usize;
+    let end = offset.checked_add(len).ok_or(E_INVALIDARG)?;
+    // SAFETY: the title keeps a page number per 64 KiB of destination valid
+    // until completion. Called only for validated page-destination requests.
+    let pages = unsafe {
+        std::slice::from_raw_parts(request.destination.cast::<usize>(), end.div_ceil(PAGE))
+    };
+    Ok((pages, offset))
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1273,6 +1296,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
+    mut physical: Option<super::xmem::PhysicalIoDestination>,
     scratch_dest: &mut Vec<u8>,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
@@ -1287,18 +1311,24 @@ fn into_destination(
         victory_gpu::title_memory_written(request.destination as usize, len);
         return filled;
     }
-    let offset = (request.page_offset & 0xffff) as usize;
-    // SAFETY: the title passes a page number per 64 KiB of destination,
-    // which holds at least `len` bytes from `offset`.
-    let pages = unsafe {
-        std::slice::from_raw_parts(
-            request.destination.cast::<usize>(),
-            (offset + len).div_ceil(PAGE),
-        )
+    let legacy = if physical.is_none() {
+        Some(destination_pages(request, len)?)
+    } else {
+        None
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(destination) = &physical {
+        if let Some(mut window) = destination.window() {
+            let filled = fill(window.bytes());
+            if let Ok(n) = filled {
+                window.finish_written(n);
+            }
+            return filled.map(drop);
+        }
+    } else if let Some((pages, offset)) = legacy
+        && let Some(mut window) = super::xmem::legacy_page_window(pages, offset, len)
+    {
         let filled = fill(window.bytes()).map(drop);
         window.finish_written();
         return filled;
@@ -1308,17 +1338,22 @@ fn into_destination(
     }
     let data = &mut scratch_dest[..len];
     let n = fill(data)?;
-    if super::xmem::write_physical_and_notify(pages, offset, &data[..n]) {
+    let data = &data[..n];
+    let mut write = || {
+        if let Some(destination) = &mut physical {
+            destination.write(data)
+        } else {
+            let (pages, offset) = legacy.expect("legacy physical destination");
+            super::xmem::legacy_write_physical_and_notify(pages, offset, data)
+        }
+    };
+    if write() {
         return Ok(());
     }
-    // Every page known and still not written: the host refused a view of
-    // them (address space or commit short for a moment while a load maps
-    // many at once). Tried again a few times, waiting longer each time,
-    // before the request fails; unknown pages fail at once.
-    if super::xmem::unknown_pages(pages) == 0
-        && let Some(tries) = with_retries(HOST_RETRIES, std::thread::sleep, || {
-            super::xmem::write_physical_and_notify(pages, offset, &data[..n])
-        })
+    // Retained retries keep their original slices; legacy retries keep their
+    // original lookup and unknown-page behavior.
+    if legacy.is_none_or(|(pages, _)| super::xmem::legacy_physical_pages_known(pages))
+        && let Some(tries) = with_retries(HOST_RETRIES, std::thread::sleep, write)
     {
         let retried = HOST_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
         if retried.is_power_of_two() {

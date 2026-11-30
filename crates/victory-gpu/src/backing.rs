@@ -6,6 +6,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(test)]
+pub(crate) mod eager;
+#[cfg(test)]
+pub(crate) mod transport;
+
 /// The physical page size understood by the sparse backing contract.
 pub const PHYSICAL_PAGE_BYTES: usize = 64 << 10;
 
@@ -59,6 +64,42 @@ pub unsafe trait PhysicalPageBacking: Send + Sync {
 pub type PhysicalPageCapture = fn(usize) -> Option<Arc<dyn PhysicalPageBacking + Send + Sync>>;
 
 static CAPTURE: OnceLock<PhysicalPageCapture> = OnceLock::new();
+
+/// Mapping classification for the placement census, not an admission result.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PhysicalMappingClass {
+    #[default]
+    Other,
+    Ordinary,
+    MultiAlias,
+    Whole,
+    Placed,
+}
+
+/// One observation of the guest mapping index, without retaining the allocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhysicalPageInspection {
+    pub identity: Option<PhysicalPageIdentity>,
+    pub class: PhysicalMappingClass,
+    pub aliases: usize,
+    /// Incarnation of the indexed guest view. Zero means untracked.
+    pub map_incarnation: u64,
+}
+
+type Inspect = fn(&[usize], &mut [PhysicalPageInspection]);
+static INSPECT: OnceLock<Inspect> = OnceLock::new();
+
+pub fn set_physical_page_inspector(provider: Inspect) {
+    let _ = INSPECT.set(provider);
+}
+
+pub(crate) fn inspect_physical_pages(addresses: &[usize]) -> Vec<PhysicalPageInspection> {
+    let mut pages = vec![PhysicalPageInspection::default(); addresses.len()];
+    if let Some(inspect) = INSPECT.get() {
+        inspect(addresses, &mut pages);
+    }
+    pages
+}
 
 /// Registers the runtime provider. Registration performs no captures or I/O.
 pub fn set_physical_page_capture(provider: PhysicalPageCapture) {
