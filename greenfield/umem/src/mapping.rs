@@ -423,7 +423,7 @@ impl Memory {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
         // Chunks made outside the lock for this view: (pool chunk index, objects, kind got).
-        let mut made: Vec<(usize, crate::RawChunk, Kind)> = Vec::new();
+        let mut made: Vec<(usize, crate::RawChunk<'_>, Kind)> = Vec::new();
         let result = loop {
             let st = self.lock_state();
             let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
@@ -438,6 +438,7 @@ impl Memory {
                 .filter(|&i| st.pools[&pool.0].backing[i].is_none() && !made.iter().any(|m| m.0 == i))
                 .collect();
             if !missing.is_empty() {
+                self.reap(&mut st); // no new backing is needed to reclaim completed retirement
                 drop(held);
                 drop(st);
                 match unsafe { self.make_pool_chunks(&missing, kind, cs) } {
@@ -482,15 +483,16 @@ impl Memory {
 
     /// Makes the pool chunks `missing` (indices) of `size` bytes in `kind`, without the state lock:
     /// a VRAM pool spills to GTT write-combined when VRAM is full. On failure the ones made are freed.
-    unsafe fn make_pool_chunks(&self, missing: &[usize], kind: Kind, size: u64) -> Result<Vec<(usize, crate::RawChunk, Kind)>> {
+    unsafe fn make_pool_chunks(&self, missing: &[usize], kind: Kind, size: u64) -> Result<Vec<(usize, crate::RawChunk<'_>, Kind)>> {
         let mut made = Vec::with_capacity(missing.len());
         for &idx in missing {
-            // `can_grow` reads `held`, which counts a chunk once it is entered, so the chunks this call
-            // made already count here. (Callers allocating at the same time can still pass
-            // `vram_limit` by the chunks in flight, one view's worth each; the driver's heap budget,
-            // the other test, counts the memory at once.)
-            let pending = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind)| m.2 == kind).count() as u64 * size;
-            let got = if self.can_grow(kind, size + pending) {
+            // Real budget samples already include earlier raw allocations. Only the no-extension
+            // heap-size fallback needs the old within-batch pending term (its sampled usage is 0).
+            let pending = if self.has_budget { 0 } else {
+                made.iter().filter(|m: &&(usize, crate::RawChunk<'_>, Kind)| m.2 == kind).count() as u64 * size
+            };
+            let got = if self.has_budget || size.checked_add(pending).is_some_and(|n| self.driver_allows_growth(kind, n)) {
+                // make_chunk reserves against ALL callers' reserved/raw/active/retiring chunks.
                 self.make_chunk(kind, size).map(|r| (r, kind))
             } else {
                 Err(Error::OutOfMemory(kind))

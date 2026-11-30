@@ -1,6 +1,6 @@
 # Goal: native memory residency on Phoenix
 
-Status: **active**. Last updated: 2026-11-30.
+Status: **active**. Last updated: 2026-12-01.
 Authority: the user request reproduced below; root AGENTS.md; [memory problem](../memory-residency.md).
 This is the execution contract for memory R&D, not a claim that migration or 30 FPS is already qualified.
 
@@ -13,10 +13,14 @@ Make native Vulkan memory ownership, lifetime, transport and placement correct a
 - R1 — Reconcile the CPU-only archive with current main, qualify an actual Phoenix native baseline.
   - Source: RECON and initial qualification instructions below.
   - Acceptance/evidence: source/binary/config provenance, actual Vulkan device/capabilities, game picture/progression and reproducible telemetry.
-  - Status: in_progress. HEAD is exactly research base `27e21deaadb024d2c6acad54c67f806f22f4b60e`; dirty input/launcher work is additional source, not committed baseline.
+  - Status: verified. Starting HEAD/origin exactly research base `27e21deaadb024d2c6acad54c67f806f22f4b60e`;
+    preserved dirty input/launcher source additionally identified. Archive integrity/apply checks,
+    actual native capabilities, room progression/pictures and warm quiet A1 retained below.
 - R2 — Implement evidence-backed fundamental memory fixes; inspect reservation/raw-retirement and transport first.
   - Acceptance/evidence: relevant crate tests, hardware byte/lifetime checks and independent review; no new placement/migration claim without nonzero representative admission and complete consumer closure.
-  - Status: in_progress. Sparse external/alias repair passed independent review, hardware component gates and production room run; reservation/raw-retirement remains next.
+  - Status: in_progress. Sparse repair pushed; reservation/raw-retirement implemented/reviewed,
+    actual concurrent-allocation discriminator and production room check passed. Comparison/commit
+    and broader transport/owner/coherence closure remain open; component results are not full closure.
 - R3 — Measure real gameplay correctness and performance against the initial native control, including streaming, tails and pressure; build, commit and push each qualified improvement to main.
   - Acceptance/evidence: production binary hashes, actual game checks, frame distributions, RAM/VRAM/GTT/PSS/swap/PSI, coverage and qualified comparison; commit/remote IDs.
   - Status: in_progress. First original and sparse-candidate game/picture traces retained; they are diagnostic observations, not an ABBA speedup result.
@@ -76,12 +80,16 @@ Further waves deepen measured leads and independently review implementations, co
 
 ## Current checkpoint
 
-Closes R1 and selects the first R2 implementation.
+Closes the bounded lifecycle iteration of R2/R3, then reprofiles the new baseline.
 
-1. Preserve source/binaries and verify archive provenance (done).
-2. Diagnostic current-binary run using `tools/play.sh`, bounded duration, standard private mixer route; establish actual scene/input/render behavior, capture separately from quiet measurements.
-3. Hardware sparse fixtures and actual memory types/bytes/validation (passed). The LINEAR external-image gate remains open; no full transport qualification claim.
-4. Promote the bounded sparse correctness repair separately, then integrate reviewed reservation/raw-retirement candidate; reproduce concurrent admission on real umem before/after. Do not bundle the separately reproduced device-idle/sender race into either change.
+1. Finish immutable sparse-A/lifecycle-B quiet comparison (A1,B1r,B2,A2); retain fresh-frame exclusions
+   and limits rather than inventing a speedup. Capture/byte/lifetime gates already passed separately.
+2. Commit/push reviewed lifecycle fix with evidence. Preserve original WIP and independent telemetry
+   port. Promote qualified production artifacts with source/binary provenance, not commit.txt alone.
+3. Integrate independently qualified idle fix as its own correctness checkpoint, not a full reader
+   semaphore shutdown claim. Per-type arena observation and native gpuprof/RGP discriminate next policy.
+4. Keep LINEAR buffer/image ownership, generation/subrange reuse and asynchronous I/O closure explicit;
+   the new external-native image component does not establish the present live alias protocol.
 
 Replan on validation/byte/lifetime failure, device loss, lost progression, mixer failure, or unsafe pressure. Stop own run and preserve evidence, never replace missing counters with zero. Current spare memory and pre-existing swap are host state, not attributed to Boxon without deltas.
 
@@ -89,8 +97,35 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 
 - Confirmed: source/archive identity above, native run `20261130-233715` reached the rendered room, standard mixer cleanup passed. Diagnostic world90..180: 55.5 ms mean, p99 95.2 ms (not a warm/quiet control). See [transport learning](../learnings/native-memory-transport.md) for full interpretation.
 - Did not work: default perf map timeout yielded unusable symbol attribution; archive sampler median277.7 ms/collection is too invasive for an assumed-cheap1Hz observer. One-second wrapper attempt discarded and its orphaned native prefix stopped. No memory FPS gain claimed.
-- Run next: record the sparse checkpoint commit/push, integrate the independently reviewed lifecycle implementation, run the concurrent real-allocation discriminator, relevant CPU/GPU tests and a fresh production game measurement. Device-idle race fix and DMA-BUF CPU-ownership probe run as separate narrow workstreams, at most three active agents.
+- Run next: current checkpoint above; exact completed/pending labels below. The controller is
+  `python3 -I -B E/quiet-run.py LABEL IMMUTABLE_BIN`, default300s, native LOCK/MEASURE/AUTOPRESS1,
+  SKIP_HOLD0; output `E/quiet/LABEL`. Do not launch a competing game/build/capture during its locks.
 - Check results: `E/original`, `E/reports`, native run logs/latency/telemetry; scene-keyed pictures remain outside Git.
+
+## Current state
+
+- Pushed main: `823650f` (portable telemetry); native runtime checkpoint `7d34f96` (sparse repair).
+  Qualified immutable A binary: `E/bin-sparse`; committed tools have16 passing fixtures/review.
+- Uncommitted candidate: that checkpoint plus reviewed whole-chunk lifecycle/RAII and nonblocking summary;
+  production B binary `E/bin-lifecycle`, hashes/source manifest alongside it. CPU22/22, GPU13/13,
+  sparse14/1 ignored, vkback144/3 ignored, policy6/6; old broad-suite alignment/idle diagnostics remain explicit.
+- Actual cap discriminator: original512MiB versus fixed64MiB VRAM-kind for a64MiB cap,8/8 rounds each;
+  fixed remainder448MiB follows existing WC-GTT fallback. Room picture run `20261201-000759` passed.
+- Quiet A1: `E/quiet/A1-sparse`,300s, zero fresh work in world90..180;51.3ms mean, p95/99=74.6/88.4ms.
+  It is a native control observation, not a residency speedup or calibrated whole-frame memory attribution.
+- First B1 discarded: controller failure because this Python omits the os/signal pidfd APIs; orphan
+  stopped with exact native prefix. Named libc pidfd APIs are now preflighted before launch, with
+  prefix-specific exceptional cleanup. B1r completed:52.3ms, p95/99=76.7/91.3ms;1 fresh81ms frame
+  excluded (2 pipelines, no PE/native translation), so not a fully warm arm. B2/A2 completed53.6/51.4ms;
+  extra B3/A3 repeat51.5/52.5ms, all four with zero fresh frames. Mean/p95 direction did not repeat;
+  B p99 remained90.3–96.1ms versus A84.1–89.1ms: unresolved tail signal, no neutrality/gain claim.
+- Guard stops only the owned PID on8s below2GiB MemAvailable or above95% stock GTT use. PSS sampled
+  after world190, outside rated90..180. No capture/trace/build in quiet windows. Max3 active subagents.
+- Ready separately: idle/sender candidate VVL3/3 clean repeats; minimized per-type arena census146/3
+  CPU+6policy; synchronous-I/O final invalidation candidate (host test not yet run).
+- Next: commit lifecycle as hard-cap correctness, not a performance optimization; promote/reprofile.
+  Then native owner inventory, one-frame gpuprof, per-type arena census and
+  coarse RGP/SPM with headroom/stop guard before choosing a new VRAM/GTT policy. No full goal closure.
 
 ## Decisions and checkpoint history
 
@@ -100,6 +135,24 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 - 2026-11-30: sparse candidate production build passed; umem GPU12/12, sparse14 passed/1 ignored (pre-existing idle warning), vkback144 passed/3 ignored, policy6/6. Final standalone sparse minimal/full-core runs both passed32 total full-range byte assertions with zero validation/sync-validation warnings/errors. Image capability-only run passed with3 explicitly expected unsupported-DMA_BUF query diagnostics, not image transport execution. Independent sparse review found no blocker.
 - 2026-11-30: sparse candidate run `20261130-234615` completed300s/exit124 with verified room image and successful mixer cleanup. World90..180 diagnostic:49.3 ms mean, p50/95/99=49.2/70.0/81.8 ms, max107.8;1 fresh-pipeline frame excluded by reader. This is **not** a demonstrated gain over55.5 ms original: cache warmth, instrumentation and input differ; ABBA remains pending. Native `.so` SHA-256 `e9f6cae81a2d124d795a12378db8aaade9b3d4528a4480798bff643ff085726f` in `E/bin-sparse`.
 - 2026-11-30: staged asset policy passed7 owned files. Full working-tree policy separately fails only on6 original untracked `.env.boxon-*` local profiles; preserved, not staged or silently deleted/ignored. Original input/launcher WIP remains outside this commit.
+- 2026-11-30: first bounded repair committed and pushed to main as `7d34f96` (sparse external/alias contract). This is the next source checkpoint, **not** full memory-goal closure. Immutable binary `E/bin-sparse` is the A arm; its build predates the commit ID but contains the qualified runtime diff plus preserved input WIP.
+- 2026-12-01: real concurrent-admission probe (`E/admission-probe.rs`, valid title VA, `VKB_STRICT=1`, no stderr) reproduced8/8 rounds:64MiB VRAM-kind application cap admits512MiB active allocations. This confirms the archive's race class in actual umem/Vulkan, not just its CPU model. It does not mean512MiB physical-residency attribution or8× total game-memory savings.
+- 2026-12-01: independently reviewed lifecycle candidate integrated locally, uncommitted. Existing-phase accounting now charges reservation→raw→active→retiring→completed API destruction; immutable cleanup ownership and both timeline guards preserved. Renderer summary uses nonblocking ledger snapshots, unavailable while allocation/free owns the ledger. Actual GPU before/after, production build and ABBA are pending; quiet A1 runs the unchanged sparse binary.
+- 2026-12-01: actual exported AMDGPU DMA-BUF VMA probe on system Mesa26.2.6 and isolated stock26.3.1 rejected all24 UFFD MISSING/WP registrations with EINVAL despite successful API negotiation (features0x1ffff). VMAs are PFNMAP|IO. All24 CPU DMA_BUF START/END READ/WRITE/RW operations passed sampled alias-byte checks; no GPU content submissions. No aggregate READ-triggered VRAM→GTT movement observed; kernel demotion guard depends on display GTT/gpu_vm_support. See `E/reports/amdgpu.md`. Stock UFFD cannot simply demand-page existing native BO mappings; do not turn RAM/memfd success into that claim.
+- 2026-12-01: revised external-image hypothesis: UNDEFINED creation then acquisition of the actual
+  external GENERAL layout preserves native payload without a prior VkImage. Dedicated DMA_BUF import
+  is not inherently new physical backing; OPAQUE_FD exporter restrictions are not universal. Synthetic
+  CPU-native DRM-linear fixture on Navi22 passed12 cases/72 assertions with zero validation diagnostics;
+  allocation/import shared payload ID and FD identity. Import raised RADV counters without another1MiB
+  kernel-residency increment: imported-handle accounting is not unique physical residency. Live buffer
+  aliases remain a distinct blocker: release/acquire poisons other resource interpretations; unmodified
+  is not a preservation exception. No production replacement or live alias/migration qualification.
+  See `E/reports/linear-initialization-challenge.md`, `E/linear-contract-probe/`.
+- 2026-12-01: telemetry port committed/pushed `823650f`,16 fixture tests and independent review.
+  Lifecycle6-arm game comparison completed; full table/pressure/caveats in
+  [allocation lifetime](../learnings/native-allocation-lifetime.md). Repeated mean/p95 direction
+  reverses; p99 signal unresolved. Retain for reproduced cap correctness, not performance neutrality.
+  Lower RSS/PSS not savings (different swap); all-kind allocation convoy remains a streaming exposure.
 
 ## Completion
 

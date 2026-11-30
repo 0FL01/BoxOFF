@@ -2,6 +2,36 @@ mod common;
 use common::*;
 use umem::*;
 
+/// Actual callers must use the reservation ledger, not just pass its CPU model tests. On Phoenix
+/// the old outside-state pool path admitted eight 64 MiB VRAM-kind BOs against a 64 MiB cap in
+/// eight consecutive runs. This checks application allocation class/charge, not physical residency.
+#[test]
+fn concurrent_pool_allocations_share_the_raw_cap() {
+    const N: usize = 8;
+    const CHUNK: u64 = 64 * MIB;
+    let h = harness(Config { vram_limit: Some(CHUNK), vram_headroom: 256 * MIB, ..small_cfg() });
+    let pool = h.mem.create_pool(Kind::Vram, N as u64 * CHUNK, CHUNK).unwrap();
+    let at = reserve(Some(1usize << (TITLE_ADDRESS_BITS - 3)), N as u64 * CHUNK).unwrap();
+    let start = std::sync::Barrier::new(N);
+    std::thread::scope(|scope| {
+        for i in 0..N {
+            let (mem, start) = (&h.mem, &start);
+            scope.spawn(move || {
+                start.wait();
+                mem.pool_view(pool, i as u64 * CHUNK, 64 * KIB, at + i * CHUNK as usize).unwrap();
+            });
+        }
+    });
+    let vram = (0..N).filter(|&i| h.mem.pool_chunk_kind(pool, i as u64 * CHUNK) == Some(Kind::Vram)).count();
+    assert!(vram <= 1, "{vram} concurrent VRAM chunks exceeded the one-chunk cap");
+    let s = h.mem.chunk_accounting(Kind::Vram);
+    assert_eq!(s.active_bytes, vram as u64 * CHUNK);
+    assert!(s.charged_bytes <= CHUNK);
+    h.mem.destroy_pool(pool).unwrap();
+    assert!(h.mem.wait_binds(5_000_000_000));
+    unsafe { assert_eq!(libc::munmap(at as *mut _, N * CHUNK as usize), 0) };
+}
+
 const KINDS: [Kind; 3] = Kind::ALL;
 
 #[test]
@@ -220,6 +250,8 @@ fn vram_full_spills_to_gtt_write_combined() {
     // freeing VRAM makes it available again
     h.mem.decommit(&blocks[0]).unwrap();
     h.mem.decommit(&blocks[1]).unwrap();
+    // The cap returns credit after actual destruction, not merely active bookkeeping removal.
+    assert!(h.mem.wait_binds(5_000_000_000));
     let again = h.mem.commit(Kind::Vram, w + 100 * MIB as usize, 4 * MIB).unwrap();
     assert_eq!(again.kind, Kind::Vram);
     println!("  budget: {:?}", h.mem.budget(Kind::Vram));
@@ -321,6 +353,7 @@ fn pool_backed_on_demand_with_spill() {
     h.mem.pool_release(pool, 0, 4 * MIB).unwrap();
     assert!(!readable(v1) && !readable(v2));
     assert_eq!(h.mem.pool_chunk_kind(pool, 0), None);
+    assert!(h.mem.wait_binds(5_000_000_000));
     h.mem.pool_view(pool, 0, 64 * KIB, v2).unwrap();
     assert_eq!(h.mem.pool_chunk_kind(pool, 0), Some(Kind::Vram));
     h.mem.destroy_pool(pool).unwrap();

@@ -7,6 +7,8 @@
 
 mod freelist;
 mod external;
+mod lifecycle;
+pub use lifecycle::ChunkAccounting;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
@@ -115,7 +117,7 @@ pub struct Config {
     pub max_bo: u64,
     /// Keep this much of the VRAM heap budget free (spill before the driver says no).
     pub vram_headroom: u64,
-    /// Artificial cap on VRAM bytes this library holds (tests, or a hard budget).
+    /// Cap on reserved/raw/active/retiring VRAM chunk bytes, until vkFreeMemory returns.
     pub vram_limit: Option<u64>,
     /// Index into the physical device list; default: first discrete GPU.
     pub device_index: Option<usize>,
@@ -195,7 +197,7 @@ pub struct Budget {
     /// VK_EXT_memory_budget: what the process may use, and uses now (all of it, not only ours).
     pub heap_budget: u64,
     pub heap_usage: u64,
-    /// Bytes of buffer objects this library holds for the kind.
+    /// Active booked chunk bytes; excludes raw and retiring chunks (see `chunk_accounting`).
     pub held: u64,
     /// Bytes handed out to commits.
     pub used: u64,
@@ -216,6 +218,7 @@ pub struct Stats {
     pub stale_changed_viewed: u64,
     pub stale_strays: u64,
     pub chunks_created: u64,
+    /// Chunks removed from active bookkeeping, not completed vkFreeMemory calls.
     pub chunks_freed: u64,
     /// Mappings entered into the lookup, and the `run`s of earlier mappings rewritten for them
     /// (`set_runs_before`): what the lock-free `span_of` costs the writers.
@@ -233,14 +236,31 @@ pub struct Stats {
 }
 
 /// A chunk's Vulkan objects before they are booked (`Memory::make_chunk`, `Memory::enter_chunk`).
-pub(crate) struct RawChunk {
+pub(crate) struct RawChunk<'a> {
+    owner: &'a Memory,
+    /// Present during setup only; released before the caller can book under state.
+    admission: Option<std::sync::MutexGuard<'a, lifecycle::Ledger>>,
+    charge: Option<lifecycle::Charge>,
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
     fd: i32,
     device_address: u64,
 }
 
+impl Drop for RawChunk<'_> {
+    fn drop(&mut self) {
+        let Some(charge) = self.charge.take() else { return };
+        let mut admission = self.admission.take().unwrap_or_else(|| self.owner.lock_lifecycle());
+        admission.release_after(charge, || unsafe {
+            if self.fd >= 0 { libc::close(self.fd); }
+            if self.buffer != vk::Buffer::null() { self.owner.device.destroy_buffer(self.buffer, None); }
+            if self.memory != vk::DeviceMemory::null() { self.owner.device.free_memory(self.memory, None); }
+        });
+    }
+}
+
 struct Chunk {
+    charge: lifecycle::Charge,
     kind: Kind,
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
@@ -381,6 +401,9 @@ pub struct Memory {
     max_bo: u64,
     lookup: Lookup,
     state: Mutex<State>,
+    /// Lock order: state -> lifecycle only. Serialized driver query + allocation/destruction;
+    /// pool allocations release it BEFORE retaking state to book. No GPU waits under this lock.
+    lifecycle: Mutex<lifecycle::Ledger>,
     /// A claim was dropped (`mapping`).
     idle: Condvar,
     /// Per kind: bytes of device memory held, and of it given out. Changed only under `state`;
@@ -623,7 +646,7 @@ impl Memory {
             Ok(Memory {
                 cfg, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
-                held: Default::default(), used: Default::default(),
+                held: Default::default(), used: Default::default(), lifecycle: Default::default(),
             })
         }
     }
@@ -700,6 +723,26 @@ impl Memory {
         b
     }
 
+    /// Consistent application chunk accounting, separate from held/used and driver residency.
+    /// May wait for an in-flight allocation/free; intended for summary diagnostics, not hot lookups.
+    pub fn chunk_accounting(&self, kind: Kind) -> ChunkAccounting {
+        self.lock_lifecycle().snapshot(kind.index())
+    }
+
+    /// Periodic renderer diagnostics must not wait behind Vulkan allocation/destruction.
+    /// None means the ledger is busy, not zero allocated bytes or a stale cached sample.
+    pub fn try_chunk_accounting(&self, kind: Kind) -> Option<ChunkAccounting> {
+        match self.lifecycle.try_lock() {
+            Ok(ledger) => Some(ledger.snapshot(kind.index())),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("umem lifecycle ledger poisoned"),
+        }
+    }
+
+    fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, lifecycle::Ledger> {
+        crate::lockwait::lock(&self.lifecycle).unwrap()
+    }
+
     fn heap_budget(&self, kind: Kind) -> Budget {
         unsafe {
             let h = self.heaps[kind.index()] as usize;
@@ -715,14 +758,14 @@ impl Memory {
         }
     }
 
-    /// Would one more buffer object of `size` fit the policy for `kind`?
-    fn can_grow(&self, kind: Kind, size: u64) -> bool {
+    /// Advisory driver gate; actual allocation holds lifecycle from query through setup. Existing raw chunks
+    /// already affect driver usage: test only the new request, not held or pending a second time.
+    /// Without budget sampling, pool callers also keep the old per-batch heap-size check.
+    fn driver_allows_growth(&self, kind: Kind, size: u64) -> bool {
         if kind != Kind::Vram { return true; }
-        if let Some(l) = self.cfg.vram_limit {
-            if self.held[0].load(Relaxed) + size > l { return false; }
-        }
         let b = self.heap_budget(kind);
-        b.heap_budget.saturating_sub(b.heap_usage) >= size + self.cfg.vram_headroom
+        size.checked_add(self.cfg.vram_headroom)
+            .is_some_and(|need| b.heap_budget.saturating_sub(b.heap_usage) >= need)
     }
 
     unsafe fn new_chunk(&self, st: &mut State, kind: Kind, size: u64, dedicated: bool) -> Result<u32> {
@@ -730,12 +773,22 @@ impl Memory {
         Ok(self.enter_chunk(st, kind, size, dedicated, raw))
     }
 
-    /// A chunk's Vulkan objects (memory, buffer, device address, dma-buf fd), made without the state lock:
+    /// A chunk's Vulkan objects (memory, buffer, device address, dma-buf fd). Pool callers make these
+    /// without the state lock; the ordinary commit path retains its existing state-lock scope.
     /// vkAllocateMemory with the export takes ~0.7 ms (stream4 m1-old: `vk new_chunk` 1,177 ms for 1,614 calls
     /// in 5 s of the streaming phase, all inside `held pool_view`). [`Self::enter_chunk`] books it.
-    pub(crate) unsafe fn make_chunk(&self, kind: Kind, size: u64) -> Result<RawChunk> {
+    pub(crate) unsafe fn make_chunk(&self, kind: Kind, size: u64) -> Result<RawChunk<'_>> {
         let _t = crate::span!("vk new_chunk");
         let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
+        let mut admission = self.lock_lifecycle();
+        let limit = if kind == Kind::Vram { self.cfg.vram_limit } else { None };
+        let charge = admission.reserve(kind.index(), size, limit).ok_or(Error::OutOfMemory(kind))?;
+        // One owner handles allocation failure, partial setup, unwind, and later duplicate discard.
+        // It destroys any created objects before returning charge, while admission stays serialized.
+        let mut raw = RawChunk { owner: self, admission: Some(admission), charge: Some(charge),
+            memory: vk::DeviceMemory::null(), buffer: vk::Buffer::null(), fd: -1, device_address: 0 };
+        if !self.driver_allows_growth(kind, size) { return Err(Error::OutOfMemory(kind)); }
+        // Preserve policy-refusal/OOM precedence (and WC-GTT fallback) on missing-type devices.
         let ty = self.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
         use vk::BufferUsageFlags as U;
         let usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
@@ -746,43 +799,40 @@ impl Memory {
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut exp = vk::ExportMemoryAllocateInfo::default()
             .handle_types(external::HANDLE);
-        let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
+        raw.memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
             .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None)
             .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
                 { Error::OutOfMemory(kind) } else { e.into() })?;
-        let buffer = match self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
-            .usage(usage).push_next(&mut ext), None) {
-            Ok(b) => b,
-            Err(e) => { self.device.free_memory(memory, None); return Err(e.into()); }
-        };
-        let req = self.device.get_buffer_memory_requirements(buffer);
-        let fail = |e: Error| { self.device.destroy_buffer(buffer, None); self.device.free_memory(memory, None); e };
-        if req.memory_type_bits & (1 << ty) == 0 { return Err(fail(Error::NoMemoryType(kind))); }
-        if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) { return Err(fail(e.into())); }
-        let da = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
-        let fd = match self.fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory)
-            .handle_type(external::HANDLE)) {
-            Ok(fd) => fd,
-            Err(e) => return Err(fail(e.into())),
-        };
-        Ok(RawChunk { memory, buffer, fd, device_address: da })
+        raw.admission.as_mut().unwrap().allocated(raw.charge.as_mut().unwrap());
+        raw.buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
+            .usage(usage).push_next(&mut ext), None)?;
+        let req = self.device.get_buffer_memory_requirements(raw.buffer);
+        if req.memory_type_bits & (1 << ty) == 0 { return Err(Error::NoMemoryType(kind)); }
+        self.device.bind_buffer_memory(raw.buffer, raw.memory, 0)?;
+        raw.device_address = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw.buffer));
+        raw.fd = self.fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(raw.memory)
+            .handle_type(external::HANDLE))?;
+        // In particular, never keep admission locked until enter_chunk (pool booking takes state).
+        drop(raw.admission.take());
+        Ok(raw)
     }
 
     /// Frees a chunk made by [`Self::make_chunk`] that was never booked (no mapping, bind or GPU use named it).
-    pub(crate) unsafe fn free_raw_chunk(&self, raw: RawChunk) {
-        libc::close(raw.fd);
-        self.device.destroy_buffer(raw.buffer, None);
-        self.device.free_memory(raw.memory, None);
+    pub(crate) unsafe fn free_raw_chunk(&self, raw: RawChunk<'_>) {
+        drop(raw);
     }
 
     /// Books a chunk made by [`Self::make_chunk`] (under the state lock).
-    pub(crate) fn enter_chunk(&self, st: &mut State, kind: Kind, size: u64, dedicated: bool, raw: RawChunk) -> u32 {
-        let RawChunk { memory, buffer, fd, device_address: da } = raw;
+    pub(crate) fn enter_chunk(&self, st: &mut State, kind: Kind, size: u64, dedicated: bool, mut raw: RawChunk<'_>) -> u32 {
+        assert!(raw.admission.is_none(), "booking must not hold admission before state");
+        let (memory, buffer, fd, da) = (raw.memory, raw.buffer, raw.fd, raw.device_address);
         let id = st.next_chunk;
         st.next_chunk += 1;
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
-        st.chunks.insert(id, Chunk { kind, memory, buffer, fd, size, device_address: da,
+        let mut charge = raw.charge.take().unwrap();
+        self.lock_lifecycle().activate(&mut charge, kind.index(), size);
+        st.chunks.insert(id, Chunk { charge, kind, memory, buffer, fd, size, device_address: da,
             free: FreeList::new(size), dedicated });
         st.by_kind[kind.index()].push(id);
         self.held[kind.index()].fetch_add(size, Relaxed);
@@ -792,9 +842,11 @@ impl Memory {
 
     unsafe fn destroy_chunk(&self, st: &mut State, id: u32) {
         self.unbind_stale(st, id, 0, u64::MAX);
-        if let Some(c) = st.chunks.remove(&id) {
+        if let Some(mut c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
-            self.bury(st, c.fd, c.buffer, c.memory);
+            // Drop this short ledger guard before bury: prepare inside bury may reap older chunks.
+            self.lock_lifecycle().retire(&mut c.charge);
+            self.bury(st, c.fd, c.buffer, c.memory, c.charge);
             st.by_kind[c.kind.index()].retain(|&x| x != id);
             self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             st.stats.chunks_freed += 1;
@@ -880,12 +932,12 @@ impl Memory {
                 if let Some(off) = c.free.alloc(len, align) { return Ok((id, off)); }
             }
             let size = chunk_size;
-            if !self.can_grow(kind, size) { return Err(Error::OutOfMemory(kind)); }
+            self.reap(st); // completed retirement can return credit without a new allocation/bind
             let id = self.new_chunk(st, kind, size, false)?;
             let off = st.chunks.get_mut(&id).unwrap().free.alloc(len, align).unwrap();
             Ok((id, off))
         } else {
-            if !self.can_grow(kind, len) { return Err(Error::OutOfMemory(kind)); }
+            self.reap(st);
             let id = self.new_chunk(st, kind, len, true)?;
             st.chunks.get_mut(&id).unwrap().free.alloc(len, PAGE).unwrap();
             Ok((id, 0))

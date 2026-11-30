@@ -105,6 +105,34 @@ tool timeout and left Wine alive after mixer cleanup. The exact native prefix's 
 stopped immediately on discovery; this attempt is discarded, not counted as a game regression.
 Long-running background commands need a real execution timeout, not a short foreground-return timeout.
 
+## External-native image discriminator — 2026-12-01
+
+The broad claim that every late external image needs a preservation snapshot is too strong.
+Khronos [issue2652 clarification](https://github.com/KhronosGroup/Vulkan-Docs/issues/2652#issuecomment-3757693540)
+and modern wlroots show the legal native-producer route: create with UNDEFINED, then acquire the
+**actual external GENERAL layout**, rather than transitioning away from UNDEFINED and assuming
+preservation. Self-import of DMA_BUF is allowed. An image-dedicated imported memory object need not
+mean newly allocated physical backing; OPAQUE_FD's dedicated-exporter restrictions are not universal.
+
+`E/linear-contract-probe` exercised12 tuples (3 formats, offsets0/64KiB, cached GTT/type5 and visible
+VRAM/type3):36 submissions,72 exact assertions, zero unsupported tuples or validation diagnostics.
+CPU initialized a1MiB payload **before image creation**, using DMA_BUF START/END. An explicit
+DRM-linear image-dedicated import acquired from FOREIGN with GENERAL→GENERAL; image readback,
+CPU updates, partial GPU image writes, full-BO padding/neighbor checks and genuine unmodified-image
+reacquisition passed. Original ordinary buffer remained **bound but unused by Vulkan**.
+
+ALLOCATE/IMPORT shared payload ID and FD identity; no additional payload-sized kernel residency
+increment was observed. RADV's allocation counters nevertheless increased, even across both heaps
+for VRAM imports. Neither imported-handle count nor that driver counter is unique physical usage.
+
+This does **not** repair current live buffer/image aliases. Release/acquire makes other overlapping
+resource interpretations poison; acquiring the old buffer again does not establish simultaneous
+image validity. `acquire_unmodified` is an assertion/optimization, not an alias-preservation exemption.
+The fixture contains no live sparse alias, GPU buffer producer, generation pin or migration.
+Current source still needs an explicit legal alias/initialization protocol and complete lifetime;
+do not transplant FOREIGN→GENERAL into `make_linear_in_place` as a one-line fix.
+Report: `E/reports/linear-initialization-challenge.md` (spec/source references and reproduction).
+
 ## CPU fault-service capability (not a placement result)
 
 Owned Phoenix fixture `E/uffd-events.c` delivered and resolved real userfaultfd MISSING and WP events
@@ -112,3 +140,18 @@ for anonymous and memfd VMAs at stock `vm.unprivileged_userfaultfd=0`, using USE
 feature mask0x1ffff; all four byte assertions passed. Thread-create/fault/resolve/join costs in this
 single smoke were51–98 microseconds and are **not** fault-only latency, benchmark medians, a production
 Wine service design, or DMA-BUF capability evidence. Actual AMDGPU VMA registration remains untested.
+
+*Update2026-12-01:* the actual DMA-BUF discriminator is now run, not inferred from RAM. On system
+Mesa26.2.6 and isolated stock26.3.1 all24 MISSING/WP registrations of original umem mappings and
+fresh exported-FD aliases failed EINVAL; both have PFNMAP|IO VMAs. API negotiation still returned
+0x1ffff and sysctl stayed0. Existing AMDGPU mappings are therefore not a stock-UFFD materialization
+surface on this host. An alternate CPU VMA/replica, explicit fault service, or kernel work would need
+its own coherence and lifetime proof; none is implemented by the sparse flag fix.
+
+The same owned16MiB-BO fixture passed24 CPU DMA_BUF START/END READ/WRITE/RW operations and sampled
+alias updates. It submitted **no GPU content work**, so these are not producer/consumer visibility
+or external queue-family ownership tests. READ START did not show aggregate VRAM→GTT movement.
+Source follow-up corrected the unconditional-demotion hypothesis: AMDGPU's path depends on display
+GTT support (`gpu_vm_support`), normally off for this Navi22 dGPU. `amd-evicted-vram` is an
+off-preferred-domain gauge, not cumulative migration traffic; preferred VRAM|GTT spill can leave it0.
+Evidence, exact commands and boundaries: `E/reports/amdgpu.md`, `E/dmabuf-probe/README.md`.

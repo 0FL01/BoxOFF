@@ -203,6 +203,19 @@ impl VulkanBackend {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
         }).unwrap_or_default();
+        // Whole umem allocations, not payload or physical residency. Each kind is a consistent
+        // snapshot when available, never a wait behind allocation. Do not add these bytes to the
+        // already-inclusive driver heap-usage samples or read a busy ledger as zero bytes.
+        let chunks = self.tm.as_ref().map(|t| {
+            let parts: Vec<_> = umem::Kind::ALL.into_iter().map(|kind| {
+                match t.m.try_chunk_accounting(kind) {
+                    Some(s) => format!("{kind:?} reserved={} raw={} active={} retiring={} charged={}",
+                        s.reserved_bytes, s.raw_bytes, s.active_bytes, s.retiring_bytes, s.charged_bytes),
+                    None => format!("{kind:?} unavailable (allocation/free in progress)"),
+                }
+            }).collect();
+            format!("; umem app allocations (bytes, not driver residency): {}", parts.join(", "))
+        }).unwrap_or_default();
         let kept_b: u64 = self.kept_shown.values().map(|(_, i)| approx(i)).sum();
         let temps: u64 = self.inflight_temps.iter().flat_map(|(_, b)| b.iter()).map(|b| b.size).sum();
         let report = umem::memreport::summary();
@@ -222,7 +235,7 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}{chunks}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).

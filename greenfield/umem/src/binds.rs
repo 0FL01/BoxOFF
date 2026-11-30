@@ -127,12 +127,19 @@ pub(crate) struct Order {
 
 /// A chunk's Vulkan objects, freed once its unbinding flush ran (`reap`).
 pub(crate) struct Dead {
+    pub(crate) charge: crate::lifecycle::Charge,
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
     pub(crate) fd: i32,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
+}
+
+impl Dead {
+    fn ready(&self, bind_done: u64, reader_done: u64) -> bool {
+        self.after <= bind_done && self.reader_after <= reader_done
+    }
 }
 
 /// Sends the flushes a mapping operation prepared when it returns (`Memory::send_after`).
@@ -515,13 +522,13 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, st: &mut State, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory, charge: crate::lifecycle::Charge) {
         // The flush that carries the unbinds queued so far (sent by the next `send`).
         self.prepare(st, true);
         let o = self.order();
         let after = o.taken.load(Ordering::Acquire);
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, fd, buffer, memory });
+        st.graveyard.push(Dead { charge, after, reader_after, fd, buffer, memory });
     }
 
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
@@ -534,16 +541,15 @@ impl Memory {
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
-        st.graveyard.retain(|d| {
-            if d.after > done || d.reader_after > read { return true; }
-            unsafe {
-                libc::close(d.fd);
-                self.device.destroy_buffer(d.buffer, None);
-                self.device.free_memory(d.memory, None);
-            }
-            bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
-            false
-        });
+        // state remains held from eligibility through destruction: there is one free claimant,
+        // including when multiple callers prepare/reap concurrently. Neither timeline guard changes.
+        let mut i = 0;
+        while i < st.graveyard.len() {
+            let d = &st.graveyard[i];
+            if !d.ready(done, read) { i += 1; continue; }
+            let d = st.graveyard.swap_remove(i);
+            self.free_dead(d);
+        }
     }
 
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
@@ -552,10 +558,19 @@ impl Memory {
     /// Teardown: everything buried is freed (the device is idle).
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
+            self.free_dead(d);
+        }
+    }
+
+    /// Called with state held, after both timeline guards (or device-idle teardown). No new backing
+    /// or GPU wait is needed to free. Driver sampling cannot race this umem destruction.
+    fn free_dead(&self, d: Dead) {
+        self.lock_lifecycle().release_after(d.charge, || unsafe {
             libc::close(d.fd);
             self.device.destroy_buffer(d.buffer, None);
             self.device.free_memory(d.memory, None);
-        }
+        });
+        bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
     }
 }
 
@@ -571,6 +586,24 @@ mod tests {
 
     fn order() -> Order {
         Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+    }
+
+    #[test]
+    fn retired_chunk_needs_both_timelines_before_free() {
+        let mut ledger = crate::lifecycle::Ledger::default();
+        let mut charge = ledger.reserve(0, 64, Some(64)).unwrap();
+        ledger.allocated(&mut charge);
+        ledger.activate(&mut charge, 0, 64);
+        ledger.retire(&mut charge);
+        let dead = Dead { charge, after: 7, reader_after: 11, fd: -1,
+            buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null() };
+        assert!(!dead.ready(6, 10));
+        assert!(!dead.ready(7, 10), "bind completion alone is insufficient");
+        assert!(!dead.ready(6, 11), "reader completion alone is insufficient");
+        assert!(dead.ready(7, 11));
+        assert!(ledger.reserve(0, 1, Some(64)).is_none(), "eligibility alone is not free");
+        ledger.release_after(dead.charge, || {});
+        assert_eq!(ledger.snapshot(0).charged_bytes, 0);
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
