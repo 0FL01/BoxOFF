@@ -78,8 +78,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     transport and MangoHud/profile persistence observed. vkd3d 3.2 passed the old
     mesh crash site, then title watchdog terminated (exit 5). Offline offsets and
     byte signatures match existing hooks.rs. docs/input.md distinguishes both
-    faults and explicitly leaves in-world input unverified. Runtime bring-up
-    continues under 2026-11-29-linux-rdna2-bringup.md, fresh approval required.
+    faults and left in-world input unverified at that smoke-test checkpoint.
+    Later basic room control and the current launch authorization are recorded
+    in the [runtime bring-up index](2026-11-29-linux-rdna2-bringup.md).
 - R8: Enable the installed MangoHud by default using the existing configuration
   and pin a persistent prefix/profile across launches.
   - Source: user follow-ups "mangohud ещё включи" and "префикс ... фиксируем".
@@ -95,7 +96,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     external data tree. User MangoHud.conf unchanged (SHA-256 recorded externally).
 
 ### Constraints
-- Single agent; no subagents; no game execution without explicit approval.
+- Single agent; no subagents. Initial smoke tests required explicit approval;
+  later bounded runtime work follows the [bring-up contract](linux-rdna2-bringup/contract.md).
 - Preserve GameInput ABI/history/callbacks, DualSense/XInput, legacy replay and
   legacy keyboard fallback; do not modify GPU/shared-memory optimizations.
 - Game/cache/save paths stay in ignored local configuration or outside repository.
@@ -120,7 +122,7 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 
 ## Current Checkpoint
 - R7 closed as a reported smoke-test, not successful gameplay validation.
-  Latest evidence and next runtime work: 2026-11-29-linux-rdna2-bringup.md.
+  Latest evidence and next runtime work: [bring-up index](2026-11-29-linux-rdna2-bringup.md).
 
 ## Current State
 - HEAD: 885ca1a; workspace initially clean; toolchain 1.98.1 installed.

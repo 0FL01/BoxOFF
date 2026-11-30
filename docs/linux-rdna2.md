@@ -1,8 +1,25 @@
 # Linux/RDNA2 compatibility and preparation
 
+## Reading this document
+
+This is the **historical technical evidence log** for the bring-up stages below.
+Their “next”, “not yet verified” and approval statements describe those checkpoints,
+not today's execution plan. Current state and navigation:
+
+- [Goal index and next checkpoint](goals/2026-11-29-linux-rdna2-bringup.md).
+- [Execution constraints and outcome ledger](goals/linux-rdna2-bringup/contract.md).
+- [Current patched-Mesa baseline](goals/linux-rdna2-bringup/mesa-baseline.md):
+  process-local26.3.1-boxon-nir-image-mm; system Mesa unchanged.
+- [Gameplay RGP quality/attribution](goals/linux-rdna2-bringup/gpu-profiling.md):
+  capture saved, **DATA_LOST/WAVE_INCOMPLETE on both SE**, no valid full hot-shader
+  ranking or occupancy claim. Coarse capture is proposed, not running.
+- [Consolidated memory/performance decisions](goals/linux-rdna2-bringup/memory-performance.md).
+
 Boxon remains the runtime. Local machine paths belong in ignored configuration;
 game data, translated shaders, crash dumps and runtime DLLs stay outside the
 repository. **The preparation commands themselves do not execute title code.**
+The user-approved exception is Mesa source/build/dependency output in ignored
+`.artifacts/`; it does not permit game-derived dumps/caches or a system install.
 
 ## Intro skipping removed
 
@@ -56,6 +73,9 @@ mixed into the existing Proton 11 Wine/winevulkan. xmem `88c9c29e2414` bind/alia
 and Mesa/vkd3d/Wine patches remain future architectural work, as requested.
 
 ## Actual stack and mesh investigation (2026-11-30)
+
+This table is the **initial P0 stack**, before the separately approved wineserver
+and isolated Mesa baseline stages; use the current-baseline link above to launch.
 
 | Layer | Observed / prepared version |
 |---|---|
@@ -1131,286 +1151,17 @@ lock change and continues using only process-contained input and game captures.
 
 ### R22 headless gate: pinned OpenRGP and AMD cross-validation
 
-Official RDTS2026-10-02-1872 (RGP2.7.1) is unpacked outside the repo with archive
-SHA256. No installer/setup/service/root script ran. Its RGP documentation describes
-GUI analysis/exports; RDP CLI documents headless **capture**, not offline analysis.
-RGP `--help` with bundled offscreen Qt fails (plugin absent); isolated system-Qt
-offscreen runs but times out without help. Do not call either a usable analysis API.
-
-User-selected [FireBurn/OpenRGP](https://github.com/FireBurn/OpenRGP) is pinned to
-**655a855433e33de5a846ed3f67be1bd3dadff2b3** in external `boxon-rgp/OpenRGP`.
-`cmake ... -DOPENRGP_GUI=OFF -DCMAKE_BUILD_TYPE=Release` and `--build ... -j4`
-pass. Full `ctest` is **2/3**: RDNA2/RDNA4 decode tests pass; `container_walk`
-hardcodes two absent author-local captures, not a decode regression. No upstream
-source was changed to mask it. Bundled `radv_rdna2_vkcube.rgp` has **55 traced
-waves,4016 instructions,4 dispatch events**. Existing `tools/rtd/rtd_summary.cpp`,
-linked externally with official AMD **rocprof-trace-decoder0.1.6**, matches every
-wave identity/lifetime/exec/wait/stall, category and instruction time/duration/stall.
-
-Existing Boxon bindless GPU regression passed under Proton with synthetic-only
-`WRITE_MARKS=0`, existing RADV `MESA_VK_TRACE=rgp`, instruction timing and
-`PER_SUBMIT=1`. Three traces are saved: submit0 has **2 traced waves/34 instructions**,
-submit1/2 have zero traced waves (tiny work missed selected CU/SIMD), not missing
-GPU work. AMD0.1.6 exactly matches all three. Native quality fields show **no desync,
-unknown tokens or incomplete waves**, all2 SE streams decoded. ASIC metadata is
-NAVI22/gfx10.3,2 SE×20 CU×2 SIMD,16 wave slots/SIMD,12 GiB VRAM; wave32/64 and
-per-stage register/LDS/scratch metadata are available in embedded PAL notes via
-the official bundled LLVM reader. Generic GNU readelf silently yields nulls in
-the earlier Python parser; it is not valid resource evidence.
-
-OpenRGP JSON plus CSV waves/insts/occupancy/dispatches/SPM exports and ISA-backed
-kernels/cycles work headlessly. Use the **native SqttDecode quality fields**, not
-legacy CLI `tokens` counts (different older tokenizer); a thin external API exporter
-exposes only existing fields, no new decoder/profiler. Detailed artifacts and
-`decoder-cross-validation.json` are under external `boxon-rgp`. Earlier Python
-parser `be7a9ba` provides container/loader/PSO/ELF reads but its RDNA3/4 SQTT lane
-is not used. AMD source decoder0.2.3 was also built externally, then superseded by
-the requested0.1.6 oracle; no ROCm installation or driver change.
-
-Next: one300 s gameplay trace, same validated79c35db executable and baseline
-namespace, fresh config/full-key/SHA checks first. Existing observer triggers the
-RADV file only after tutorial-gated finite input completes. **Unset PER_SUBMIT**
-for gameplay; it captures every submission regardless of trigger. No source fix
-or FPS gain is claimed by this tooling checkpoint.
-
-`night-rgp-frame-093848` ended at300 s/124, observer0/profiler1. Fresh baseline
-config/full identity (`d31e24d39693c6e1`, lanes32–64/views2294784/samplers2048/
-native16=true) and archived binary SHA passed. Enter at33720 ms followed a fresh
-account-footer match. Captures remain loading art; no Resolve/tutorial match,
-no finite L/S probe, **no trigger and no .rgp**. The CPU profiler correctly refuses
-a scene sample. Runtime logs show hundreds of pending pipelines and20–34 s
-pipeline waits while translated-shader cache reports hits with0 misses. Profiling
-pipeline preparation is not equivalent to ordinary warming. Sampled RSS/PSS last
-9348.8/8421.7 MiB, swap0; driver local10559 of11137/system3546 MiB last. These
-loading figures cannot be compared to gameplay as a memory or performance gain.
-
-The initial matching warm was safely stopped (verified timeout1114979, targeted
-SIGINT, exit130), after finding the actual pinned VKD3D cause in
-`device_workarounds.c:467–476`: exact string `MESA_VK_TRACE=rgp` forces DEBUG_UTILS
-**and APP_CACHE_ONLY/NO_SERIALIZE_SPIRV/IGNORE_SPIRV**. Warming alone cannot remove
-that cross-process cache override. No cache was deleted or manually rewritten.
-
-Synthetic `rgp-list-094733` validates a process-local alternative: Mesa's equivalent
-one-element list **`MESA_VK_TRACE=rgp,`**, explicit **`VKD3D_CONFIG=debug_utils`**.
-The same bindless test passes, RADV captures3 submits, while actual VKD3D info logs
-normal disk-cache load/merge and no exact-string forced override. Native/AMD0.1.6
-wave/category/timing comparison passes again. Keep tracing backend/instruction
-timing unchanged; this is not a driver/runtime patch. Full offline warm with these
-same flags is the next gate, then a bounded tutorial-gated run. Do not call this a
-gameplay performance improvement or extrapolate synthetic bottlenecks.
-
-The list-mode matching warm now passes: **2851/2851 recipes matched,2816 loaded,
-35 unsupported,0 built/missing shaders/shader misses;3074 shader hits**. Fresh
-config/full-key/SHA checks pass again. One300 s `rgp-list-frame` gameplay run is
-active; normal bound retained after resolving the cache-policy cause. The new
-tiny list-mode synthetic trace has0 sampled instructions (AMD agrees); the earlier
-2-wave/34-instruction and55-wave/4016-instruction cross-checks remain the nonzero
-timing evidence. External offline workflow smoke checks pass for both sampled and
-unsampled captures: valid JSON/CSV,60 exact code-object/PSO/loader hash joins,
-and explicit `cycles.available=false` when no sampled/identified kernel exists.
-
-#### Reusable machine-readable interface (external tools only)
-
-Ignored `.env.boxon-rgp` locates the external tooling root and records the tested
-process-local flags; it does not edit `.env.boxon-input`. Source it only for an
-authorized bounded profiling stage. `analyze-capture.sh CAP OUTPUT_DIR` serially
-runs the pinned OpenRGP CLI and thin exports of its existing C++ API, plus the
-official bundled LLVM PAL-note reader. No Qt, daemon, ROCm installation or custom
-SQTT implementation is required. Both sampled/unsampled smoke directories have
-`validation.json`; `decoder-cross-validation.json` records the AMD0.1.6 comparisons.
-
-Outputs: `quality.json` (all-SE/desync/unknown/incomplete/sample gates),
-`export.json`, CSV `export.{waves,insts,occupancy,dispatches,spm}`,
-`kernels.json` (existing OpenRGP signature/CO/ISA + per-mnemonic counts/cycles/stalls),
-`cycles-status.json`, `codeobjects/codeobjects.json` (full per-stage VGPR/SGPR/LDS/
-scratch/wave metadata + exact PSO/loader hash joins), `codeobjects/queues.json`,
-input SHA256/revisions and `completed.txt`. A partial directory without the footer
-is not a successful analysis. Missing instruction samples/ISA identity are explicit
-capability limits, never a zero GPU-cost conclusion.
-
-OpenRGP wave-to-ISA matching accepts an80% category walk and first-best candidate;
-it is **heuristic**, without uniqueness proof. Semantic labels such as matmul/norm
-are generic pattern guesses, not GTA pass names. Keep exact CO/PSO/loader links,
-heuristic ISA signatures and unidentified guest hashes separate. Wave cycles and
-summed overlapping wave lifetimes are not frame time; occupancy/gaps cover the
-observed hardware scope, inferred dispatch boundaries are not exact API events.
-
-#### R22 fresh-process reuse and failed gameplay trigger gates
-
-The new-process repeat warm passes **2874 matched /2839 loaded /35 unsupported,
-3094 Boxon DXIL hits /0 misses**. Recipes grew during the preceding game, so this
-is not an immutable equal-workload startup timing comparison. Existing VKD3D
-`pipeline_library_log` supplies stronger evidence than ID3D12PipelineLibrary load:
-**4189 cached SPIR-V stage loads,2541 successful module-identifier creations,
-11 COMPILE_REQUIRED fallbacks**. Those identifier paths request
-`FAIL_ON_PIPELINE_COMPILE_REQUIRED`; backend reuse is real but not universal.
-2552 global pipeline-creation feedback records lack the **application** cache-hit
-bit; this does not exclude RADV's internal/disk cache. Their durations total1624.29
-ms, median0.315/max645.91 ms, across parallel jobs, NOT total warm wall time.
-`time -v` measures the Proton launcher, not the reparented Wine child CPU/RSS.
-Machine summary: external `game-gate/repeat-warm-summary.json`.
-
-Mesa26.2.6 `radv_device.c:1277–1280` enables `capture_shader_stats` for RGP;
-`radv_pipeline.c:100–105` includes that in `keep_statistic_info`. Thus ordinary
-and RGP warm keys can differ even after removing VKD3D's exact-string override.
-Preserve other required VKD3D_CONFIG tokens when appending debug_utils. Never
-enable VKD3D_SHADER_DUMP_PATH in the main arm: pinned device_workarounds.c:422–427
-forces IGNORE_SPIRV for it. Exact label→DXIL→guest indexing remains pending;
-existing wave-to-ISA matching is still heuristic, not guest identity.
-
-`rgp-list-frame-095051` reaches coherent room/tutorial but records Enter17863 ms
-without an observer request (keys.txt empty). The external observer incorrectly
-required its own `sent` flag even to check the tutorial. Removing that dependency
-preserves the fresh tutorial/control matcher; a mock regression proves exactly
-one probe/trigger with no observer Enter, and actual4915 scores IoU1/error0.10
-while loading4379 is rejected. `rgp-fixed-gate-100308` then ends300 s/124,
-helpers0/0, binary/HUD integrity passes. Its observer Enter23856 ms is recorded,
-but **all13 fresh tutorial checks refuse**, no probe actions/trigger/.rgp. Images
-show room progression; input also has other keys not requested by the observer.
-Do not label that autonomous control, a GPU trace, or a measured FPS improvement.
-No blind repeat or weakened tutorial threshold follows. The user's next instruction
-prioritizes the isolated Mesa correctness baseline below; R22 is not complete.
+The maintained R22 record is now in [GPU profiling](goals/linux-rdna2-bringup/gpu-profiling.md),
+including pinned tools, nonzero synthetic cross-validation, cache-policy diagnosis,
+structured-interface limits and completed/failed gameplay gates. The first gameplay
+capture exists, but per-SE AMD DATA_LOST/WAVE_INCOMPLETE diagnostics reject a full
+SQTT quality pass. See its [current next checkpoint](goals/2026-11-29-linux-rdna2-bringup.md#current-checkpoint),
+not the superseded “run next” notes in the historical sections above.
 
 ### R23 isolated Mesa/RADV correctness baseline (in progress)
 
-Latest user approval allows Mesa sources/builds/artifacts under ignored
-`.artifacts/`, never a system Mesa installation. `tools/mesa/build-radv.sh` builds
-**matching26.3.1 stock and26.3.1-boxon-nir-image-mm** with identical RADV-only,
-Release, x11, no LLVM/OpenGL options, `-j4`. Both builds and prefix-local installs
-pass; archive SHA256 is verified and the P0 patch is byte-for-byte AnyXboxX
-`4309c955035f632239b30ceaa66a2a2d064bcd77` (PR409). P1's26.3.1 stock control is
-therefore also available, without a patch-versus-version confound in the pair.
-System26.2.6 remains a separate historical RGP control, not one of that pair.
-Both new drivers load on RX6700XT via explicit VK_DRIVER_FILES and advertise
-VK_EXT_descriptor_heap. Build options, driver/input hashes, completion footers,
-logs and local-only dependencies are under `.artifacts/mesa`.
-
-Actual pinned VKD3D logs already prove **descriptor_heap enabled (64/16 size)**.
-There is another version-sensitive path: device_workarounds.c:879–884 forces
-legacy memory model for coherent images on RADV **before26.3.1**. It is active on
-the system26.2.6; the26.3.1 pair removes that fallback equally. Do not infer P0's
-effect by comparing different Mesa versions or shader-cache policies alone.
-
-Next: adapted donor cross-wave texel-buffer reproduction plus a storage-image
-case,1024 threads/16 wave64 waves, odd9-wave reader distance,8 rounds×20 dispatches;
-typed and RAW_TYPED_LOADS arms remain separate. Both must actually execute on
-hardware with validated output sizes; no unavailable-host vacuous pass. Also run
-the existing bindless/typed-raw GPU regressions with separate driver/VKD3D caches.
-These are synthetic-only test changes; the archived79c35db gameplay executable is
-unchanged. Shader-source fingerprinting includes test files, so any **newly built
-runtime** will need fresh matching translation/preparation; do not silently reuse
-the old namespace for a new binary. RAW_TYPED_LOADS stays enabled for gameplay.
-
-No lazy-L2/aliasing/xmem/udmabuf patch is in this driver. Lazy-L2 remains separate:
-the donor only postpones the unknown-resource storage-write L2 flush when
-can_skip_buffer_l2_flushes allows it, retains explicit image flushes, requests WB
-for non-L2 destination consumers (including indirect/host/transfer), and drains
-pending WB at command-buffer end. Navi22 eligibility depends on the measured
-tcc_rb_non_coherent field, not merely GFX10.3. Queue/secondary-buffer/readback
-correctness and actual RGP writeback cost are unvalidated; do not enable it here.
-
-#### P0 hardware result and baseline adoption
-
-Final `coherence-sentinel-results.json` (not the earlier exploratory build) proves
-all1024 lanes finished8 rounds in each of20 dispatches, per case. Each lane writes
-a nonzero completion marker into a separate output half; readback lengths, markers
-and stale-count bounds are checked. Missing hardware is an error, not a skip.
-
-| Same test executable / RX6700XT | Stock26.3.1 stale /163840 | Patched26.3.1 stale /163840 |
-|---|---:|---:|
-| Typed R16_UINT texel-buffer | 68608 | **0** |
-| Same program, RAW_TYPED_LOADS enabled | 67584 | **0** |
-| Storage-image cross-wave case | 0 | **0** |
-
-Stock exits101 with exactly the two texel-buffer failures; patched has **3/3
-passing**. Initial pre-sentinel counts were69632/70656; scheduling-dependent counts
-are not deterministic or performance metrics. Existing bindless **1/1** and d16
-typed/raw **2/2** pass on each driver. Native shader suite **273 passed,6 ignored**;
-the Windows shader test binary cross-build passes. Test commands/logs/binaries and
-SHA manifests are in `.artifacts/mesa/tests`; synthetic-only WRITE_MARKS=0 preserves
-the existing test binding ABI, not a gameplay change. This reproduces a real
-coherence failure missed by the small existing d16 test; it does not prove every
-image format or in-game mouth deformation is fixed. RAW_TYPED_LOADS remains on.
-
-The ignored default input profile now chooses **26.3.1-boxon-nir-image-mm** via
-VK_DRIVER_FILES (and matching VK_ICD_FILENAMES), with separate external Mesa,
-VKD3D and Boxon cache roots. `.env.boxon-mesa` selects the retained stock/patched
-arms; `.env.boxon-input.system-radv` preserves the old profile. Explicitly unset
-inherited VK_DRIVER_FILES/VK_ICD_FILENAMES when selecting the system control.
-System driver SHA is unchanged. The marks-off experiment points to a new,
-**unprepared** PSO namespace rather than invalidating its historical cache.
-Only declarative used-pipelines.bin is copied for preparation; no old opaque
-driver, shader or pipeline blobs are moved/renamed between namespaces.
-The archived79c35db game binary/PDB/SHA stays fixed; new tests do not rebuild it.
-Matching ordinary/RGP/new-process-repeat warm is running before a patched game.
-No gameplay FPS or RGP hardware gain is claimed by this adoption checkpoint.
-
-Patched offline preparation has now completed: all**2877 recipes matched**,35
-known unsupported,0 missing shaders. Fresh namespace ordinary warm builds2554 /
-loads288 host PSOs and translates3096 needed DXIL entries. Matching RGP warm then
-builds0 /loads2842 with**3096 DXIL hits,0 misses**, and a new-process repeat gives
-the same counts. Repeat VKD3D feedback:4193 cached SPIR-V stage loads,2544 successful
-module-identifier creations,10 compile-required fallbacks;2554 feedback durations
-sum822.19 ms, median0.271/max1.681 ms. No application-cache-hit bit is set; internal
-driver caching and parallel duration/wall-time limits still apply. This is warm
-of recorded recipes, not all possible future pipelines or zero backend compilation.
-
-New-driver synthetic `synthetic-patched-103241` bindless check passes and saves3
-RGP traces. Every SE decodes without desync/unknown/incomplete waves; native/AMD0.1.6
-agree exactly, but all3 tiny captures have**zero instruction samples**. This proves
-capture/backend/container compatibility, not a new nonzero timing cross-check or
-zero GPU work. Prior sampled55-wave/4016-instruction validation remains separate.
-One300 s patched gameplay attempt is active after fresh config/full-target/binary
-and driver SHA checks. Keep timing1/128 MiB per SE and `rgp,`+debug_utils, no
-PER_SUBMIT/shader dump/GPU_TIMING/DRED/STEP. An exact alternate cellmate-tutorial
-template supplements the movement prompt (2 positives,5 menu/loading/cutscene
-negatives pass with unchanged thresholds); only a fresh match and the existing
-finite process-contained control probe may touch the trigger. No trace is assumed.
-
-`night-rgp-patched-frame-103301` has now completed300 s/124, helpers0/0,
-binary/driver/HUD/template integrity all pass. Observer Enter23706 ms is recorded.
-Fresh **movement** tutorial6051 matches IoU1/error1.08;16 L/S pulses at~219–229 s
-are recorded and6088/6119 show coherent camera/room response. Trigger at10:36:54
-produces **diag.exe frame6124 RGP,687084388 bytes**, retained outside the repo.
-The alternate cellmate template was not needed for this successful control gate.
-This is the first confirmed gameplay hardware capture, not yet a validated decode.
-
-Native OpenRGP quality export (16 GiB virtual-memory bound) **times out after180 s
-with no JSON/stderr**. Container-only `info` succeeds:2 SE/528895712 bytes SQTT,
-2005 code objects/loader/PSO records,394 queue events and14 derived-SPM counters.
-A separate25 s CPU diagnosis has72.53% self in decode_sqtt, already6.84 GiB RSS;
-container reading is not the blocker. Official AMD0.1.6 via the existing donor
-adapter completes in**9.60 s,1.34 GiB RSS**,112238 traced waves/124645705
-instructions. It reports3 INFO records and unidentified PCs: expose/check the
-codes per SE before claiming quality or interpreting instruction percentages.
-The full native multi-export/ISA walk is not an appropriate next step at this
-trace size. Keep OpenRGP for container/SPM, official AMD adapter for streaming
-decode and existing LLVM PAL reader for metadata; no replacement SQTT code.
-
-Latest last10 interval medians: frame160.15 ms,prepare61.3,copy-back22.55 ms at55 MB;
-RSS10215.5/PSS9082.2 MiB last, PSS9832.8 peak. Process swap reaches~405 MiB,
-unlike earlier zero-swap controls; whole-machine pressure/scene progression and
-capture overhead prevent a driver FPS-ratio claim. Basic control/correctness in
-this room is verified, not universal rendering correctness or playable performance.
-
-#### P2/P3 applicability decisions (no transfer)
-
-Actual RADV device info: **Navi22,12 TCC blocks,8 RB,tcc_rb_non_coherent=1**.
-The exact xmem `cd811c1b5ce8` lazy-L2 guard requires GFX9 or GFX10+ with
-`!tcc_rb_non_coherent`; it is therefore **false here**. Importing those two diff
-sections would be a no-op on this card. Do not remove the guard to manufacture
-an experiment; there is no RGP writeback-cost evidence yet. No lazy-L2 code or
-option is enabled in the new baseline, and no indirect/queue/readback correctness
-claim is inferred from a dormant path.
-
-P3 donor anoyarou/rx9070xt-wine pinned at
-`8ca47229ef9aad7f1d333f7c5dffff3a2a8ff785` has three coupled Wine/VKD3D patches:
-sealable section memfds, host external_memory_dma_buf enablement, udmabuf section
-import plus OpenExistingHeapFromFileMapping importing the section rather than a
-temporary userptr view. This preserves existing section backing and requires
-matching handle/size/seal/lifetime semantics in Wine and VKD3D; having /dev/udmabuf
-alone is not verification. Boxon's optional port_placed instead maps a new L0
-allocation over a title reservation using map_memory_placed; it does not import
-an existing arbitrary section. Xmem's custom RADV alias pNext/GPU mirror arena is
-a third, non-equivalent ABI. P0 requires none of them; no shim, Wine, VKD3D or
-placed-memory mode changed. Keep this future memory-backend lead separate.
+The maintained R23 record is now in [Mesa baseline](goals/linux-rdna2-bringup/mesa-baseline.md):
+matching stock/patched26.3.1, provenance, final hardware coherence results,
+driver-specific ordinary/RGP/repeat warm, local adoption and P2/P3 no-transfer
+decisions. Correctness gates pass; a hardware FPS improvement is not established.
+Use [the build/reproduction guide](../tools/mesa/README.md) for build commands.

@@ -30,7 +30,8 @@ Select a built driver only for an explicitly prepared process with
 for stock/patched arms; never copy opaque cache blobs between them. Keep Boxon
 translation settings, prefix, input/recording and RAW_TYPED_LOADS unchanged for
 game comparisons. A successful build is not a correctness or performance result;
-see `docs/goals/2026-11-29-linux-rdna2-bringup.md` for current validation status.
+see the [baseline evidence](../../docs/goals/linux-rdna2-bringup/mesa-baseline.md)
+and [goal index](../../docs/goals/2026-11-29-linux-rdna2-bringup.md) for current status.
 
 ## Coherence reproduction
 
@@ -49,4 +50,5 @@ variables unset. The tests select typed/raw lowering independently of the caller
 RAW_TYPED_LOADS default and require real hardware/per-lane completion markers.
 Stock26.3.1 is expected to fail the reproduced texel-buffer checks on NAVI22;
 do not suppress these failures or report the small existing d16 test as equivalent
-coverage. Current measured results and limitations are in `docs/linux-rdna2.md`.
+coverage. Current [measured results and limitations](../../docs/goals/linux-rdna2-bringup/mesa-baseline.md#p0-hardware-result)
+are separate from the historical Linux evidence log.
