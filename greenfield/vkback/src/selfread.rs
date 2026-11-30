@@ -188,13 +188,27 @@ fn peek_small_inner(addr: u64, out: &mut [u8]) -> bool {
 pub(crate) struct Peeker {
     r: i32,
     w: i32,
+    capacity: usize,
 }
 
 impl Peeker {
     pub(crate) fn new() -> Option<Peeker> {
         let mut fds = [0i32; 2];
         // SAFETY: `fds` takes the two descriptors.
-        (unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0).then_some(Peeker { r: fds[0], w: fds[1] })
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let mut p = Peeker { r: fds[0], w: fds[1], capacity: 0 };
+        // Linux may give a new pipe less than 32 KiB (e.g. at the user's pipe-page soft limit).
+        // Reproduction and scope: docs/learnings/fault-safe-self-reads.md.
+        // Query once: this private pipe is never resized, and small reads still need just write/read.
+        // SAFETY: `p.r` is this pipe's descriptor; F_GETPIPE_SZ takes no extra argument.
+        let capacity = unsafe { libc::fcntl(p.r, libc::F_GETPIPE_SZ) };
+        if capacity <= 0 {
+            return None; // `p` closes both descriptors on query failure, too.
+        }
+        p.capacity = capacity as usize;
+        Some(p)
     }
 
     /// Reads `out.len()` bytes (at most 32 KiB) at `addr`; false when any of it is not mapped.
@@ -203,26 +217,35 @@ impl Peeker {
             return false;
         }
         let (r, w) = (self.r, self.w);
-        let n = out.len();
-        // SAFETY: the kernel copies from our address space with its fault-safe copy (EFAULT, never a signal).
-        let wrote = unsafe { libc::write(w, addr as *const libc::c_void, n) };
-        if wrote != n as isize {
-            // A range that is readable only at its start is written in part: those bytes must leave the
-            // pipe again, or they stay in it for good and, once it is full, every later peek fails
-            // (gi-chain run t1: after two such ranges every read of the run was "unreadable").
-            let mut left = wrote.max(0) as usize;
-            while left > 0 {
-                // SAFETY: `out` holds at least `left.min(n)` bytes.
-                let got = unsafe { libc::read(r, out.as_mut_ptr().cast(), left.min(n)) };
-                if got <= 0 {
-                    break;
-                }
-                left -= got as usize;
+        let mut offset = 0;
+        for chunk in out.chunks_mut(self.capacity) {
+            let n = chunk.len();
+            // SAFETY: the kernel copies from our address space with its fault-safe copy (EFAULT,
+            // never a signal). Address arithmetic stays numeric, even for an invalid input address.
+            let wrote = unsafe { libc::write(w, addr.wrapping_add(offset) as *const libc::c_void, n) };
+            if wrote <= 0 {
+                return false;
             }
-            return false;
+            // Drain even a partial EFAULT write, including after earlier chunks succeeded. Otherwise
+            // unread bytes would poison later peeks. A successful small peek still takes two syscalls.
+            let mut read = 0;
+            while read < wrote as usize {
+                // SAFETY: the positive write count is at most `n`, so the remaining bytes fit `chunk`.
+                let got = unsafe { libc::read(r, chunk.as_mut_ptr().add(read).cast(), wrote as usize - read) };
+                if got < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if got <= 0 {
+                    return false;
+                }
+                read += got as usize;
+            }
+            if wrote != n as isize {
+                return false;
+            }
+            offset += n as u64;
         }
-        // SAFETY: `out` holds `n` bytes.
-        unsafe { libc::read(r, out.as_mut_ptr().cast(), n) == n as isize }
+        true
     }
 }
 
@@ -239,6 +262,76 @@ impl Drop for Peeker {
 #[cfg(test)]
 mod tests {
     use super::peek_small;
+
+    fn small_pipe(capacity: usize) -> super::Peeker {
+        let mut p = super::Peeker::new().expect("pipe");
+        // SAFETY: both fcntl operations act only on this test's private pipe. No kernel tuning.
+        unsafe {
+            assert_eq!(libc::fcntl(p.w, libc::F_GETPIPE_SZ), p.capacity as i32);
+            assert_eq!(libc::fcntl(p.w, libc::F_SETPIPE_SZ, capacity as i32), capacity as i32);
+            let actual = libc::fcntl(p.w, libc::F_GETPIPE_SZ);
+            assert_eq!(actual, capacity as i32);
+            p.capacity = actual as usize; // Refresh the cache after the test-only resize.
+        }
+        p
+    }
+
+    fn assert_pipe_empty(p: &super::Peeker) {
+        let mut byte = 0u8;
+        // SAFETY: `byte` holds the byte requested; this pipe is nonblocking and private to the test.
+        assert_eq!(unsafe { libc::read(p.r, (&mut byte as *mut u8).cast(), 1) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+    }
+
+    #[test]
+    fn valid_peeks_up_to_32_kib_do_not_require_a_32_kib_pipe() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let source: Vec<u8> = (0..32768).map(|i| (i % 251) as u8).collect();
+        for capacity in [page, 2 * page] {
+            let p = small_pipe(capacity);
+            for len in [1, 8, 32, capacity - 1, capacity, capacity + 1, 32767, 32768] {
+                let mut out = vec![0; len];
+                assert!(p.peek(source.as_ptr() as u64, &mut out), "capacity={capacity} len={len}");
+                assert_eq!(out, source[..len]);
+                assert_pipe_empty(&p);
+            }
+            assert!(!p.peek(source.as_ptr() as u64, &mut vec![0; 32769]));
+            assert_pipe_empty(&p);
+        }
+    }
+
+    #[test]
+    fn a_partial_fault_after_complete_chunks_leaves_a_small_pipe_empty() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let p = small_pipe(2 * page);
+        // Keep the inaccessible tail reserved: another test cannot remap a hole into readable memory.
+        // SAFETY: these are our own anonymous pages, never game or umem memory.
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), 8 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(at, libc::MAP_FAILED);
+        unsafe {
+            std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 5 * page);
+            assert_eq!(libc::mprotect(at.cast::<u8>().add(5 * page).cast(), 3 * page, libc::PROT_NONE), 0);
+        }
+        let mut out = vec![0u8; 8 * page];
+        // Establish that the third chunk really has a positive partial write, not only -1/EFAULT.
+        let wrote = unsafe { libc::write(p.w, at.cast::<u8>().add(4 * page).cast(), 2 * page) };
+        assert_eq!(wrote, page as isize);
+        assert_eq!(unsafe { libc::read(p.r, out.as_mut_ptr().cast(), page) }, page as isize);
+        for _ in 0..40 {
+            assert!(!p.peek(at as u64, &mut out));
+            assert_pipe_empty(&p);
+            assert!(!p.peek(at as u64 + (5 * page) as u64, &mut out[..8]));
+            assert_pipe_empty(&p);
+            // A different payload detects stale bytes, not just a failure to refill the pipe.
+            let source = [0xa5u8; 32];
+            assert!(p.peek(source.as_ptr() as u64, &mut out[..32]));
+            assert_eq!(out[..32], source);
+        }
+        assert!(p.peek(at as u64, &mut out[..5 * page]));
+        assert!(out[..5 * page].iter().all(|b| *b == 0x5a));
+        assert_pipe_empty(&p);
+        assert_eq!(unsafe { libc::munmap(at, 8 * page) }, 0);
+    }
 
     /// boat30-3 (C2): a GPU wait value in a GPU-only view (nothing mapped for the CPU there) is read through
     /// umem's backing, with its real value, not taken as unreadable ("met"). Needs the GPU (umem's device):

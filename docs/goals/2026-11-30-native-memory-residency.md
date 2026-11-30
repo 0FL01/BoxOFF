@@ -80,12 +80,16 @@ Further waves deepen measured leads and independently review implementations, co
 
 ## Current checkpoint
 
-Closes the bounded lifecycle iteration of R2/R3, then reprofiles the new baseline.
+Reprofiles the committed lifecycle baseline, then selects the next bounded R2/R3 iteration.
 
-1. Finish immutable sparse-A/lifecycle-B quiet comparison (A1,B1r,B2,A2); retain fresh-frame exclusions
-   and limits rather than inventing a speedup. Capture/byte/lifetime gates already passed separately.
-2. Commit/push reviewed lifecycle fix with evidence. Preserve original WIP and independent telemetry
-   port. Promote qualified production artifacts with source/binary provenance, not commit.txt alone.
+1. Commit the independently reproduced capacity-safe self-reader repair separately; its 32 KiB
+   contract cannot assume a 32 KiB pipe. Then qualify the merged queue-idle fix in production with
+   controlled renderer-child resize and picture checks. Reader detach remains a separate open issue.
+2. Native gpuprof/coarse RGP discriminate pressure/locality versus shader execution before changing
+   headroom/placement. D1 owner attribution is complete; no unadopted arena blocks in its rated-time
+   analysis interval. Keep measured p99 signal/convoy exposure open.
+3. Private buffer-backed texture prototype now passes hardware data/clean component checks; close
+   native window-limit/feature contracts and consumer/lifetime coverage before production integration.
 3. Integrate independently qualified idle fix as its own correctness checkpoint, not a full reader
    semaphore shutdown claim. Per-type arena observation and native gpuprof/RGP discriminate next policy.
 4. Keep LINEAR buffer/image ownership, generation/subrange reuse and asynchronous I/O closure explicit;
@@ -104,11 +108,13 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 
 ## Current state
 
-- Pushed main: `823650f` (portable telemetry); native runtime checkpoint `7d34f96` (sparse repair).
-  Qualified immutable A binary: `E/bin-sparse`; committed tools have16 passing fixtures/review.
-- Uncommitted candidate: that checkpoint plus reviewed whole-chunk lifecycle/RAII and nonblocking summary;
-  production B binary `E/bin-lifecycle`, hashes/source manifest alongside it. CPU22/22, GPU13/13,
+- Pushed hardware/game-qualified runtime: `a924493` (lifecycle), after `823650f` tools and `7d34f96` sparse repair.
+  Immutable A=`E/bin-sparse`, B=`E/bin-lifecycle`; tools have16 passing fixtures/review.
+- Lifecycle/RAII and nonblocking summary are committed. CPU22/22, GPU13/13,
   sparse14/1 ignored, vkback144/3 ignored, policy6/6; old broad-suite alignment/idle diagnostics remain explicit.
+- Production `~/.local/share/boxon-native/bin/current` rebuilt at `a924493`: all5 main binaries are
+  byte-identical to qualified B (see `qualification.json`). Native `.so` SHA-256
+  `5918587060ad957e427d40f6608d9c614dad9cdd3628f58e8967e17fc782fa95`. Original input WIP remains separate.
 - Actual cap discriminator: original512MiB versus fixed64MiB VRAM-kind for a64MiB cap,8/8 rounds each;
   fixed remainder448MiB follows existing WC-GTT fallback. Room picture run `20261201-000759` passed.
 - Quiet A1: `E/quiet/A1-sparse`,300s, zero fresh work in world90..180;51.3ms mean, p95/99=74.6/88.4ms.
@@ -123,8 +129,22 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   after world190, outside rated90..180. No capture/trace/build in quiet windows. Max3 active subagents.
 - Ready separately: idle/sender candidate VVL3/3 clean repeats; minimized per-type arena census146/3
   CPU+6policy; synchronous-I/O final invalidation candidate (host test not yet run).
-- Next: commit lifecycle as hard-cap correctness, not a performance optimization; promote/reprofile.
-  Then native owner inventory, one-frame gpuprof, per-type arena census and
+- D1 owner diagnostic completed: `20261201-010213`, exit124, no captures, explicitly unrated.
+  World90–180 has30 owner rows: callback arena31=adopted31 throughout (zero unadopted), umem11954 MiB,
+  arena7936 MiB, other callback allocations2091–<2093 MiB. Same-client resident minus callback total
+  leaves nominal711–714 MiB unclassified, plus rounding/asynchronous alignment; not proven RT scratch.
+  Extra owners include twins611, BAR descriptors472, exact256, fill ring256, staging192, detile138,
+  run-table ring64 MiB. Exact live-home bytes exclude retirement; no constant-only shrinking justified.
+- Separate uncommitted source: reviewed eight-file idle wrapper merge; small-pipe self-reader repair
+  has146/3 ignored library and6 policy passes. Earlier line287 integration failure's cause is unknown;
+  forced4/8 KiB pipes independently prove the old valid32 KiB false-read defect.
+- Private RADV buffer-image component: six formats/pitches cases,108 fenced submissions,270 assertion
+  groups,42 rejection checks; filtering error0 over4910 boundary footprints, no VkImages/pixel replicas.
+  Clean rerun uses an explicitly modified external64 MiB-window umem clone; three further private
+  image cases cross adjacent-BDA windows. Original128 GiB/two-VUID witness retained. Native default
+  still has128 GiB window versus maxBufferSize0xFFFFFFFC and feature dependency gates; standard raw-BDA
+  cross-window loads, flat descriptor ranges2 GiB+64 KiB and `title_window()` are not qualified by it.
+- Next: one-frame gpuprof, per-type census and
   coarse RGP/SPM with headroom/stop guard before choosing a new VRAM/GTT policy. No full goal closure.
 
 ## Decisions and checkpoint history
@@ -153,6 +173,16 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   [allocation lifetime](../learnings/native-allocation-lifetime.md). Repeated mean/p95 direction
   reverses; p99 signal unresolved. Retain for reproduced cap correctness, not performance neutrality.
   Lower RSS/PSS not savings (different swap); all-kind allocation convoy remains a streaming exposure.
+- 2026-12-01: lifecycle committed/pushed `a924493`; final independent qualification review accepts a
+  bounded correctness checkpoint, not neutrality/gain. Production current rebuilt with5/5 binary
+  hashes identical to qualified B; original15 tracked WIP diffs and8 untracked file contents exactly
+  preserved. Owner-attribution diagnostic now follows, not another speculative placement change.
+- 2026-12-01: production current rebuilt5/5 identical to qualified B; D1 attribution falsifies the
+  unadopted-spare explanation in world90–180. See `E/reports/native-owner-result.{md,json}`. Private
+  buffer-backed texture data path passed; clean component scope and unresolved native API limits are
+  explicit in `E/reports/buffer-image-clean-baseline.md`. Capacity-sensitive self reads independently
+  reproduced/fixed (see [learning](../learnings/fault-safe-self-reads.md)); not attributed to measured
+  quota exhaustion or called an FPS improvement. Idle integration remains a separate checkpoint.
 
 ## Completion
 
