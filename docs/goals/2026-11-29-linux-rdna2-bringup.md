@@ -182,14 +182,17 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: isolated on/off preparation and later comparison, not copying
     the donor's default or renaming stale shader/host cache blobs.
   - Primary evidence: cache settings/translation checks, then captured comparison.
-  - Status: in_progress
+  - Status: verified
   - Evidence: final offline namespaces baseline d31e24d39693c6e1 and marks-off
     261fa3ce7c86b0a8 prepared with exact native/Wine/runtime target parity.
     Each: 25735 translations, 2265 recipes all matched, 2042 built/188 loaded,
-    35 unsupported/0 missing shaders. Isolated300 s comparison demonstrates
-    snapshot/filter CPU tradeoff;600 s marks-off reaches a clear office close-up.
-    Marked close-up is overexposed, but phase/exposure alignment still needs a
-    denser capture sequence before an emitter defect/bisect is justified.
+    35 unsupported/0 missing shaders. Final marks-off-world600-035844 reaches the
+    same coherent jail-room tutorial/control phase as marked034400 with the same
+    79c35db binary; prompt glyph IoU0.9996 and finite stick pulses/captures verify
+    control. No persistent geometry/light defect specific to marks reproduced;
+    no emission bisect. Marks-off PSS9158.1 vs9784.6 MiB last, but copy-back
+    105.55 vs20.5 ms/f and prepare178.25 vs54.45 ms/f interval medians. Keep marks
+    on; this is a measured memory/copy tradeoff, not a controlled FPS ratio.
 - R13 (A2): Investigate GPU allocation churn and adapt missing pooling/lazy-list
   mechanisms only if the actual allocation/lifetime path confirms churn.
   - Source: user's donor runs 122–126 / docs/run-amd-6700xt.md lines 473–489.
@@ -508,9 +511,23 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   matched gameplay images/input and memory/copy cost with new marked034400.
   If no same phase within600 s, record the comparison limit; do not infer an
   emitter defect or extend again. All other settings fixed, SWEEP0/card unchanged.
-  Metadata fix79c35db is pushed. New release/diag marks-off configs and exact
-  target/key checks now pass; the immutable marks-off-world600 arm is active
-  with this same executable. Await automatic completion; no concurrent build/run.
+  Metadata fix79c35db is pushed. Final marks-off-world600-035844 completed600 s
+  (124), helpers0/0,111 resource/74 nonbusy snapshot samples. Same jail-room
+  tutorial/control phase reached (5456 before,5471/5486 response,6201 coherent
+  guard/room). Last snapshots265 active+14 pooled MiB, PSS9169.1 peak→9158.1
+  last, swap0, tileheaps2912 MiB with46255/46592 assigned. Copy-back105.55 and
+  prepare178.25 ms/f vs marked20.5/54.45; new snapshots1498165.6 MB over600 s.
+  R12 verified as a negative emitter-defect hypothesis in this scene. Keep marks1,
+  SWEEP0, card unchanged. Saved marked gameplay last10 medians are202.35 ms/f,
+  including123.85 ms labelled on-GPU,54.45 preparing and20.5 copy-back. That
+  on-GPU field measures host execute/wait elapsed time, NOT shader timestamps.
+  Next R21 diagnostic: existing VICTORY_GPU_TIMING=1 only, unchanged new binary,
+  baseline target/marks1/SWEEP0,300 s with the same process-contained control and
+  game captures. First existing host timestamp test + config/full-key check.
+  Expect nonzero per-command/pipeline timestamp totals to distinguish GPU work
+  from submission/wait overhead. Timing mode waits each list and adds query
+  resources/notes: NOT a memory/FPS A/B. No DRED/STEP, pipeline skips or driver
+  change. If sums/phase are unusable, record that limit before choosing a fix.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -525,8 +542,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
 - Source79c35db includes tested, runtime-validated descriptor-vector retirement;
   no uncommitted source. Last reverse old run035154 confirms record-count return
   but no FPS improvement; physical-memory limits are stated above. Active next
-  evidence is the bounded marks-off-world600 phase/control comparison, not more
-  eviction policy or an emission bisect.
+  evidence marks-off-world600 is now complete and closes R12 without an emitter
+  change. Remaining work is evidence-led sustained performance/physical pressure,
+  not further blind policy toggles. No active game/build.
 - Latest world-control032404 verifies basic camera and locomotion in a coherent
   jail room through the existing keyboard-to-pad/recording pipeline.55 resource /
   50 nonbusy snapshot samples: active886 MiB, free0; PSS10161.5 MiB last/peak,

@@ -1022,3 +1022,37 @@ rechecked prepared marks-off identity) seeks the **same jail-room tutorial phase
 to finish R12's visual comparison, rather than compare unrelated office/night
 frames. Longer observation is solely for slower unfiltered-copy progression;
 no extension beyond600 s or emitter bisect without a confirmed local defect.
+
+### Final marks comparison: same gameplay phase, no reproduced emitter defect
+
+`night-marks-off-world600-035844` completed600 s (124), helpers0/0, with the same
+79c35db executable and freshly verified prepared marks-off target. It reaches
+**the same jail-room tutorial** as marked034400:5456 matches glyph IoU0.9996 /
+colour error0.62; recorded finite L/S pulses and5471/5486 show camera/locomotion.
+Later6201 shows a coherent guard/room view. Both marks settings render this phase
+coherently; no persistent marks-specific geometry/light defect is reproduced.
+R12 comparison is complete; do **not** introduce `none/load/select` emitter bisects.
+
+111 resource/74 nonbusy snapshot samples: snapshots last265 active+14 pooled MiB
+(last nonbusy sample, not end-of-run atomic state); PSS9169.1 peak→9158.1 last,
+swap0; textures9026→7714/upload2310→870 MiB; tileheaps2912 MiB,46255/46592
+assigned, no idle heap. Card/hash bytes0 throughout. Snapshot copying totals
+1498165.6 MB. Late interval medians copy-back105.55 / prepare178.25 ms/f,
+versus marked20.5 /54.45; final interval frame450.7 vs202.35 ms is not a
+controlled frame-weighted FPS ratio. Ordinary late CPU profile has19491 samples:
+memmove35.73% +slice comparison25.00% self; its190–220 s timing is earlier than
+the final600 s view. Keep **marks on**, **sweep off**, budgets unchanged. Reduced
+snapshot RAM has a demonstrated high copying cost, not a free baseline win.
+
+### Remaining marked frametime: timestamp attribution next
+
+Marked034400's last10 interval medians include123.85 ms labelled on-GPU in
+202.35 ms/frame; the source measures host Execute/wait elapsed time there, not
+individual shader execution. Existing `VICTORY_GPU_TIMING` already records GPU
+timestamps before noted commands and aggregates them by command/pipeline. Reuse
+that diagnostic for one300 s baseline observation after the existing host-clock
+test and unchanged full-key/config checks; no new profiler/driver is needed.
+It intentionally waits each list and allocates query readbacks/notes, so its
+memory/FPS cannot be compared directly with the normal baseline. Keep DRED/STEP,
+pipeline skipping, marks-off and sweep out of this diagnostic. Its falsifiable
+output is nonzero named command timings in the observed scene, not a speedup.
