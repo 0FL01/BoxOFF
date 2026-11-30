@@ -860,8 +860,42 @@ completed at300 s (124), observers/profilers0/0 and no concurrent build:
   **1075→542 MiB**, while textures of64 KiB each total541→705 MiB. These are live
   wrapper allocation figures, not a second independent DRM-residency total.
 
-The read-only diagnostic increment is runtime-validated; allocation, GPU fences,
-32-frame retirement and all pools remain unchanged. Next is the **separate
-WRITE_MARKS=0** run with the same binary/census and matching prepared namespace
-to measure the snapshot/filter tradeoff. No unsafe age-only sweep, forced card
-placement or default change; original-RT/xmem packages remain deferred.
+The read-only diagnostic increment **1443e77** is runtime-validated and pushed;
+allocation, GPU fences, 32-frame retirement and all pools remain unchanged.
+No unsafe age-only sweep, forced card placement or default change;
+original-RT/xmem packages remain deferred.
+
+### Isolated write-marks comparison: retention buys less copying
+
+`night-memory-marks-off-025627` completed at **300 s (124)**, observer/profiler
+**0/0**, using the same v2 diagnostics executable and prepared marks-off
+`261fa3ce7c86b0a8` target. No build overlapped profiling; one prompt-matched
+process-contained Enter is recorded at23.253 s. Baseline is marked024511:
+
+| Measurement | Marks on | Marks off |
+|---|---:|---:|
+| Active sparse snapshots, final nonbusy sample | 891 MiB | 4 MiB |
+| Free tile-snapshot pool, final nonbusy sample | 0 MiB | 269 MiB |
+| Process PSS peak / last | 9811.6 / 9003.4 MiB | 9334.2 / 8637.6 MiB |
+| Process swap peak | 0 MiB | 57.6 MiB |
+| Cumulative newly copied snapshot bytes | 934.5 MB | 664079 MB |
+| Last10 interval median copy-back | 17.9 ms/f | 185.6 ms/f |
+| Last10 interval median copy-back volume | 38.25 MB/f | 40.8 MB/f |
+
+The on-arm declares about1.78 TB of overlapping sparse write ranges yet reuses
+its retained snapshots. With marks off, `copy_back_done` drains those snapshots;
+the next submission re-copies them and copy-back must compare unfiltered ranges.
+Its late30 s profile has **22399 samples, zero lost**: `sse2_memmove` **40.98%**
+plus `slices_equal_avx2` **28.24%** self CPU. The lower sampled RAM is therefore
+not a free memory optimization, nor evidence that891 MiB was a leak. Scene
+progression differs substantially, so neither frame medians nor whole-run PSS
+differences establish a controlled same-scene performance/memory ratio.
+
+Both runs have recognizable hands-up frames. The marked run subsequently
+reaches a blown-out car-interior phase; the slower marks-off run has not reached
+that camera phase within300 s. It would be invalid to call the earlier, clearer
+marks-off frame a correctness fix. A separately bounded **600 s** marks-off
+extension is now running specifically to capture that phase and its longer
+memory trend (captures350/450/550 s, third census560 s). Keep marks on as the
+baseline default; no local emitter defect is established and no `none/load/select`
+bisect is justified from the current mismatched images.

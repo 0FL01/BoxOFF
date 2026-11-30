@@ -206,8 +206,8 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Primary evidence: configuration semantics and isolated runtime metrics.
   - Status: not_applicable
   - Evidence: isolated ignored config changes only the budget, shares verified
-    baseline key d31e24d39693c6e1 and prepared cache. Need actual card placement
-    evidence before attributing any effect to this cap (not total Shadow count).
+    baseline key d31e24d39693c6e1 and prepared cache. Applicability is based on
+    actual card placement/bytes, not the total committed-Shadow count.
     Actual 024511 baseline now measures CARD_BYTES and card hash bytes as exactly
     zero in all55 samples, matching source sparse-buffer routing and absence of
     card-engine/placement logs. Thus a1024 budget run is a no-op for this workload;
@@ -424,17 +424,32 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   flow tracing finds an additional concrete RAM-accounting gap: pool_bytes()
   counts only free large POOL buffers, not live sparse snapshots or TILE_POOL.
   With WRITE_MARKS filtering, copy_back_done deliberately retains s.before.
-  Nonblocking active/pooled tile snapshot bytes are now added to this uncommitted
-  diagnostic batch; serialized release/diagnostics v2 builds/configs, exact
+  Nonblocking active/pooled tile snapshot bytes are included in1443e77;
+  serialized release/diagnostics v2 builds/configs, exact
   baseline/marks-off target keys and binary/PDB SHA manifests pass in external
-  boxon-night-memory-evidence-v2 (v1 retained). Marked memory-baseline-024511 is
-  completes at300 s (124), observers0/0:55 resource samples,52 nonbusy snapshot
+  boxon-night-memory-evidence-v2 (v1 retained). Marked memory-baseline-024511
+  completed at300 s (124), observers0/0:55 resource samples,52 nonbusy snapshot
   samples, live sparse snapshots grow to891 MiB while both idle pools are0.
   Both memory-only census requests consumed:40 groups+summary each, no target
   dump files. Card/hash bytes are0 throughout; R14 current-baseline no-op.
-  Next is the already-requested isolated R12 marks-off comparison with this same
-  binary/census and its prepared261fa3ce7c86b0a8 namespace, before inventing
-  another cache/eviction mechanism. Keep SWEEP_TILES/card settings unchanged.
+  Diagnostic increment1443e77 is pushed. The already-requested isolated R12
+  memory-marks-off-025627 arm completed at300 s (124), observers0/0, with this
+  same binary/census and prepared261fa3ce7c86b0a8 namespace. Snapshots last:
+  4 MiB active+269 pooled versus891 retained; PSS peak9334.2 versus9811.6 MiB.
+  Cost:664079 MB new snapshots versus934.5 MB, copy-back interval median185.6
+  versus17.9 ms/f; 69.22% late self CPU is memcpy+slice comparison. Keep marks1
+  default for now; no shader-emission defect has been isolated.
+  IMPORTANT visual alignment: both arms have coherent hands-up frames. Marked
+  arm later has blown-out car interior; slower marks-off has not reached that
+  same camera phase within300 s. Do not infer a marks correctness fix from
+  mismatched frames. Next run is specifically600 s marks-off (allowed maximum)
+  to capture that interior phase and longer memory trend, not a new policy.
+  Captures350/450/550 s and memory sampling extended accordingly. If the same
+  fault persists, do NOT start none/load/select emission bisect. No builds or
+  second game during this bounded comparison. Keep SWEEP/card unchanged.
+  Baseline sparse-write
+  counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
+  retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
   Current complete baseline has no card-engine-ready/placement log; source
   routes default sparse buffers around CardState. A card-budget run without
   actual live card bytes would be a misleading no-op.
