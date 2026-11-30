@@ -194,6 +194,17 @@ of this counter's covered walks. These are page visits avoided, not equivalent
 bytes of data copied or an FPS win. A fresh clean A/B/A on the same binary is
 the performance test.
 
+The first `cold-aba-A` had **124 nonneutral live GameInput pad samples** and
+zero requests from our observer. It did not preserve the stationary camera and
+was rejected before B, not a cold-skip failure. The replacement comparison
+uses the existing neutral slot-4 replay with a gate that stays closed to omit
+the live GameInput source, without changing desktop input or runtime code.
+Only the fresh prompt may enqueue `Enter` through `VICTORY_KEYS_FILE`; require
+the zero-event gated-replay log, the one consumed request, no gate opening or
+host fallback, and the same post-tutorial room. Existing replay selects instead
+of the recording wrapper, so these runs use replay/request logs, not an absent
+input recording, as their startup evidence.
+
 ## P2: decision from the existing capture
 
 Coarse aggregation is done. Both SE are partial; the third combined decoder
@@ -298,3 +309,18 @@ No live title page is instrumented. First require an exclusive
 section/page-generation lease spanning landing, alias publication, kernel I/O
 and remap. A callback after `write_beside` alone cannot pin the title VA or
 establish the access denominator.
+
+The production audit narrows the first cohort to ordinary, non-whole,
+non-placed section pages with one indexed title view and a stable side alias.
+Current mapping notification arrives **after** the new view is accessible;
+cancel by source section/page before alias publication and by VA/generation
+before unmap or remap. `write_beside` releases the physical-map read lock before
+the copy. Physical writers and live kernel I/O also need a pre-operation
+exclusion through actual completion; the current timed writable pin and host
+passthrough cannot establish it. Safe-copy VEH and sparse read helpers may
+consume or skip a protected read, so their accesses must use the alias or
+disarm before even querying the title view. Do not add a second independent
+VEH or acquire `PHYSICAL` or submission locks from a fault handler. The next
+safe measurement is a passive census of confirmed eligible eager landings,
+with no protection changes; actual armed versions and attributed reads remain
+a separate denominator after the lease and closed I/O boundary are proven.
