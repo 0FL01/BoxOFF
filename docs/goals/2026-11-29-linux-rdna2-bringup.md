@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
-Status: active objective; execution paused by user after the current round
+Status: active objective; architecture work resumed by user in the linked goal
 Source: user P0–P5 compatibility/Quick Boot work packages, R7–R23 follow-ups and Performance R&D pivot
 Last updated: 2026-11-30
 
@@ -27,6 +27,13 @@ contract before changing runtime, driver, input, caches or profiling scope.
 | [Material history](linux-rdna2-bringup/history.md) | Completed milestones, superseded approval boundaries and historical limitations |
 | [Technical evidence log](../linux-rdna2.md) | Earlier source comparisons, preparation commands and detailed dated measurements |
 
+## Current execution authority
+
+The 2026-11-30 user directive resumes autonomous profiling/implementation and
+explicitly expands memory/submission architecture scope. Follow the
+[GPU memory architecture goal](2026-11-30-gpu-memory-architecture.md) for current
+execution; the closed round below remains historical evidence, not a pause.
+
 ## Current state
 
 - **Open outcomes:** R11 physical memory/streaming, R22 usable hardware analysis
@@ -52,14 +59,14 @@ contract before changing runtime, driver, input, caches or profiling scope.
   draws. See [P0 evidence](linux-rdna2-bringup/performance-rd.md#p0-reference-identities-and-measurement-protocol).
   It is not a controlled speedup over the older 4K diagnostic/RGP run or a
   hardware ceiling. CPU copying and GPU work remain; trace findings are leads.
-- **Execution:** the user paused work before choosing a different vector.
-  Standing authorization to launch, profile and prototype without asking again
-  does not override the pause. Overnight timers remain closed.
+- **Execution:** resumed under the architecture goal above. Overnight timers
+  remain closed; the earlier performance round is retained as historical evidence.
 
 ## Current checkpoint
 
-See the [round closeout](linux-rdna2-bringup/performance-rd.md#current-checkpoint).
-No new work is queued. Open outcomes remain open; the next vector is not chosen.
+See the [architecture checkpoint](2026-11-30-gpu-memory-architecture.md#current-checkpoint).
+The [round closeout](linux-rdna2-bringup/performance-rd.md#current-checkpoint)
+documents the previous round. Open outcomes remain open.
 
 ## R&D handoff
 

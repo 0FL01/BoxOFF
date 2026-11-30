@@ -6,7 +6,9 @@
 
 Source: user P0–P5 compatibility/Quick Boot/donor work packages and subsequent
 R7–R23 instructions. The [Performance R&D pivot](performance-rd.md) records
-the latest P0–P3 outcomes and working order. Later explicit user decisions
+the closed P0–P3 round. The [GPU memory architecture goal](../2026-11-30-gpu-memory-architecture.md)
+records the later user-directed resumption and expanded architecture envelope.
+Later explicit user decisions
 supersede earlier launch and driver restrictions; historical experiment notes
 are not current instructions.
 

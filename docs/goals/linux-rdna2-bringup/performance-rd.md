@@ -2,7 +2,11 @@
 
 [Bring-up index](../2026-11-29-linux-rdna2-bringup.md) · [Execution constraints](contract.md#constraints)
 
-## Current checkpoint
+## Closed-round checkpoint (historical)
+
+The later user directive resumed work under the
+[GPU memory architecture goal](../2026-11-30-gpu-memory-architecture.md).
+The pause and absence of queued work below describe this closed round only.
 
 **Execution paused by user.** The current round, including the final
 `COLD_SKIP` series, is closed. No run, build, profile, prototype, or automation
