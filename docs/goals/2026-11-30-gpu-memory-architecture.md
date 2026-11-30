@@ -56,6 +56,27 @@ change the user's default device or silence unrelated applications. Record this
 protocol change when comparing to earlier sound-enabled runs; obtain a matching
 quiet control rather than attributing an audio-routing difference to rendering.
 
+```sh
+sh tools/perf/mixer-muted-run.sh --log "$run_audio_log" -- \
+  bash "$architecture_root/launch.sh" "$unique_run_label" probe
+```
+
+It creates a private low-priority mixer sink, sets volume0% **and** mute before
+exec, routes inherited Pulse clients there and monitors both new/replacement
+streams via `pactl subscribe`, setting their own mixer volumes to0 too. It does
+not alter the default device or other applications. Mixer/setup failure blocks
+launch; cleanup touches only its own module. The shell entry embeds standard-
+library Python to follow the repo's text-tool asset policy; POSIX stdin is EOF,
+which does not affect game RawInput/KEYS_FILE. The active external launcher also
+rejects execution without the matching zero/muted mixer identity.
+
+Six final-shell tests passed, including sequential loading/world silent playback
+with different PIDs, reset attempts, exit/signal propagation and fail-closed.
+Default Bluetooth73% and unrelated Brave65%/unmuted were preserved. Evidence:
+external `audio-sequential-evidence-t6xbm2pk/summary-shell.json`. Actual Wine game
+stream replacement still must be checked on the next quiet world run (R4 remains
+in_progress until that witness, not silently claimed from native dummy playback).
+
 ## Source and user guidance
 
 Archive: `boxon-architecture-donors-2026-11-30.zip`, SHA-256
