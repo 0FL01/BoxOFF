@@ -4,6 +4,11 @@ Status: active
 Source: user architecture/R&D directive, 2026-11-30; supersedes the previous research pause
 Last updated: 2026-11-30
 
+**Execution paused by user at round closeout.** The latest instruction is
+“завершай раунд и делай cleanup и коммит пуш”. No game, benchmark, prototype,
+driver build or automation is queued. The FPS objective remains unfinished;
+standing earlier launch permission does not override this pause.
+
 ## Objective and required outcomes
 
 - R1 — Reach stable **10–15 rendered FPS first**, then pursue **20–30 FPS and
@@ -14,16 +19,18 @@ Last updated: 2026-11-30
   measurement or an assertion that the complete title workload renders.
 - R2 — Reconcile donor research with current main, investigate independently via
   `general`, and run real profiling/prototypes/low-level benchmarks.
-  Status: in_progress. Six initial independent vectors launched; see checkpoint.
+  Status: verified for this research round. Independent RECON, actual CPU/GPU/
+  Win32/native transport gates and archive reconciliation are recorded below.
 - R3 — Implement and review confirmed improvements, commit/push accepted changes
   to main, build the current production executable, and preserve measured gains,
   failures, bottlenecks and reproducible next actions across sessions.
-  Status: in_progress. No new optimization accepted yet.
+  Status: in_progress for the FPS objective. Physical-owner correctness foundation
+  and mixer launcher are committed/pushed; no FPS optimization was adopted.
 - R4 — All subsequent game launches must be silent **through the mixer**, with
   volume0 for both the loading audio process and its replacement on transition
   to the3D world (user follow-up,2026-11-30). Preserve audio of other applications;
   do not disable/emulate away game audio to manufacture performance.
-  Status: in_progress. Primary evidence: prelaunch mixer0 gate, event-driven
+  Status: verified (launcher and first complete quiet world run). Primary evidence: prelaunch mixer0 gate, event-driven
   observation of both owned streams/processes and their zero-volume/mute state.
   Two-stage silent dummy playback validates the launcher, not the game transition.
 
@@ -74,8 +81,13 @@ Six final-shell tests passed, including sequential loading/world silent playback
 with different PIDs, reset attempts, exit/signal propagation and fail-closed.
 Default Bluetooth73% and unrelated Brave65%/unmuted were preserved. Evidence:
 external `audio-sequential-evidence-t6xbm2pk/summary-shell.json`. Actual Wine game
-stream replacement still must be checked on the next quiet world run (R4 remains
-in_progress until that witness, not silently claimed from native dummy playback).
+streams are now verified in the complete300s quiet world run `arch-pin-quiet-A`:
+audio streams #1 and #2 both routed to private sink28810,0%/0% and muted; no mixer
+errors, default Bluetooth device unchanged, private module unloaded. Both happened
+to use one Unix Wine PID in this run; coverage is by owned stream/marker, not an
+assumption that one process or one initial stream is sufficient. Evidence:
+external `arch-pin-quiet-A-mixer.jsonl` plus accepted world/image report. Keep the
+same monitoring on every subsequent launch.
 
 ## Source and user guidance
 
@@ -137,21 +149,91 @@ warning/early-return debt needs a safe transition, not unmapping live readers.
 
 ## Current checkpoint
 
-- R1/R2: build/pin current-main release, reuse the neutral-input/fresh-prompt/
-  fixed-room scene gate and own-save seed; establish current clean baseline.
-- Concurrent CPU-only RECON: physical backing; residency/copyback; submissions;
-  Vulkan/RADV; CPU/JIT/new vectors; reproducible gameplay harness. GPU tests are
-  serialized centrally to avoid interference.
-- Initial release baseline is accepted (table below). Next: compile and run the
-  retained physical-owner and physical-key invalidation regressions, and recheck
-  local marks with a load-before-OR shader and GPU clear (new revision, unbuilt).
-  The initial metadata prototype passed10 GPU/bitmap invocations and the room
-  gate; full-bitmap transfers impose a measured denominator of~30submits/frame.
-  A120s allocation-only layer qualification follows, not a performance sample.
-- Next discriminators: physical-owner eligibility before writable-local cohort;
-  per-word monotonic pin policy rather than millions of repeated atomic writes;
-  descriptor scratch allocation fixture. Component measurements/builds/game runs
-  remain serialized. No clean A/B/A speedup has yet been accepted.
+- **Round closed; do not resume automatically.** Stop instruction supersedes the
+  autonomous loop. All research agents were told to stop. Active B was interrupted
+  through its owned timeout (exit130), so no A/B/A or pin FPS claim is accepted.
+- Retained in main: `eb26ac9` research contract, `aba8584` tested stable physical
+  backing identity/alias invalidation foundation, `1ed5f8f` tested mixer launcher.
+  Foundation registration alone does not change GPU residency or payload copying.
+- All unaccepted runtime prototypes were removed from the worktree: trial census,
+  local marks/GPU clear, pin-word toggle and opt-in readback-order implementation.
+  They remain reproducible in external `round-closeout/unaccepted-prototypes.patch`
+  against `1ed5f8f`, SHA256
+  `2e171b156701b10212d318dae83a249a982895ccd50ab062458fbf2d47981229`;
+  `git apply --check` passed after cleanup. Separate donor/prototype packages below
+  are retained. No default-off experimental feature is being called a shipped gain.
+- Clean-source production build and final10 Win32 checks have passed. The round
+  closeout is finished; no further profiling, game run or experiment is queued.
+
+## Round closeout and performance verdict
+
+- Initial accepted reference: **156.35ms /6.40FPS**. Later quiet control A:
+  **145.50ms /6.87FPS**, prepare49.90, execute/wait79.00, copy15.65ms/41.25MB,
+  draws4,982/drops360.5; six clean intervals then a separate successful25s profile.
+  Room MAE1.431, no compiler/pipeline wait. The changed quiet protocol, pressure/
+  run history and drop workload mean **this is not an architectural speedup**.
+- B(PIN_WORDS1) was stopped at the user's closeout instruction before the full
+  accepted comparison. Its report is explicitly rejected (130), A′ was not run.
+  The large pin microbenchmark benefit therefore was **not promoted** to main.
+- **Measured cumulative architectural FPS gain: not established.** No accepted
+  game optimization, no stable10–15FPS milestone and no20–30FPS claim this round.
+  The retained code is correctness infrastructure and the requested mixer behavior.
+- CPU/GPU copying and~80–89ms host execute/wait remain major measured costs;
+  actual physical-buffer identity is now retained safely, but the new GPU-local/
+  shared backends are not integrated.35 unsupported recipes/dropped work remain.
+- Cleanup stopped the owned game and isolated-prefix Wine services; quiet modules
+  were unloaded. Disposable standalone Cargo build output, superseded silent-audio
+  fixtures and independent unbuilt Wine/VKD3D source copies were removed. Useful
+  source patches, benchmarks, pinned binaries, profiles, manifests, captures and
+  final audio evidence remain external. Original saves, caches, runtimes and system
+  drivers were preserved. Detailed manifests: `round-closeout/cleanup.json` and
+  `round-closeout/process-audio-cleanup.json`.
+- Removed581,505,542 logical bytes of disposable files (not a claim of identical
+  physical disk savings for reflink copies). Useful authored sources/results are
+  also bundled durably outside temporary storage:
+  `$HOME/.local/share/boxon/research/architecture-20261130/research-sources-and-results.tar.gz`
+  (1,217,633bytes/196files), SHA256
+  `42522820a992f43627e9da3203f05749d72cb7644449d5504de7572c61a24944`.
+  It excludes proprietary title assets, saves, captures and perf dumps; raw
+  external evidence remains at the recorded paths.
+
+## Final production artifact and checks
+
+- Binary: `target/x86_64-pc-windows-msvc/release/victory.exe`,17,989,632bytes.
+- SHA256: `ec4a198c4081c3e524472325bc445160393e096cad9a572b82f656c802c59982`.
+- Source: retained main code through `1ed5f8f`, **without** unaccepted prototypes;
+  the closeout commit changes documentation only.
+- `cargo xwin build --release --target x86_64-pc-windows-msvc -p victory`: PASS.
+- Final GPU+HLE Windows release test targets build: PASS. Clean-source rerun:
+  physical owners6/6 and physical-key invalidation4/4; mixer shell syntax: PASS.
+- Earlier full prototype gates are evidence for archived prototypes, not extra
+  features in this executable. Final binary was not used for another game run
+  after the user ordered the round stopped.
+- Build/binary/check manifests: external `round-closeout/production-binary.json`,
+  `production-build.log`, `final-tests-build.*`, `final-physical-*-tests.log`,
+  `final-validation.txt`. Owned isolated-prefix Wine services stopped after checks.
+
+## Resume handoff (only after a new user instruction)
+
+1. Read this closed-round verdict and the exact artifacts before repeating a
+   rejected/incomplete experiment. Re-establish a matched quiet release control.
+2. Physical-owner foundation is verified; prototype writable-local eligibility
+   first. `eager-local/candidate.patch` is substantial **unbuilt/unreviewed** code,
+   not an accepted backend. WHOLE exclusion, alias publication and the candidate's
+   unresolved permanent alias-seal policy remain review gates.
+3. Existing Win32 section imports are proven broken; the isolated
+   `transport-probe-20261130-recon-a/section-bridge-20261130-a/` patches are source-only.
+   Reconstruct deleted independent source copies per `SOURCE_READY.md`/`CLEANUP.md`.
+   T0 exact-section byte gate precedes T1 external-compatible sparse bindings;
+   neither was built/run. See also `shared-backing-sparse.md`.
+4. Tested readback-order prototype and its real legacy counterexample are archived;
+   same-list/FIRST/alias qualification restrictions remain. Sparse metadata demand
+   design in `metadata-bench/sparse-followup/` must retain unconsumed bits and
+   confirmed retirement; naive subset-copy plus full reset is unsafe.
+5. CPU alternatives: per-word pin helpers have strong component evidence but
+   incomplete game A/B/A; descriptor scratch fixture355cases preserves owners and
+   removes5allocs/call for tested small batches, not proven frame latency. Do not
+   retune the common pool from the negative cap4 result.
 
 ## Measurements — current round
 
@@ -197,16 +279,18 @@ interleave controls rather than attributing drift to an architecture change.
   Boxon read-check functions and unchanged historical Leonida planner: legacy
   first X=1 instead of10; annotations **and** segmentation yield10. 17 oracle
   checks, 6 primitive checks and 12 Leonida checks pass; explicit legacy witness
-  fails as expected. This is **not a production/GPU integration regression** or
-  a demonstrated cause of current scene corruption. Evidence: `dependency-oracle/`
+  fails as expected. This initial model was **not a production/GPU regression**
+  or a demonstrated cause of current scene corruption. A later archived real-D3D
+  regression also reproduced the legacy order and passed the proposed split;
+  it is not enabled in retained main. Evidence: `dependency-oracle/`
   under the round root. Same-list dependencies require a separate recording-time
   solution; list-boundary segmentation alone does not fix them.
 - Additional CPU leads: `FILL_WORKERS` currently gates entry to `in_parallel` but
-  does not cap its pool fanout; a standalone production-derived benchmark is being
-  prepared. Historical `comm=title-main` combines30 TIDs: do not mistake it for a
+  does not cap its pool fanout; the standalone production-derived benchmark was
+  subsequently completed below. Historical `comm=title-main` combines30 TIDs: do not mistake it for a
   single-thread66% bottleneck. Topology parser reads Relationship as Size, but its
   logical/2 fallback happens to equal8 on this host; not a current FPS hypothesis.
-- Current-main release SHA-256:
+- Initial `65dc1eb` release SHA-256:
   `4f37f9079cdddcb98e744f2dacfa817346e1c59dde8e29d141fe4eccf806daeb`.
   Translator source unchanged since `2d4de1c`; actual empty-path probe confirms
   key `eb959ad9b1480a43`, lanes32–64/full views/native16. Isolated exact-namespace
@@ -239,24 +323,27 @@ interleave controls rather than attributing drift to an architecture change.
 - Low-level locality benchmark now has two distinct interpretations: unconditional
   atomic stress is an upper bound; subgroup-coalesced **load→skip→atomic** models
   actual emitter fast path with600/1,000 page bits and repeated dispatches. CPU
-  reference448/448; GPU qualification pending. Do not infer actual atomics from
+  reference448/448; subsequent GPU runs pass528samples/40cases, including zero
+  repeated atomics. Local loses10/12 reset-outside cases; see `metadata-bench/RESULT.*`.
+  These sub-ms mechanism results are not a game prediction. Do not infer atomics from
   broad declarations or predict FPS from the stress result. Sources and commands:
   `metadata-bench/{README.md,PRELOAD.md}`.
-- Physical-backing refinement under review: a retained Section+slice owner may
+- Physical-backing refinement: a retained Section+slice owner can
   allow refresh and eager landing against stable physical identity rather than
   blocking guest VA remap across DMA. Page-number reuse allocates a new Section;
   keeping an old Arc must not be confused with keeping a GPU tile slot/version.
   All refresh reads and landing writes would have to use the captured physical
   owner, never re-resolve numeric VA; short own-view locks, no lock across waits.
-  This is an unimplemented hypothesis, not a substitute for alias/CPU epoch proof
-  required by demand materialization.
+  The owner foundation is implemented/tested below; a complete GPU-local adapter
+  remains an unbuilt candidate, not a substitute for alias/CPU epoch proof needed
+  by demand materialization.
 - **Metadata hardware gate:**10 explicit Windows D3D12/bitmap invocations pass
   (merged/split, repeats, CPU-forced bits, query writes, empty lifecycle and
   async/relay fallback). First prototype EXE SHA
   `1a191806a74cc4892ad54f7c03428a44d3fd7839a9f055ad248be88eb3f66eb8`.
   Evidence: `marks-gpu-tests/`. These tests used raw atomics; root strengthened
-  their HLSL to load-before-OR after qualification, so the new test source still
-  needs rebuilding/rerunning. No claim that cfg(test) tests exercise production
+  their HLSL to load-before-OR after qualification; that revision subsequently
+  passed the foundation/combined GPU gates. No claim that cfg(test) tests exercise production
   copy-back filtering.
 - **Metadata game qualification Q:**300s/124, image/input/disarm gates pass,
   room MAE1.611; frame159.50ms, prepare49.35, execute/wait87.85, back21.85ms/
@@ -319,9 +406,26 @@ interleave controls rather than attributing drift to an architecture change.
   new sealable sections, fd/type/bounds validation and no silent fallback,
   before any AnyPS5-style pool cache or game adoption. Native byte PASS alone
   did not establish this Wine contract.
+- **Archived ordering GPU gate:** Windows release typecheck,12 pure planner checks,
+  real-D3D separate control/legacy-negative/joined/owned regression, same-list
+  refusal and4 combined ordering+GPU-clear/preload checks pass. It deliberately
+  rejects unsupported same-list/FIRST/bindless cases and is not a complete enabled
+  scheduler. Evidence: `ordering-tests/` and `dependency-oracle/integration/`.
+- **Pin component evidence, not shipped:**89million logical visits/5threads,
+  old per-tile atomic90.048ms wall/440.486ms CPU-sum, per-word atomic4.944/22.591,
+  production load-skip0.823/3.541; identical bitsets/new-pin counts,4 native and4
+  Windows tests. Old benchmark consumes a return count ignored by census-off
+  production, so codegen/timing are not an exact game forecast. Cold includes
+  repeats, not pure first-touch. Evidence: sibling `boxon-pin-words-20261130/RESULT.md`.
+- **Descriptor fixture, not shipped:**355 parity configurations pass; tested
+  sizes1–256 remove5allocations/call after warm-up with equal clone/drop counts;
+  sizes257/1024 still allocate5times and request8.99% more bytes. Counting fixture
+  elapsed0.264s is not latency. No actual game histogram/FPS comparison. Evidence:
+  `allocation-reuse/RESULT.md` and its pinned run outputs.
 
 ## Completion
 
-Not complete. No current-round FPS improvement claimed. Final report must include
-measured cumulative gain versus this round's initial equivalent-scene baseline,
-accepted/rejected architectures, remaining bottlenecks, commits and release binary.
+Not complete: **paused at the user's request**, not externally blocked or declared
+successful. No current-round FPS improvement claimed. The round closeout records
+accepted correctness/tooling changes, measured failures, remaining bottlenecks,
+preserved candidates and final build evidence; resumption requires a new instruction.

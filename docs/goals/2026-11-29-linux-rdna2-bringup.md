@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
-Status: active objective; architecture work resumed by user in the linked goal
+Status: active objective; execution paused by user after the architecture round
 Source: user P0–P5 compatibility/Quick Boot work packages, R7–R23 follow-ups and Performance R&D pivot
 Last updated: 2026-11-30
 
@@ -29,10 +29,11 @@ contract before changing runtime, driver, input, caches or profiling scope.
 
 ## Current execution authority
 
-The 2026-11-30 user directive resumes autonomous profiling/implementation and
-explicitly expands memory/submission architecture scope. Follow the
+The 2026-11-30 architecture directive expanded memory/submission scope; the later
+user instruction closes that round with cleanup/commit/push and pauses execution.
+Follow the
 [GPU memory architecture goal](2026-11-30-gpu-memory-architecture.md) for current
-execution; the closed round below remains historical evidence, not a pause.
+state; earlier closed rounds below remain historical evidence. No experiment is queued.
 
 ## Current state
 
@@ -59,8 +60,9 @@ execution; the closed round below remains historical evidence, not a pause.
   draws. See [P0 evidence](linux-rdna2-bringup/performance-rd.md#p0-reference-identities-and-measurement-protocol).
   It is not a controlled speedup over the older 4K diagnostic/RGP run or a
   hardware ceiling. CPU copying and GPU work remain; trace findings are leads.
-- **Execution:** resumed under the architecture goal above. Overnight timers
-  remain closed; the earlier performance round is retained as historical evidence.
+- **Execution:** paused by the latest user instruction after the architecture round.
+  Overnight timers remain closed; no game/build/profiling loop should resume on
+  standing authorization alone.
 
 ## Current checkpoint
 
