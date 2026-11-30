@@ -18,6 +18,8 @@ Linux 6.12.113, Rust 1.95.0 (installed; donor pins 1.98.1), unchanged donor lock
 
 [`tools/research/umem-lookup-probe.rs`](../../tools/research/umem-lookup-probe.rs) compares the actual donor radix source to a 64 KiB flat-index candidate, with radix fallback for mixed units. Eight million exact query comparisons, 16 paired timing rows, unchanged record checksums. See [raw lookup measurements](../learnings/boxon-cutover-lookup.md). Prototype uses stable mapping snapshots only, not live concurrent migration or production placement.
 
+Clean remote checkout at `00600dd` verified 555 tracked files with `cargo xtask policy` (PASS after moving temporary build/download outputs outside the repository); Bash/sh syntax checks passed. No `crates/victory-gpu/src/shadow.rs` remains. No GPU execution, target-machine launcher or input behavior was tested. All owned nc-lab temporary roots (about 1.4 GiB) were removed after evidence was recorded.
+
 ## First local run
 
 Use the new `tools/vktory.example.conf`, `tools/build-dxil-probe.sh`, `tools/build.sh`, and `tools/play.sh`; use a fresh native prefix/store/cache. Point at the user's own title and external BCPack table file. Existing Boxon binary, D3D12 shader cache and PSO book are not the new baseline. The donor's PE build currently requires its diagnostics feature. Preserve the private mixer-muted launch path for the game.
