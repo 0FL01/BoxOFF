@@ -538,6 +538,29 @@ fn title_read_into_gpu_only(at: usize, len: usize, call: &'static str) {
     }
 }
 
+/// Invalidate the request, not an exact produced-content interval. Even on a
+/// short read, EOF or failure, the previously opened tail may need rearming.
+fn invalidate_read(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // The host call has returned and kernel-write exclusion has been released: a live
+    // batch can rearm now, even if it consumed the opening note before the bytes arrived.
+    // Like DirectStorage's address destination, not a physical-page alias notice.
+    victory_gpu::title_memory_written(at, len, false);
+    #[cfg(test)]
+    READ_INVALIDATED.with(|observer| {
+        if let Some(observer) = observer.get() {
+            observer(at, len);
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ_INVALIDATED: std::cell::Cell<Option<fn(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -545,17 +568,23 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    // Opening guards / resolving the host function must not change a successful call's
+    // incoming last error (ReadFile need not set it on success).
+    // SAFETY: plain thread-local last error.
+    let incoming_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
     title_read_into_gpu_only(buffer as usize, len as usize, "ReadFile");
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
-    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
-    );
+    // SAFETY: plain thread-local last error.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(incoming_error) };
+    let done = host_read(file, buffer, len, read, overlapped);
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-    // shortcut: a read that goes on after the call (overlapped) is written
-    // into pages the kernel has locked by now: it lands all the same, but a
-    // refresh that guards its blocks before it does will not see it.
+    let synchronous = overlapped.is_null()
+        && !(done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING);
+    // Pending I/O is not fixed here: exclusion still ends at wrapper return,
+    // not actual completion. Do not block it or publish a final-write notice.
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
@@ -568,24 +597,52 @@ pub extern "system" fn ReadFile(
         }
     }
     drop(writing);
+    if synchronous {
+        invalidate_read(buffer as usize, len as usize);
+    }
     // SAFETY: as above.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
 }
 
-/// The host CRT reads large requests straight into the caller's buffer
-/// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// The host CRT can read straight into the caller's buffer through the kernel:
+/// leave its whole request open until it returns, then invalidate again. A short
+/// return counts complete items, not every modified byte (including a partial last
+/// item), so its requested extent is only a conservative invalidation bound.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    title_read_into_gpu_only(buffer as usize, size.saturating_mul(count), "fread");
-    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
-    )
+    // SAFETY: plain thread-local last error.
+    let incoming_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // Use the same CRT as fread, not Rust's errno or a different DLL's TLS.
+    let errno = host!("ucrtbase.dll", "_errno": extern "C" fn() -> *mut i32)();
+    let doserrno = host!("ucrtbase.dll", "__doserrno": extern "C" fn() -> *mut u32)();
+    // SAFETY: these CRT accessors return this thread's error cells.
+    let incoming_crt = unsafe { (*errno, *doserrno) };
+    let host_read =
+        host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let len = size.saturating_mul(count);
+    title_read_into_gpu_only(buffer as usize, len, "fread");
+    let writing = victory_gpu::kernel_writing(buffer as usize, len);
+    // SAFETY: restore the incoming state before the actual CRT call.
+    unsafe {
+        (*errno, *doserrno) = incoming_crt;
+        windows_sys::Win32::Foundation::SetLastError(incoming_error);
+    }
+    let items = host_read(buffer, size, count, stream);
+    // SAFETY: capture the host's result state before guard/notification work.
+    let (crt, error) = unsafe {
+        (
+            (*errno, *doserrno),
+            windows_sys::Win32::Foundation::GetLastError(),
+        )
+    };
+    drop(writing);
+    invalidate_read(buffer as usize, len);
+    // SAFETY: notification must not change errno, _doserrno or the host's last error.
+    unsafe {
+        (*errno, *doserrno) = crt;
+        windows_sys::Win32::Foundation::SetLastError(error);
+    }
+    items
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -795,6 +852,184 @@ mod tests {
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    /// Calls the real host implementations through the public wrappers, not a fake
+    /// read. Observe the completion seam so a pre-call note or ret*size regression
+    /// cannot pass just because the final buffer happens to contain the right bytes.
+    #[test]
+    fn synchronous_reads_invalidate_the_request_after_the_host_call() {
+        use std::cell::RefCell;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{
+            ERROR_INVALID_HANDLE, GetLastError, INVALID_HANDLE_VALUE, SetLastError,
+        };
+
+        thread_local! {
+            static NOTICES: RefCell<Vec<(usize, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn observed(at: usize, len: usize) {
+            // SAFETY: this test's destination holds the whole invalidation extent.
+            let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec();
+            NOTICES.with(|n| n.borrow_mut().push((len, bytes)));
+            // Make accidental status leakage from post-call notification deterministic.
+            let errno = host!("ucrtbase.dll", "_errno": extern "C" fn() -> *mut i32)();
+            let doserrno = host!("ucrtbase.dll", "__doserrno": extern "C" fn() -> *mut u32)();
+            // SAFETY: this thread's CRT error cells and last-error state.
+            unsafe {
+                *errno = 91;
+                *doserrno = 92;
+                SetLastError(0xfedc);
+            }
+        }
+        struct Observing;
+        impl Drop for Observing {
+            fn drop(&mut self) {
+                READ_INVALIDATED.with(|o| o.set(None));
+            }
+        }
+        let _observing = Observing;
+        READ_INVALIDATED.with(|o| o.set(Some(observed)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync-read.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+
+        let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+        let reference = std::fs::File::open(&path).unwrap();
+        let actual = std::fs::File::open(&path).unwrap();
+        // More than one 64-KiB guard block: a prefix-only completion notice would
+        // leave the untouched tail out of the live renderer's next rearm request.
+        const READ_REQUEST: usize = 2 * (64 << 10);
+        let (mut expected, mut out) = (vec![0xaau8; READ_REQUEST], vec![0xaau8; READ_REQUEST]);
+        let (mut expected_n, mut n) = (0, 0);
+        // SAFETY: only setting/reading this thread's last error.
+        unsafe { SetLastError(0x1234) };
+        let expected_ret = host_read(
+            reference.as_raw_handle(),
+            expected.as_mut_ptr(),
+            READ_REQUEST as u32,
+            &mut expected_n,
+            std::ptr::null_mut(),
+        );
+        let expected_error = unsafe { GetLastError() };
+        unsafe { SetLastError(0x1234) };
+        let ret = ReadFile(
+            actual.as_raw_handle(),
+            out.as_mut_ptr(),
+            READ_REQUEST as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        );
+        let error = unsafe { GetLastError() };
+        assert_eq!(
+            (ret, n, error, &out),
+            (expected_ret, expected_n, expected_error, &expected)
+        );
+        assert_eq!(n, 10);
+        assert_eq!(&out[..10], b"0123456789");
+        assert!(out[10..].iter().all(|&b| b == 0xaa));
+        NOTICES.with(|n| {
+            assert_eq!(
+                *n.borrow(),
+                vec![(READ_REQUEST, out.clone())]
+            )
+        });
+
+        // EOF modifies nothing, but every requested block was opened and needs the
+        // same full-range final notice after a renderer consumed its opening note.
+        unsafe { SetLastError(0x1234) };
+        let expected_ret = host_read(
+            reference.as_raw_handle(),
+            expected.as_mut_ptr(),
+            READ_REQUEST as u32,
+            &mut expected_n,
+            std::ptr::null_mut(),
+        );
+        let expected_error = unsafe { GetLastError() };
+        unsafe { SetLastError(0x1234) };
+        let ret = ReadFile(
+            actual.as_raw_handle(),
+            out.as_mut_ptr(),
+            READ_REQUEST as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        );
+        let error = unsafe { GetLastError() };
+        assert_eq!(
+            (ret, n, error, &out),
+            (expected_ret, expected_n, expected_error, &expected)
+        );
+        assert_ne!(ret, 0);
+        assert_eq!(n, 0);
+        NOTICES.with(|n| {
+            assert_eq!(
+                n.borrow()[1],
+                (READ_REQUEST, out.clone())
+            )
+        });
+
+        // A failed call has no trusted output count; rearm its request as well.
+        out.fill(0xaa);
+        assert_eq!(
+            ReadFile(
+                INVALID_HANDLE_VALUE,
+                out.as_mut_ptr(),
+                30,
+                &mut n,
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        // SAFETY: this thread's last error, restored after the observer clobbered it.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+        NOTICES.with(|n| {
+            assert_eq!(
+                n.borrow()[2],
+                (30, vec![0xaa; 30])
+            )
+        });
+
+        let host_fread =
+            host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+        let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
+        let feof = host!("ucrtbase.dll", "feof": extern "C" fn(File) -> i32);
+        let ferror = host!("ucrtbase.dll", "ferror": extern "C" fn(File) -> i32);
+        let errno = host!("ucrtbase.dll", "_errno": extern "C" fn() -> *mut i32)();
+        let doserrno = host!("ucrtbase.dll", "__doserrno": extern "C" fn() -> *mut u32)();
+        let open = || _wfopen(w(&path.to_string_lossy()).as_ptr(), w("rb").as_ptr());
+        let (reference, actual) = (open(), open());
+        assert!(!reference.is_null() && !actual.is_null());
+        let (mut expected, mut out) = ([0xaa; 30], [0xaa; 30]);
+        // SAFETY: the CRT's thread-local error cells; seed identically for both calls.
+        unsafe {
+            (*errno, *doserrno) = (71, 72);
+            SetLastError(0x1234);
+        }
+        let expected_ret = host_fread(expected.as_mut_ptr(), 3, 10, reference);
+        let expected_state = unsafe { (*errno, *doserrno, GetLastError()) };
+        let expected_flags = (feof(reference), ferror(reference));
+        unsafe {
+            (*errno, *doserrno) = (71, 72);
+            SetLastError(0x1234);
+        }
+        let ret = fread(out.as_mut_ptr(), 3, 10, actual);
+        let state = unsafe { (*errno, *doserrno, GetLastError()) };
+        assert_eq!((ret, state, out), (expected_ret, expected_state, expected));
+        assert_eq!((feof(actual), ferror(actual)), expected_flags);
+        assert_eq!(ret, 3);
+        assert_eq!(
+            &out[..10],
+            b"0123456789",
+            "the tenth byte is a partial item"
+        );
+        NOTICES.with(|n| {
+            assert_eq!(
+                n.borrow()[3],
+                (30, out.to_vec())
+            )
+        });
+        fclose(reference);
+        fclose(actual);
     }
 
     #[test]

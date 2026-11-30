@@ -18,12 +18,15 @@ Make native Vulkan memory ownership, lifetime, transport and placement correct a
     actual native capabilities, room progression/pictures and warm quiet A1 retained below.
 - R2 — Implement evidence-backed fundamental memory fixes; inspect reservation/raw-retirement and transport first.
   - Acceptance/evidence: relevant crate tests, hardware byte/lifetime checks and independent review; no new placement/migration claim without nonzero representative admission and complete consumer closure.
-  - Status: in_progress. Sparse-alias, raw-retirement cap and capacity-safe self reads are pushed.
+  - Status: in_progress. Sparse-alias, raw-retirement cap, capacity-safe self reads, queue idle,
+    mesh-feature dependency and synchronous file-read invalidation have bounded fixes.
     The real concurrent-allocation discriminator and room checks passed; broader
     transport/owner/coherence closure remains open.
 - R3 — Measure real gameplay correctness and performance against the initial native control, including streaming, tails and pressure; build, commit and push each qualified improvement to main.
   - Acceptance/evidence: production binary hashes, actual game checks, frame distributions, RAM/VRAM/GTT/PSS/swap/PSI, coverage and qualified comparison; commit/remote IDs.
-  - Status: in_progress. First original and sparse-candidate game/picture traces retained; they are diagnostic observations, not an ABBA speedup result.
+  - Status: in_progress. Original versus `9e729d0` production quiet ABBA is measured; both mean and
+    tails reverse paired direction. Continued production and representative streaming qualification
+    remain open. See [production comparison](../learnings/native-production-comparison.md).
 - R4 — Preserve architectural evolution, useful failures, limitations and an actionable continuation checkpoint.
   - Acceptance/evidence: this goal, referenced learnings and reproducible commands/metadata (no proprietary content).
   - Status: in_progress.
@@ -36,6 +39,7 @@ Make native Vulkan memory ownership, lifetime, transport and placement correct a
 - Own code/tools/docs/technical metadata may be committed. No game/SDK assets, shaders, screenshots, captures, tables or saves in Git. Title dump read-only; screenshots game window only; private mixer-muted route preserved.
 - User authorizes autonomous bounded experiments, launches, code changes, commits and push to main. No extra approval gate is invented. No universal FPS or memory-reduction promise.
 - Updated user instruction (2026-11-30): **at most three active subagents concurrently** ("Снизить до трёх саб агентов активных, фиксируй это и продолжай"). Research vectors remain queued; launch further waves only when a slot is free.
+- Updated user instruction (2026-12-01): as active agents finish, start subsequent calls as **fresh sessions** (no reused session ID) after the model change. Hand off via saved reports and patches; the three-agent limit is unchanged.
 
 ## Starting state and evidence
 
@@ -80,14 +84,16 @@ Further waves deepen measured leads and independently review implementations, co
 
 ## Current checkpoint
 
-1. Rebuild and hash-verify the now-qualified idle checkpoint in `bin/current`. Queue-idle
-   synchronization is separate from reader/semaphore detach.
-2. Compare the actual native gpuprof and one coarse RGP/SPM diagnostic before changing headroom or
-   placement. D1 found no unadopted arena blocks in its analysis window; p99/convoy exposure remains open.
+1. Rebuild and verify `bin/current` against D5's immutable `E/bin-syncmesh` after landing both
+   D5 fixes. Original-versus-`9e729d0` quiet ABBA is complete; no repeatable gain established.
+2. D4 coarse RGP overflowed SQTT. Seek a bounded counter path independent of SQTT, or a verified
+   locality/traffic A/B, before changing headroom or placement. D1 found no unadopted arena blocks;
+   gpuprof alone cannot rank memory latency, and p99/convoy exposure remains open.
 3. Keep the private buffer-backed prototype and production Vulkan limit separate. A blind 128 GiB
    RADV advertisement and a flat-only segmented application change both have concrete correctness gaps.
-4. Close reader/semaphore destruction, then proceed on evidence for subrange lifetime and I/O;
-   synchronous invalidation does not establish pending-I/O or generation closure.
+4. The standalone reader receipt now passes on card. Close failed sparse publication and its
+   renderer error handling before integrating the receipt into native shutdown. Pending I/O,
+   subrange lifetime and content generations remain open.
 
 Replan on validation/byte/lifetime failure, device loss, lost progression, mixer failure, or unsafe pressure. Stop own run and preserve evidence, never replace missing counters with zero. Current spare memory and pre-existing swap are host state, not attributed to Boxon without deltas.
 
@@ -102,13 +108,14 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 
 ## Current state
 
-- Pushed hardware/game-qualified runtime: `a924493` (lifecycle), after `823650f` tools and `7d34f96` sparse repair.
+- Pushed hardware/game-qualified runtime: `9e729d0` (queue idle), after `d51ac71` (self reads),
+  `a924493` (lifecycle), `823650f` (tools) and `7d34f96` (sparse repair).
   Immutable A=`E/bin-sparse`, B=`E/bin-lifecycle`; tools have16 passing fixtures/review.
 - Lifecycle/RAII and nonblocking summary are committed. CPU22/22, GPU13/13,
   sparse14/1 ignored, vkback144/3 ignored, policy6/6; old broad-suite alignment/idle diagnostics remain explicit.
-- Production `~/.local/share/boxon-native/bin/current` rebuilt at `a924493`: all5 main binaries are
-  byte-identical to qualified B (see `qualification.json`). Native `.so` SHA-256
-  `5918587060ad957e427d40f6608d9c614dad9cdd3628f58e8967e17fc782fa95`. Original input WIP remains separate.
+- Production `~/.local/share/boxon-native/bin/current` rebuilt at `9e729d0`: all five binaries are
+  byte-identical to qualified `E/bin-idle` (see `qualification.json`). Native `.so` SHA-256
+  `549243388d3a27b48b9d7b5dbf84c6667a8dadf503cbbdaf66d729875b6b3516`. Original input WIP remains separate.
 - Actual cap discriminator: original512MiB versus fixed64MiB VRAM-kind for a64MiB cap,8/8 rounds each;
   fixed remainder448MiB follows existing WC-GTT fallback. Room picture run `20261201-000759` passed.
 - Quiet A1: `E/quiet/A1-sparse`,300s, zero fresh work in world90..180;51.3ms mean, p95/99=74.6/88.4ms.
@@ -121,8 +128,13 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   B p99 remained90.3–96.1ms versus A84.1–89.1ms: unresolved tail signal, no neutrality/gain claim.
 - Guard stops only the owned PID on8s below2GiB MemAvailable or above95% stock GTT use. PSS sampled
   after world190, outside rated90..180. No capture/trace/build in quiet windows. Max3 active subagents.
+- Original-versus-production ABBA (`C0A1`, `C0B1`, `C0B2`, `C0A2`) mean 55.5/50.6/51.2/48.4 ms,
+  p99 95.1/83.2/86.2/71.8 ms. B1 excludes one 51 ms fresh-pipeline frame; process swap/host PSI vary
+  substantially. No repeatable performance or memory saving claim. Full tails/pressure/provenance:
+  [production comparison](../learnings/native-production-comparison.md).
 - Ready separately: minimized per-type arena census 146 passed/3 ignored CPU + 6 policy;
-  synchronous-I/O final invalidation candidate (private host test in qualification).
+  synchronous-I/O final invalidation candidate passed the Windows build and 8 private Proton host
+  file tests (including its new regression). No native-bridge/busy-rearm or pending-I/O proof.
 - D1 owner diagnostic completed: `20261201-010213`, exit124, no captures, explicitly unrated.
   World90–180 has30 owner rows: callback arena31=adopted31 throughout (zero unadopted), umem11954 MiB,
   arena7936 MiB, other callback allocations2091–<2093 MiB. Same-client resident minus callback total
@@ -135,7 +147,30 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 - D2 `20261201-014120` used `E/bin-idle` (loaded Unix module verified), drew intro and room frames,
   had no pressure stop and cleaned up the private mixer. Child-only resize changed geometry but
   did not demonstrate parent-driven swapchain recreation; manual child restoration was attempted.
-  A rescued gpuprof frame was obtained; D2 is not a quiet performance comparison or teardown test.
+  One rescued gpuprof frame: 63.99 ms serialized marks, of which 41.57 ms dispatch, across 799 compute
+  hashes (largest 5.93% of that dispatch sum). Its two drains total 64.155 ms and change overlap;
+  no PCIe/cache counters or conclusion about RT, GTT latency, or whole-frame impact. See
+  `E/reports/native-gpuprof-result.md`. D2 is not a quiet comparison or teardown test.
+- D4r (`20261201-015438`) coarse RGP, instruction timing off, aborted on first SQTT overflow
+  32→64 MiB/SE at 766 MiB pre-trigger VRAM headroom. The pidfd watchdog sent TERM within 0.202 s of
+  arming; driver had already started reallocation. No usable capture or SPM counters, mixer restored.
+  Recomputed pre-trigger 20 s offline from nanosecond stamps: no recorded fresh shader work. Original
+  online 20 ms unit slip and initial Bash-vs-Zsh preflight rejection are preserved. No blind buffer
+  increase and no PCIe-saturation conclusion. `E/native-rgp/coarse1-bash/verified-pretrigger-20s.json`.
+- Stock counter audit: no AMDGPU PMU or Navi22 `pcie_bw`; that ABI elsewhere is only message-count
+  based. Public Navi22 RADV performance queries lack the GCEA I/O route in the stock list, and
+  query boundaries drain the GPU. A private fixed-size SPM-only prototype would measure GCEA
+  local/I/O request routes (not total wire bytes) without SQTT. See `E/reports/native-counter-alternative.md`.
+- The external SPM-only source patch now has an 8 MiB + 8 MiB fixed-ring component/export seam,
+  not a working present trigger. Navi22's existing stop workaround leaves counting enabled and
+  removing SQTT also removes a wait; a single-submit GCEA-only drain/retirement must pass on card
+  before any game capture. Static patch checks passed; no new counter samples yet. See
+  `E/reports/spm-only-candidate.md`.
+- Existing mapping spans expose a startup cost, not yet a steady-frame cause: D1/D2/D3 logged about
+  13.4–13.6 million earlier-run rewrites per run; reported `set_runs_before` spans sum to roughly
+  1.0 seconds of elapsed spans across threads, with 461–491 ms in one early reporting bucket.
+  The original lock-free reader fast path remains important; an update optimization needs a
+  paired cold-load comparison and must not regress hot lookup or hide sparse holes.
 - D3 `20261201-014825` verified **two** WSI recreations (1833×1002 then 1920×1008) and correct-looking
   room output before/after. KWin did not grant the exact requested target size, so the helper's
   exact-geometry assertion failed independently of the observed recreation. Repeated targeted
@@ -151,6 +186,44 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   32-bit transfer, descriptor range and index-count truncation. Separate-VA flat aliases preserve
   the sparse SSBO overlap without extra shader lookup instructions, but do not cover seam-crossing
   physical root vectors or ordinary vertex/index/view ranges. Neither shortcut is a production fix.
+- The isolated C0 worktree also leaves activation off: RADV reports 64 KiB sparse-buffer alignment
+  while umem accepts independent 4 KiB binds, offsets and unbinds. Rounding can replace or unbind
+  live neighbors. This affects the legacy oversized resource too. The prepared patch improves
+  projection/rollback/run bounds but creates no flat buffers; qualify a restricted component separately
+  from any truthful 4 KiB driver/caller contract. Vulkan's 64 KiB standard image shapes do not fix
+  the sparse-buffer block size; it comes from the actual per-buffer requirements. See
+  `E/reports/segmented-window-candidate.md` and `E/reports/sparse-granule-vulkan-contract.md`.
+- Independently, the narrowly fixed device-create candidate clears the unused mesh primitive shading
+  rate bit; both actual constructors pass with VVL loaded and no diagnostics, with no sparse windows
+  created by the probe. Production 128 GiB buffer valid-usage failure is unchanged.
+- Root synchronous I/O v3 preserves the existing request-wide notification (including untouched tails),
+  without reading the guest's output count. The real Windows-host test and full 8-test file module
+  passed in a private Proton prefix, umem CPU22/22, vkback146 passed/3 ignored, policy6/6. Combined
+  immutable `E/bin-syncmesh` passed D5 game smoke (`20261201-022129`, exit124): verified loaded
+  module, three visually checked room frames, scripted keys sent, no logged device loss or failed
+  sparse flush, mixer restored. It does not show that movement completed, compare FPS, or prove
+  native concurrent guard rearming. Mesh fix `d09fb63`; see [sync read](../learnings/native-synchronous-reads.md).
+- Reader-detach prototype is isolated at `E/reader-detach-candidate`; successful sparse-frontier
+  completion gates its destruction receipt. A follow-up owns and joins the Wine fence watcher and
+  closes native ingress, but **quarantines** the backend on exit: submitted-vs-reserved completion
+  and destructor failure handling are not yet proved. Do not merge unconditional retention as
+  graceful shutdown. The combined watcher is not built/run or wired into production. See
+  `E/reports/reader-detach-implementation.md` and `E/reports/reader-watcher-owner.md`. Independent
+  review also found premature fence EOF and remap-gate release on watcher failure. The separate
+  narrow `E/reader-core-run-01` passed 25 CPU tests and the on-card 128 MiB-window case with VVL
+  loaded and no reported diagnostics: actual A=100, reservation 101 discarded, old capture timeout
+  with charge retained/reattach refused, retry and receipt, separately numbered final unbind, fresh
+  B=1 on the same device. No production watcher/WSI teardown or full-size window proof.
+- The first same-device LINEAR attempt fails on dual-export binding: LINEAR `R32_UINT` accepts
+  `OPAQUE_FD`, but the allocation also requests `DMA_BUF`; VVL reports `09860` plus RADV's
+  unsupported-format warning before content assertions. An OPAQUE-only control would not qualify
+  production DMA-BUF transport. Raw logs: `E/linear-same-device-gtt-02.txt`.
+- Sparse send currently signals a failed batch's serial without executing its binds. This can
+  expose invalid bytes or falsely retire whole chunks and is independent of window geometry.
+  A checked failure-frontier candidate is isolated; successful publication must never mean
+  “submitted a replacement signal”. The prototype is held: the renderer can still wait an
+  unsubmitted serial and treat sparse OOM as device loss while earlier work may still run.
+  See `E/reports/sparse-failure-candidate.md`. Subrange reuse and post-error shutdown remain separate.
 
 ## Decisions and checkpoint history
 
@@ -190,12 +263,14 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   quota exhaustion or called an FPS improvement. Pushed as `d51ac71`.
 - 2026-12-01: independent idle review and targeted VVL 3/3 after merge; actual game-window parent
   resize and restore drove both swapchain recreations. Retain the queue-idle fix without claiming
-  reader detach or complete shutdown safety. Qualified `.so` SHA-256
+  reader detach or complete shutdown safety. Pushed `9e729d0`; rebuilt current with five matching
+  artifacts. Qualified `.so` SHA-256
   `549243388d3a27b48b9d7b5dbf84c6667a8dadf503cbbdaf66d729875b6b3516` (`E/bin-idle`).
 
 ## Completion
 
-Not complete. No new memory optimization, game FPS improvement or production promotion is claimed yet.
+Not complete. Bounded correctness fixes and qualified production checkpoints do not establish
+an FPS gain, a physical memory reduction, or full residency/ownership closure.
 
 ## Original user request (verbatim)
 
