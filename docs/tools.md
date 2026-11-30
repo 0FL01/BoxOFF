@@ -152,6 +152,33 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 
 ## Memory and streaming
 
+### Low-overhead process/DRM/pressure telemetry (Phoenix)
+- **Answers:** how one verified Linux renderer PID's RSS/swap, DRM requested/resident
+  memory, whole-device VRAM/GTT and host PSI evolve, with collection cost and missing-data evidence.
+- **Where:** [`tools/research/phoenix-memory/`](../tools/research/phoenix-memory/README.md);
+  self-contained Python standard library, unchanged A13 parsers plus the validated pinned-client collector.
+- **Run:** from repo root, replace PID with the actual Linux DRM owner. Discover outside the rated window;
+  all output paths below are absolute and outside Git:
+  ```bash
+  T="$PWD/tools/research/phoenix-memory"
+  export TMPDIR="$HOME/.cache/opencode-tmp/opencode"
+  OUT="$TMPDIR/phoenix-memory-$(date +%Y%m%d-%H%M%S)"
+  mkdir "$OUT"
+  PID=12345 # replace with the verified native renderer PID
+  python3 -I -B "$T/sample_light.py" --pid "$PID" --pss-interval 0 \
+    --samples 1 --out "$OUT/discovery.jsonl"
+  python3 -I -B "$T/sample_light.py" --pid "$PID" --interval 1 --pss-interval 0 \
+    --drm-manifest "$OUT/discovery.jsonl" --duration 300 --out "$OUT/telemetry.jsonl"
+  ```
+- **Cost:** Phoenix quiet A1-sparse: 299 pinned/no-PSS samples, collection median **2.09 ms**, max **6.26 ms**;
+  earlier full-FD + smaps diagnostic median **~278 ms**. Observer wall cost, not frame latency or an FPS gain;
+  sampler-on/off A/A is still needed to bound workload impact. Provenance in the linked README.
+- **Limits:** explicit PID + start ticks; pinned `(device, client-id, driver)` rejects FD reuse but discovers
+  **no new clients**. Rediscover for every process/boot and check client-set stability outside timing windows.
+  PSS is null by default; `--pss-interval 30` is a potentially intrusive diagnostic option, never stale-filled.
+  Preserve null/errors and sequential read brackets; PSS/RSS/DRM/sysfs overlap, clients can share BOs, and
+  PSI/device counters are not process-only. No process memory/environment capture, kernel writes or frame reader.
+
 ### Texture life stats line + A/B helpers
 - **Answers:** stale/partial/uninitialized texture-seconds, spills, refusals, copies freed for gone sources.
 - **Run:** `<scratch>/vram3/ab.sh a1 b1` (BINDIR=...), `python3 <scratch>/vram3/life.py runs/a1 runs/b1`.
