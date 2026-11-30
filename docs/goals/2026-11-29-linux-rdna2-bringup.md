@@ -95,16 +95,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Acceptance: direct world/control/visual observations, distinct startup
     milestones and cold/warm provenance. Intro skipping superseded by R8.
   - Primary evidence: approved runtime log, input recording and game-only captures.
-  - Status: in_progress
-  - Evidence: approved release run completed at its 300 s limit (exit 124),
-    without the old crash. Opening 3D scene/characters rendered, but severe white
-    overexposure and purple lighting remain; control not verified. Live thread
-    snapshot finds RADV compute/NIR compilation. User supplied matching images
-    and requested investigation. User subsequently authorized further launches
-     without repeated approval prompts ("игру потом запускай ... yolo granted").
-     Overnight marked031735 now reaches coherent jail-room gameplay with the
-     movement/camera tutorial visible for two captures and stable view through
-     290 s. No movement/camera input sent in that run; R7 control remains open.
+  - Status: verified
+  - Evidence: world-control-032404 completed300 s (124), helpers0/0, same marked
+    v2 runtime/prepared target. Fresh game frame5579 matches the move/camera
+    tutorial (glyph IoU1, colour error0.67). Eight L pulses218.696–222.917 s
+    produce recorded slot4 rx=1; eight S224.902–229.139 s produce ly=-1.
+    Captures5611/5640/5708/5901 show camera rotation, character turning/moving
+    from the window into the coherent jail room, then neutral input. This
+    verifies basic camera/locomotion in this scene, not correct rendering of
+    every scene or playable performance (late intervals4.1–5.1 fps). Earlier
+    blown-out cutscene frames and35 unsupported recipes remain unresolved.
 - R8: Remove nonworking intro skipping from source and local launch settings.
   - Source: user follow-up "скип интро убери, он не сработал".
   - Acceptance: no movie module/redirection or skip flags, Bink unchanged.
@@ -460,13 +460,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   changes phases between launches; never equate frame numbers or elapsed seconds
   across these runs with identical scenes. This disproves a persistent marks-on
   rendering failure; it does not prove all earlier corruption is resolved.
-  Next closes R7 first: same baseline binary/settings,300 s, finite camera-L then
-  backward-S pulses through existing KEYS_FILE ONLY after a fresh internal image
-  matches the observed move/camera tutorial. Capture before/between/after and check
-  recorded slot4 sticks plus visible camera/character response; no desktop input.
-  If no prompt or response, report that limit rather than declare control verified.
-  This is a correctness probe, not a performance A/B. SWEEP/card remain unchanged;
-  no emitter bisect without a confirmed local phase-matched defect.
+  World-control-032404 closes R7's basic scene control gate: prompt5579 matched,
+  sixteen finite pulses recorded as slot4 rx=1/ly=-1, captures show camera and
+  locomotion response (see R7). No desktop input. Still only4.1–5.1 fps late.
+  Next returns to R11: existing SWEEP_TILES=2,300 s, same v2 baseline executable,
+  startup and tutorial-gated input/capture schedule as032404. Four existing
+  fence/reinsert/occupancy regressions pass; config and full prepared identity
+  match d31e24d39693c6e1. Measure eligible returns/assigned slots/snapshots versus
+  physical pressure, not just heap capacity. If no eligible returns, do not
+  lower600-frame age, GPU fences or switch to unsafe mode1. Keep card/marks
+  unchanged. No emitter bisect without a confirmed local phase-matched defect.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -478,12 +481,13 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Keep atomic tested commits/pushes and update this checkpoint after each result.
 
 ## Current State
-- Latest marked031735 reached coherent jail-room gameplay and Move around /
-  Move the camera tutorial, not merely a moving cutscene. Control probe is active:
-  same v2 runtime/baseline target,300 s, fresh tutorial template gate, at most
-  eight L then eight S200 ms pulses through the existing per-process key file,
-  before/between/after game-only captures. Offline matcher accepts5459/5404 and
-  rejects5220/loading/account/black negatives. No emission or lifetime change.
+- Latest world-control032404 verifies basic camera and locomotion in a coherent
+  jail room through the existing keyboard-to-pad/recording pipeline.55 resource /
+  50 nonbusy snapshot samples: active886 MiB, free0; PSS10161.5 MiB last/peak,
+  swap0; tileheaps3264 MiB,51790/52224 assigned; textures8883→7697 MiB,
+  upload2738→1092 MiB; driver local11752/system4209 MiB last. Captures/prompts
+  add overhead: no controlled FPS ratio. SWEEP2 offline gate passes; next is its
+  isolated bounded comparison, not an unsafe residency/lifetime rewrite.
 - Latest baseline: 55 resource/58 OS samples; final tile heaps 3840 MiB,
   assigned 60931/61440 slots, zero idle heaps. Host textures 9388 peak →6667 MiB
   final, upload 2352 peak →1622 MiB final; retirement backlog drains as well as

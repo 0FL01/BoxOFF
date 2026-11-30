@@ -932,3 +932,27 @@ game-resource before/after captures. No runtime/shader/lifetime policy changes.
 PSS9984.5→9953.7 MiB peak-to-last, swap0; tileheaps2912 MiB,46160/46592 assigned,
 no idle heap; textures9022→7693, upload2964→1040 MiB. These different live-scene
 figures are not an optimization result. Denser captures add readback overhead.
+
+### Basic camera and locomotion: verified in the jail room
+
+`night-world-control-032404` completed300 s (124), observer/profiler0/0. The
+unchanged v2 marked runtime uses the prepared baseline namespace. Eight fresh
+pre-gameplay images are rejected;5579 matches the confirmed movement tutorial
+(glyph IoU1, colour error0.67). Existing `VICTORY_KEYS_FILE` receives **eight L
+then eight S pulses**, no desktop keys: input recording has slot4 **rx=1** at
+218.696–222.917 s, **ly=-1** at224.902–229.139 s, with releases/neutral state.
+Game-only5611/5640/5708/5901 show camera rotation and the character turning and
+moving away from the window into the room. This verifies **basic scene control**,
+not a full gameplay/input-matrix pass, all-scene rendering correctness or playable
+performance: late intervals are still4.1–5.1 fps. Earlier cutscene corruption and
+35 unsupported recipes are not silently closed by this success.
+
+PSS last/peak10161.5 MiB, swap0; active886 MiB snapshots, free0. Tileheaps3264
+MiB with51790/52224 assigned; textures8883→7697/upload2738→1092 MiB. Next is
+an isolated **existing `SWEEP_TILES=2`**300 s comparison, same startup and finite
+tutorial-gated control schedule. Four existing fence/reinsert/occupancy tests
+pass under Proton; config and exact full target/key match the prepared baseline.
+It may reclaim only old tiles backed by already-unmapped title memory. Preserve
+600-frame eligibility, submission drain, unmap fence and retirement; no mode1,
+card-budget or marks changes. Judge eligible tile returns and occupancy separately
+from retained heap capacity; do not claim RAM/VRAM savings before measurement.
