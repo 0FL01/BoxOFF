@@ -521,13 +521,22 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   SWEEP0, card unchanged. Saved marked gameplay last10 medians are202.35 ms/f,
   including123.85 ms labelled on-GPU,54.45 preparing and20.5 copy-back. That
   on-GPU field measures host execute/wait elapsed time, NOT shader timestamps.
-  Next R21 diagnostic: existing VICTORY_GPU_TIMING=1 only, unchanged new binary,
-  baseline target/marks1/SWEEP0,300 s with the same process-contained control and
-  game captures. First existing host timestamp test + config/full-key check.
-  Expect nonzero per-command/pipeline timestamp totals to distinguish GPU work
-  from submission/wait overhead. Timing mode waits each list and adds query
-  resources/notes: NOT a memory/FPS A/B. No DRED/STEP, pipeline skips or driver
-  change. If sums/phase are unusable, record that limit before choosing a fix.
+  R21 GPU-timing041259 completed300 s (124), helpers0/0, with coherent room and
+  finite control; existing host clock test1 and config/full-key checks pass.
+  50 timing reports, last10 median126.4 ms/f: indirect51.79, dispatch50.27,
+  mesh12.50, draw8.85 ms/f; largest named pipeline5.62 ms/f. This is distributed
+  GPU work, not one isolated shader or merely host waiting. Timing mode waits
+  each list/adds queries; its250 ms frame median is NOT a normal-baseline ratio.
+  Actual marked034400 sparse VRAM tiles are960 MiB, demoted4506/promoted954,
+  local11909 of12272 MiB: placement is applicable, unlike zero-byte CardState.
+  Next R11 isolated built-in VRAM_TILES_MB=0 comparison, same GPU_TIMING query
+  mode/binary/namespace/control schedule as041259. This forces normal cached-L0
+  tiles from the start, not eviction or shorter lifetime. Existing cfg(test)
+  tests already use the L0 path; fresh config/full-key validation first. Expect
+  zero L1 bytes and compare timestamp/VRAM/GTT/copy tradeoff. Keep default if no
+  repeatable benefit; no DRED/STEP, sweep, mark, card or driver change.
+  The immutable tiles-l0-timing arm has been launched behind fresh offline
+  config/full-key checks; await automatic completion, no other build/game.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
@@ -543,8 +552,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   no uncommitted source. Last reverse old run035154 confirms record-count return
   but no FPS improvement; physical-memory limits are stated above. Active next
   evidence marks-off-world600 is now complete and closes R12 without an emitter
-  change. Remaining work is evidence-led sustained performance/physical pressure,
-  not further blind policy toggles. No active game/build.
+  change. Remaining work is evidence-led sustained performance/physical pressure.
+  GPU-timing041259 exposes distributed GPU work; the isolated L0 placement arm
+  is active, with no concurrent build or second game.
 - Latest world-control032404 verifies basic camera and locomotion in a coherent
   jail room through the existing keyboard-to-pad/recording pipeline.55 resource /
   50 nonbusy snapshot samples: active886 MiB, free0; PSS10161.5 MiB last/peak,

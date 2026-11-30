@@ -1056,3 +1056,22 @@ It intentionally waits each list and allocates query readbacks/notes, so its
 memory/FPS cannot be compared directly with the normal baseline. Keep DRED/STEP,
 pipeline skipping, marks-off and sweep out of this diagnostic. Its falsifiable
 output is nonzero named command timings in the observed scene, not a speedup.
+
+`night-gpu-timing-041259` now completes300 s (124), helpers0/0; the host-clock
+test passes, config/full-key match and tutorial-gated control remains coherent.
+50 timing reports; last10 medians: **126.4 ms/frame** timestamp sum, indirect
+51.79, dispatch50.27, mesh12.50, draw8.85 ms/frame. Those correspond to about
+6425/3871/1056/512 noted commands per frame, not necessarily actual nonzero draws.
+The largest named pipeline is vertex25ebc92075b62822/pixel48e74d16cbfa45e3 at
+5.62 ms/f; largest compute34fb51b8a0312e82 is3.55 ms/f. No single safe shader
+fix or pass skip follows from this distributed cost. Query-mode frame250 ms
+cannot be called a regression versus ordinary202 ms without accounting for its
+deliberate per-list waits and notes/readbacks.
+
+The baseline really uses **960 MiB sparse L1 VRAM tiles**, unlike zero-byte
+CardState (4506 demotions/954 promotions; local11909 of12272 MiB in034400).
+One next placement A/B uses existing `VRAM_TILES_MB=0` with the same query mode,
+binary, namespace and control schedule. It starts tiles in cached L0 rather than
+evicting live data; GPU lifetime and fences do not change. Measure zero L1 usage,
+GPU timestamps and VRAM/GTT/CPU-copy cost before considering any default. This
+is not the inapplicable CARD_BUFFERS budget experiment or a new allocator.
