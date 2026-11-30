@@ -397,8 +397,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Primary evidence: pinned source/patch/build manifests under ignored
     `.artifacts`, stock/patched coherence results and existing GPU checks,
     bounded phase-gated game/RGP observations and documented adoption decision.
-  - Status: pending
-  - Evidence: no Mesa build/driver replacement yet; system26.2.6 remains control.
+  - Status: in_progress
+  - Evidence: matching26.3.1 stock/patched RADV-only Release builds/install-prefixes
+    pass in `.artifacts/mesa`; archive SHA verified, P0 patch byte-identical to
+    donor, separate source trees/builds. Both load via process-local VK_DRIVER_FILES
+    on NAVI22 and advertise descriptor_heap. No system installation. New coherence
+    regressions and existing GPU checks are next; no adoption/performance claim yet.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -487,8 +491,16 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
    room/tutorial but no trigger/.rgp. Recorded Enter17863 ms was NOT requested by
    observer (keys.txt empty); sent=false incorrectly suppressed tutorial checks.
    External observer now allows the existing fresh tutorial/control gate regardless
-   of startup-input ownership. Next one300 s unchanged-mode game tests that fix;
-   no driver change before this control attempt. R23 follows its completed result.
+   of startup-input ownership (mock regression and real tutorial/loading scores pass).
+   Fixed-gate100308 ended300 s/124, helpers0/0, integrity passed; observer Enter23856
+   ms is recorded. All13 fresh tutorial probes refuse; no finite probe/trigger/.rgp.
+   Captures show room progression and input record contains other keys not requested
+   by observer; do not claim autonomous control or hardware metrics for this run.
+   Latest user prioritizes R23: matching26.3.1 stock/patched builds now pass.
+   Next compile/run the new cross-wave image/texel-buffer reproduction (typed/raw
+   arms) and existing GPU regressions, with independent synthetic driver caches.
+   Before a patched game: validated profile, matching offline preparation, then
+   bounded game capture through a fresh confirmed tutorial gate. R22 remains open.
   Touch RADV trigger only after confirmed tutorial/control.
   PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
   Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling

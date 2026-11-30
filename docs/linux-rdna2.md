@@ -1234,3 +1234,77 @@ are generic pattern guesses, not GTA pass names. Keep exact CO/PSO/loader links,
 heuristic ISA signatures and unidentified guest hashes separate. Wave cycles and
 summed overlapping wave lifetimes are not frame time; occupancy/gaps cover the
 observed hardware scope, inferred dispatch boundaries are not exact API events.
+
+#### R22 fresh-process reuse and failed gameplay trigger gates
+
+The new-process repeat warm passes **2874 matched /2839 loaded /35 unsupported,
+3094 Boxon DXIL hits /0 misses**. Recipes grew during the preceding game, so this
+is not an immutable equal-workload startup timing comparison. Existing VKD3D
+`pipeline_library_log` supplies stronger evidence than ID3D12PipelineLibrary load:
+**4189 cached SPIR-V stage loads,2541 successful module-identifier creations,
+11 COMPILE_REQUIRED fallbacks**. Those identifier paths request
+`FAIL_ON_PIPELINE_COMPILE_REQUIRED`; backend reuse is real but not universal.
+2552 global pipeline-creation feedback records lack the **application** cache-hit
+bit; this does not exclude RADV's internal/disk cache. Their durations total1624.29
+ms, median0.315/max645.91 ms, across parallel jobs, NOT total warm wall time.
+`time -v` measures the Proton launcher, not the reparented Wine child CPU/RSS.
+Machine summary: external `game-gate/repeat-warm-summary.json`.
+
+Mesa26.2.6 `radv_device.c:1277–1280` enables `capture_shader_stats` for RGP;
+`radv_pipeline.c:100–105` includes that in `keep_statistic_info`. Thus ordinary
+and RGP warm keys can differ even after removing VKD3D's exact-string override.
+Preserve other required VKD3D_CONFIG tokens when appending debug_utils. Never
+enable VKD3D_SHADER_DUMP_PATH in the main arm: pinned device_workarounds.c:422–427
+forces IGNORE_SPIRV for it. Exact label→DXIL→guest indexing remains pending;
+existing wave-to-ISA matching is still heuristic, not guest identity.
+
+`rgp-list-frame-095051` reaches coherent room/tutorial but records Enter17863 ms
+without an observer request (keys.txt empty). The external observer incorrectly
+required its own `sent` flag even to check the tutorial. Removing that dependency
+preserves the fresh tutorial/control matcher; a mock regression proves exactly
+one probe/trigger with no observer Enter, and actual4915 scores IoU1/error0.10
+while loading4379 is rejected. `rgp-fixed-gate-100308` then ends300 s/124,
+helpers0/0, binary/HUD integrity passes. Its observer Enter23856 ms is recorded,
+but **all13 fresh tutorial checks refuse**, no probe actions/trigger/.rgp. Images
+show room progression; input also has other keys not requested by the observer.
+Do not label that autonomous control, a GPU trace, or a measured FPS improvement.
+No blind repeat or weakened tutorial threshold follows. The user's next instruction
+prioritizes the isolated Mesa correctness baseline below; R22 is not complete.
+
+### R23 isolated Mesa/RADV correctness baseline (in progress)
+
+Latest user approval allows Mesa sources/builds/artifacts under ignored
+`.artifacts/`, never a system Mesa installation. `tools/mesa/build-radv.sh` builds
+**matching26.3.1 stock and26.3.1-boxon-nir-image-mm** with identical RADV-only,
+Release, x11, no LLVM/OpenGL options, `-j4`. Both builds and prefix-local installs
+pass; archive SHA256 is verified and the P0 patch is byte-for-byte AnyXboxX
+`4309c955035f632239b30ceaa66a2a2d064bcd77` (PR409). P1's26.3.1 stock control is
+therefore also available, without a patch-versus-version confound in the pair.
+System26.2.6 remains a separate historical RGP control, not one of that pair.
+Both new drivers load on RX6700XT via explicit VK_DRIVER_FILES and advertise
+VK_EXT_descriptor_heap. Build options, driver/input hashes, completion footers,
+logs and local-only dependencies are under `.artifacts/mesa`.
+
+Actual pinned VKD3D logs already prove **descriptor_heap enabled (64/16 size)**.
+There is another version-sensitive path: device_workarounds.c:879–884 forces
+legacy memory model for coherent images on RADV **before26.3.1**. It is active on
+the system26.2.6; the26.3.1 pair removes that fallback equally. Do not infer P0's
+effect by comparing different Mesa versions or shader-cache policies alone.
+
+Next: adapted donor cross-wave texel-buffer reproduction plus a storage-image
+case,1024 threads/16 wave64 waves, odd9-wave reader distance,8 rounds×20 dispatches;
+typed and RAW_TYPED_LOADS arms remain separate. Both must actually execute on
+hardware with validated output sizes; no unavailable-host vacuous pass. Also run
+the existing bindless/typed-raw GPU regressions with separate driver/VKD3D caches.
+These are synthetic-only test changes; the archived79c35db gameplay executable is
+unchanged. Shader-source fingerprinting includes test files, so any **newly built
+runtime** will need fresh matching translation/preparation; do not silently reuse
+the old namespace for a new binary. RAW_TYPED_LOADS stays enabled for gameplay.
+
+No lazy-L2/aliasing/xmem/udmabuf patch is in this driver. Lazy-L2 remains separate:
+the donor only postpones the unknown-resource storage-write L2 flush when
+can_skip_buffer_l2_flushes allows it, retains explicit image flushes, requests WB
+for non-L2 destination consumers (including indirect/host/transfer), and drains
+pending WB at command-buffer end. Navi22 eligibility depends on the measured
+tcc_rb_non_coherent field, not merely GFX10.3. Queue/secondary-buffer/readback
+correctness and actual RGP writeback cost are unvalidated; do not enable it here.
