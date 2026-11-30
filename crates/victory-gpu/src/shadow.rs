@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{HostList, host};
+use crate::host::{HostList, QueueOrder, host};
 use crate::watch::PAGE;
 
 fn next_id() -> u64 {
@@ -4118,9 +4118,16 @@ pub(crate) struct SparseOwnerCensusRoot {
     pub(crate) covered_from: Option<usize>,
 }
 
+pub(crate) mod physical_routes;
+
 struct Sparse {
     /// By tile: where the CPU writes it, and where it is in which heap.
     tiles: Mutex<std::collections::HashMap<u32, Tile, Mix>>,
+    /// Experimental physical placement. Entries may precede allocation of the
+    /// legacy CPU view. Access only while holding this root's `tiles` lock;
+    /// absence of a tile still means a null GPU mapping.
+    #[cfg(test)]
+    physical_bindings: std::sync::OnceLock<Mutex<BTreeMap<u32, physical_routes::Binding>>>,
     /// What tiles shaders write held before the submission.
     before: Mutex<std::collections::HashMap<u32, Vec<u8>, Mix>>,
     /// Whether `before` holds any persistent per-tile snapshots.
@@ -4179,6 +4186,28 @@ impl Sparse {
         let bit = 1u64 << (tile & 63);
         if let Some(a) = self.l0_pinned.get(w) {
             a.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Pins the same monotonic bits as per-tile fetch_or, with one load and at
+/// most one RMW per word. A stale incomplete load only causes an extra OR.
+#[inline]
+fn pin_l0_words(words: &[AtomicU64], first: usize, end: usize) {
+    let end = end.min(words.len().saturating_mul(64));
+    if first >= end {
+        return;
+    }
+    let first_word = first >> 6;
+    let last_word = (end - 1) >> 6;
+    let head = u64::MAX << (first & 63);
+    let tail = u64::MAX >> (63 - ((end - 1) & 63));
+    for (i, word) in words[first_word..=last_word].iter().enumerate() {
+        let at = first_word + i;
+        let mask = (if at == first_word { head } else { u64::MAX })
+            & (if at == last_word { tail } else { u64::MAX });
+        if word.load(Ordering::Relaxed) & mask != mask {
+            word.fetch_or(mask, Ordering::Relaxed);
         }
     }
 }
@@ -4754,8 +4783,6 @@ fn promote_l0_tiles(frame: u64) {
     let mut retired = Vec::with_capacity(l1_pool.len());
     {
         let _submitted = host.lock_submitted_no_drain();
-        let mut copied_any = false;
-        let mut remapped_batches: Vec<(Arc<Shadow>, Vec<(u32, Tile)>)> = Vec::new();
         for (shadow, cands) in batches {
             if l1_pool.is_empty() {
                 break;
@@ -4768,68 +4795,47 @@ fn promote_l0_tiles(frame: u64) {
             let Some(s) = &shadow.sparse else { continue };
             let start = shadow.start as usize;
             let mut remapped = Vec::new();
-            {
-                let card_owned = shadow.card_owned.lock().unwrap_or_else(|e| e.into_inner());
-                let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
-                for at in cands {
-                    let Some(mut l1_tile) = l1_pool.pop() else {
-                        break;
-                    };
-                    let lo = start + at as usize * PAGE;
-                    let card_free = card_owned.overlapping(lo, lo + PAGE).next().is_none();
-                    match tiles.get_mut(&at) {
-                        Some(cur)
-                            if card_free
-                                && !cur.vram
-                                && !s.is_l0_pinned(at)
-                                && !s.has_before(at) =>
-                        {
-                            let old = *cur;
-                            // SAFETY: `lock_submitted_no_drain` prevents concurrent CPU tile
-                            // updates; read-only (`!l0_pinned`, `!has_before`, `!card_owned`)
-                            // tiles are not written by in-flight shaders, `UpdateTileMappings`
-                            // orders after already-queued GPU work, and `old` retires past
-                            // `in_flight_fence`.
-                            unsafe {
-                                copy_to_wc_page(old.data as *const u8, l1_tile.data as *mut u8);
-                            }
-                            copied_any = true;
-                            l1_tile.used = old.used;
-                            *cur = l1_tile;
-                            remapped.push((at, l1_tile));
-                            retired.push(old);
+            let order = host.lock_queue_order();
+            let card_owned = shadow.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            for at in cands {
+                let Some(mut l1_tile) = l1_pool.pop() else {
+                    break;
+                };
+                let lo = start + at as usize * PAGE;
+                let card_free = card_owned.overlapping(lo, lo + PAGE).next().is_none();
+                match tiles.get(&at) {
+                    Some(cur)
+                        if card_free && !cur.vram && !s.is_l0_pinned(at) && !s.has_before(at) =>
+                    {
+                        let old = *cur;
+                        // SAFETY: `lock_submitted_no_drain` prevents concurrent CPU tile
+                        // updates; read-only (`!l0_pinned`, `!has_before`, `!card_owned`)
+                        // tiles are not written by in-flight shaders, `UpdateTileMappings`
+                        // orders after already-queued GPU work, and `old` retires past
+                        // `in_flight_fence`.
+                        unsafe {
+                            copy_to_wc_page(old.data as *const u8, l1_tile.data as *mut u8);
                         }
-                        _ => l1_pool.push(l1_tile),
+                        l1_tile.used = old.used;
+                        remapped.push((at, l1_tile));
+                        retired.push(old);
                     }
+                    _ => l1_pool.push(l1_tile),
                 }
             }
-            if !remapped.is_empty() {
-                remapped_batches.push((shadow, remapped));
+            drop(card_owned);
+            if remapped.is_empty() {
+                continue;
             }
-        }
-        if copied_any {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: orders streaming WC stores before `UpdateTileMappings` exposes the L1 pages to GPU.
             unsafe {
                 core::arch::x86_64::_mm_sfence();
             }
-        }
-        for (shadow, remapped) in remapped_batches {
+            map_root_tiles_ordered(&order, &shadow, s, &remapped);
             VRAM_PROMOTIONS.fetch_add(remapped.len() as u64, Ordering::Relaxed);
-            map_tiles(&shadow.buffer, &remapped);
-            if let Some(s) = &shadow.sparse {
-                for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    let shift = ((alias.start - shadow.start) / PAGE as u64) as u32;
-                    let shifted: Vec<(u32, Tile)> = remapped
-                        .iter()
-                        .filter(|&&(at, _)| at >= shift)
-                        .map(|&(at, t)| (at - shift, t))
-                        .collect();
-                    if !shifted.is_empty() {
-                        map_tiles(&alias.buffer, &shifted);
-                    }
-                }
-            }
+            tiles.extend(remapped);
         }
     }
     if !l1_pool.is_empty() {
@@ -4961,7 +4967,7 @@ pub(crate) fn sweep(frame: u64) {
         if candidates.is_empty() {
             continue;
         }
-        let (old, unmap_fence) = host.drain_and_signal(|| {
+        let (old, unmap_fence) = host.drain_and_signal(|order| {
             if !shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                 return (Vec::new(), false);
             }
@@ -4971,10 +4977,12 @@ pub(crate) fn sweep(frame: u64) {
                 &candidates,
                 |t| t.used,
                 |indices| {
-                    unmap_tiles(&shadow.buffer, indices.iter().copied());
-                    for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    let aliases = s.aliases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    unmap_tiles_ordered(order, &shadow.buffer, indices.iter().copied());
+                    for alias in aliases {
                         let shift = ((alias.start - shadow.start) / PAGE as u64) as u32;
-                        unmap_tiles(
+                        unmap_tiles_ordered(
+                            order,
                             &alias.buffer,
                             indices.iter().copied().filter(|&at| at >= shift).map(|at| at - shift),
                         );
@@ -5048,9 +5056,12 @@ pub(crate) fn sweep(frame: u64) {
 }
 
 /// Reads of these tiles give zeros again.
-fn unmap_tiles(buffer: &ID3D12Resource, tiles: impl Iterator<Item = u32>) {
+fn unmap_tiles_ordered(
+    order: &QueueOrder<'_>,
+    buffer: &ID3D12Resource,
+    tiles: impl Iterator<Item = u32>,
+) {
     use windows::Win32::Graphics::Direct3D12::*;
-    let Some(host) = host() else { return };
     let mut list: Vec<u32> = tiles.collect();
     if list.is_empty() {
         return;
@@ -5078,10 +5089,9 @@ fn unmap_tiles(buffer: &ID3D12Resource, tiles: impl Iterator<Item = u32>) {
     }
     let flags = vec![D3D12_TILE_RANGE_FLAG_NULL; coords.len()];
     let counts: Vec<u32> = regions.iter().map(|r| r.NumTiles).collect();
-    let _order = host.lock_queue_order();
     // SAFETY: a live sparse buffer, coalesced null tile runs inside it.
     unsafe {
-        host.queue().UpdateTileMappings(
+        order.queue().UpdateTileMappings(
             buffer,
             coords.len() as u32,
             Some(coords.as_ptr()),
@@ -5215,6 +5225,8 @@ fn sparse_buffer(start: u64, len: u64, of: Option<Arc<Shadow>>) -> Option<Shadow
         },
         sparse: Some(Sparse {
             tiles: Mutex::default(),
+            #[cfg(test)]
+            physical_bindings: Default::default(),
             before: Mutex::default(),
             before_any: std::sync::atomic::AtomicBool::new(false),
             looks: Mutex::default(),
@@ -5237,6 +5249,21 @@ fn sparse_buffer(start: u64, len: u64, of: Option<Arc<Shadow>>) -> Option<Shadow
         card: None,
         gone: std::sync::atomic::AtomicBool::new(false),
     })
+}
+
+/// Two unbound reserved buffers with the same geometry as a sparse root and
+/// its legacy one-tile shift for a stride-12 view. The test owns the mappings.
+#[cfg(test)]
+pub(crate) fn sparse_descriptor_test_views() -> Option<(Arc<Shadow>, Arc<Shadow>)> {
+    let page = PAGE as u64;
+    let root = Arc::new(sparse_buffer(CHUNK, 2 * page, None)?);
+    let shifted = root.sparse_on_element(CHUNK + page, 12)?;
+    assert_eq!(root.offset(CHUNK + page), page);
+    assert_eq!(shifted.offset(CHUNK + page), 0);
+    // No tiles have been bound. Detach the registration so the local test
+    // buffers do not retain one another after the test has retired their use.
+    root.sparse.as_ref()?.aliases.lock().unwrap().clear();
+    Some((root, shifted))
 }
 
 /// The sparse copy `[address, end)` lies in.
@@ -5298,83 +5325,139 @@ pub(crate) fn declare(list: &HostList, address: u64, len: u64) {
     root.refresh(list, address, end - address);
 }
 
-/// Maps tiles of a sparse buffer (`first`, then each the next) to heaps,
-/// batched per heap with contiguous runs coalesced.
-fn map_tiles(buffer: &ID3D12Resource, tiles: &[(u32, Tile)]) {
-    use windows::Win32::Graphics::Direct3D12::*;
+/// Queues a root's changes for every covering view. The caller holds the
+/// root's `tiles` lock, taken after queue order, through publication.
+fn map_root_tiles_ordered(
+    order: &QueueOrder<'_>,
+    root: &Shadow,
+    sparse: &Sparse,
+    tiles: &[(u32, Tile)],
+) {
     if tiles.is_empty() {
         return;
     }
-    let Some(host) = host() else { return };
+    let aliases = sparse.aliases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    #[cfg(test)]
+    if sparse.physical_bindings.get().is_some() {
+        return physical_routes::map_root(order, root, sparse, tiles, &aliases);
+    }
+    map_tiles_ordered(order, &root.buffer, tiles);
+    for alias in aliases {
+        let shift = ((alias.start - root.start) / PAGE as u64) as u32;
+        map_view_tiles_ordered(order, sparse, &alias.buffer, shift, tiles.iter().copied());
+    }
+}
+
+// The caller holds `sparse.tiles`. Every legacy mutation and new shifted view
+// looks up the same slot here, including the first materialization of a tile.
+fn map_view_tiles_ordered(
+    order: &QueueOrder<'_>,
+    _sparse: &Sparse,
+    buffer: &ID3D12Resource,
+    shift: u32,
+    tiles: impl Iterator<Item = (u32, Tile)>,
+) {
+    #[cfg(test)]
+    if let Some(overrides) = _sparse.physical_bindings.get() {
+        return physical_routes::map_view(order, buffer, shift, tiles, overrides);
+    }
+    let shifted: Vec<_> = tiles
+        .filter(|&(at, _)| at >= shift)
+        .map(|(at, tile)| (at - shift, tile))
+        .collect();
+    map_tiles_ordered(order, buffer, &shifted);
+}
+
+/// Maps tiles of one sparse resource, batched per heap.
+fn map_tiles_ordered(order: &QueueOrder<'_>, buffer: &ID3D12Resource, tiles: &[(u32, Tile)]) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
+    if tiles.is_empty() {
+        return;
+    }
     let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
         std::collections::BTreeMap::new();
     for &(at, tile) in tiles {
         by_heap.entry(tile.heap).or_default().push((at, tile.offset));
     }
-    let heaps_and_lists: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, Vec<(u32, u32)>)> = {
+    let heaps_and_lists: Vec<(ID3D12Heap, Vec<(u32, u32)>)> = {
         let pool = TILES.lock().unwrap_or_else(|e| e.into_inner());
         by_heap
             .into_iter()
             .map(|(heap_idx, list)| (pool.heaps[heap_idx].0.clone(), list))
             .collect()
     };
-    let _order = host.lock_queue_order();
     for (heap, mut list) in heaps_and_lists {
-        list.sort_unstable();
-        let mut coords = Vec::with_capacity(list.len());
-        let mut regions = Vec::with_capacity(list.len());
-        let mut flags = Vec::with_capacity(list.len());
-        let mut offsets = Vec::with_capacity(list.len());
-        let mut counts = Vec::with_capacity(list.len());
-        let mut i = 0;
-        while i < list.len() {
-            let (at0, off0) = list[i];
-            let mut run = 1u32;
-            while i + (run as usize) < list.len()
-                && list[i + (run as usize)] == (at0 + run, off0 + run)
-            {
-                run += 1;
-            }
-            coords.push(D3D12_TILED_RESOURCE_COORDINATE {
-                X: at0,
-                ..Default::default()
-            });
-            regions.push(D3D12_TILE_REGION_SIZE {
-                NumTiles: run,
-                ..Default::default()
-            });
-            flags.push(D3D12_TILE_RANGE_FLAG_NONE);
-            offsets.push(off0);
-            counts.push(run);
-            i += run as usize;
+        map_heap_tiles_ordered(order, buffer, &heap, &mut list);
+    }
+}
+
+/// Queues `(resource tile, heap tile)` pairs for one reserved buffer and heap.
+/// Resource coordinates must be unique and in bounds; the caller retains all
+/// affected resources and backing and orders their old and new users. This
+/// sorts the pairs in place and does not lock, wait, or publish a mapping.
+fn map_heap_tiles_ordered(
+    order: &QueueOrder<'_>,
+    buffer: &ID3D12Resource,
+    heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    tiles: &mut [(u32, u32)],
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if tiles.is_empty() {
+        return;
+    }
+    tiles.sort_unstable();
+    let mut coords = Vec::with_capacity(tiles.len());
+    let mut regions = Vec::with_capacity(tiles.len());
+    let mut offsets = Vec::with_capacity(tiles.len());
+    let mut counts = Vec::with_capacity(tiles.len());
+    let mut i = 0;
+    while i < tiles.len() {
+        let (at0, off0) = tiles[i];
+        let mut run = 1u32;
+        while i + (run as usize) < tiles.len()
+            && tiles[i + (run as usize)] == (at0 + run, off0 + run)
+        {
+            run += 1;
         }
-        // SAFETY: a live sparse buffer and heap, coalesced tile runs inside both.
-        unsafe {
-            host.queue().UpdateTileMappings(
-                buffer,
-                coords.len() as u32,
-                Some(coords.as_ptr()),
-                Some(regions.as_ptr()),
-                &heap,
-                counts.len() as u32,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+            X: at0,
+            ..Default::default()
+        });
+        regions.push(D3D12_TILE_REGION_SIZE {
+            NumTiles: run,
+            ..Default::default()
+        });
+        offsets.push(off0);
+        counts.push(run);
+        i += run as usize;
+    }
+    // SAFETY: a live sparse buffer and heap, coalesced tile runs inside both.
+    unsafe {
+        order.queue().UpdateTileMappings(
+            buffer,
+            coords.len() as u32,
+            Some(coords.as_ptr()),
+            Some(regions.as_ptr()),
+            heap,
+            counts.len() as u32,
+            None,
+            Some(offsets.as_ptr()),
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
     }
 }
 
 /// Publishes a new sparse view after its initial mappings have been queued.
-/// Holding `tiles` through publication serializes creators and sweep, while
-/// leaving `aliases` available to readers during the mapping call.
-fn get_or_map_sparse_alias<A: Clone>(
+/// Take queue order before `tiles`; hold `tiles` through publication to
+/// serialize with other mapping batches, even without relay queue ordering.
+fn get_or_map_sparse_alias<A: Clone, Q>(
     tiles: &Mutex<std::collections::HashMap<u32, Tile, Mix>>,
     aliases: &Mutex<Vec<A>>,
     matches: impl Fn(&A) -> bool,
     allocate: impl FnOnce() -> Option<A>,
-    map: impl FnOnce(&A, &std::collections::HashMap<u32, Tile, Mix>),
+    lock_queue_order: impl FnOnce() -> Q,
+    map: impl FnOnce(&Q, &A, &std::collections::HashMap<u32, Tile, Mix>),
 ) -> Option<A> {
     let existing = || {
         aliases
@@ -5389,12 +5472,13 @@ fn get_or_map_sparse_alias<A: Clone>(
     }
 
     let candidate = allocate();
+    let order = lock_queue_order();
     let tiles = tiles.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(alias) = existing() {
         return Some(alias);
     }
     let candidate = candidate?;
-    map(&candidate, &tiles);
+    map(&order, &candidate, &tiles);
     aliases
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5459,8 +5543,13 @@ impl Shadow {
             }
             let first = ((from - start) / PAGE) as u32;
             let last = ((end - 1 - start) / PAGE) as u32;
-            for t in first..=last {
-                s.pin_l0_tile(t);
+            static PIN_WORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *PIN_WORDS.get_or_init(|| std::env::var_os("VICTORY_PIN_WORDS").is_none_or(|v| v != "0")) {
+                pin_l0_words(&s.l0_pinned, first as usize, last as usize + 1);
+            } else {
+                for t in first..=last {
+                    s.pin_l0_tile(t);
+                }
             }
         }
     }
@@ -5510,29 +5599,25 @@ impl Shadow {
             }
         }
         let want_vram = !s.is_l0_pinned(at) && vram_tiles_limit_mb() > 0;
+        let host = host()?;
         let mut tile = new_tile(want_vram)?;
         let frame = crate::queue::presented();
         tile.used = frame;
+        let order = host.lock_queue_order();
         let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = tiles.get_mut(&at) {
             existing.used = frame;
             let res = (existing.data, existing.vram);
             drop(tiles);
+            drop(order);
             drop(RetiredTiles {
                 fence: 0,
                 tiles: vec![tile],
             });
             return Some(res);
         }
+        map_root_tiles_ordered(&order, self, s, &[(at, tile)]);
         tiles.insert(at, tile);
-        drop(tiles);
-        map_tiles(&self.buffer, &[(at, tile)]);
-        for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let shift = ((alias.start - self.start) / PAGE as u64) as u32;
-            if at >= shift {
-                map_tiles(&alias.buffer, &[(at - shift, tile)]);
-            }
-        }
         Some((tile.data, tile.vram))
     }
 
@@ -5550,6 +5635,7 @@ impl Shadow {
             }
             return;
         }
+        let Some(host) = host() else { return };
         let start = self.start as usize;
         let vram_on = vram_tiles_limit_mb() > 0;
         let mut unique: Vec<u32> = missing
@@ -5558,7 +5644,7 @@ impl Shadow {
             .collect();
         unique.sort_unstable();
         unique.dedup();
-        let completed = host().map_or(0, crate::host::Host::completed_fence);
+        let completed = host.completed_fence();
         let mut allocs: Vec<(u32, Tile)> = Vec::with_capacity(unique.len());
         let mut need_new: Vec<(u32, bool)> = Vec::new();
         {
@@ -5581,6 +5667,7 @@ impl Shadow {
         let mut mapped: Vec<(u32, Tile)> = Vec::with_capacity(allocs.len());
         let mut retired = Vec::new();
         {
+            let order = host.lock_queue_order();
             let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
             for (idx, mut tile) in allocs {
                 if tiles.contains_key(&idx) {
@@ -5588,9 +5675,10 @@ impl Shadow {
                     continue;
                 }
                 tile.used = frame;
-                tiles.insert(idx, tile);
                 mapped.push((idx, tile));
             }
+            map_root_tiles_ordered(&order, self, s, &mapped);
+            tiles.extend(mapped);
             for &(at, n) in missing {
                 let idx = ((at - start) / PAGE) as u32;
                 if let Some(t) = tiles.get_mut(&idx) {
@@ -5604,18 +5692,6 @@ impl Shadow {
                 fence: 0,
                 tiles: retired,
             });
-        }
-        if !mapped.is_empty() {
-            map_tiles(&self.buffer, &mapped);
-            for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                let shift = ((alias.start - self.start) / PAGE as u64) as u32;
-                let alias_tiles: Vec<(u32, Tile)> = mapped
-                    .iter()
-                    .filter(|&&(at, _)| at >= shift)
-                    .map(|&(at, t)| (at - shift, t))
-                    .collect();
-                map_tiles(&alias.buffer, &alias_tiles);
-            }
         }
     }
 
@@ -5645,9 +5721,8 @@ impl Shadow {
         if candidates.is_empty() {
             return;
         }
-        if let Some(h) = host() {
-            h.drain_for_sparse_demote();
-        }
+        let Some(host) = host() else { return };
+        host.drain_for_sparse_demote();
         let mut new_l0 = Vec::with_capacity(candidates.len());
         for _ in &candidates {
             let Some(t) = new_tile(false) else {
@@ -5659,9 +5734,10 @@ impl Shadow {
         let mut retired = Vec::with_capacity(new_l0.len());
         let mut unused_l0 = Vec::new();
         {
+            let order = host.lock_queue_order();
             let mut tiles = s.tiles.lock().unwrap_or_else(|e| e.into_inner());
             for (at, mut l0_tile) in candidates.into_iter().zip(new_l0) {
-                match tiles.get_mut(&at) {
+                match tiles.get(&at) {
                     Some(cur) if cur.vram => {
                         let old = *cur;
                         // SAFETY: in-flight GPU work was drained above; `old.data` and `l0_tile.data`
@@ -5670,13 +5746,14 @@ impl Shadow {
                             copy_wc_page(old.data as *const u8, l0_tile.data as *mut u8);
                         }
                         l0_tile.used = old.used;
-                        *cur = l0_tile;
                         remapped.push((at, l0_tile));
                         retired.push(old);
                     }
                     _ => unused_l0.push(l0_tile),
                 }
             }
+            map_root_tiles_ordered(&order, self, s, &remapped);
+            tiles.extend(remapped.iter().copied());
         }
         if !unused_l0.is_empty() {
             drop(RetiredTiles {
@@ -5688,18 +5765,6 @@ impl Shadow {
             return;
         }
         VRAM_DEMOTIONS.fetch_add(remapped.len() as u64, Ordering::Relaxed);
-        map_tiles(&self.buffer, &remapped);
-        for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let shift = ((alias.start - self.start) / PAGE as u64) as u32;
-            let shifted: Vec<(u32, Tile)> = remapped
-                .iter()
-                .filter(|&&(at, _)| at >= shift)
-                .map(|&(at, t)| (at - shift, t))
-                .collect();
-            if !shifted.is_empty() {
-                map_tiles(&alias.buffer, &shifted);
-            }
-        }
         let fence = crate::host::in_flight_fence()
             .max(crate::host::finished_fence())
             .saturating_add(4);
@@ -5733,6 +5798,7 @@ impl Shadow {
         let mut base = self.start + page;
         while base <= address && base - self.start <= 4096 * page {
             if (address - base) % element == 0 {
+                let host = host()?;
                 return get_or_map_sparse_alias(
                     &s.tiles,
                     &s.aliases,
@@ -5741,14 +5807,12 @@ impl Shadow {
                         let len = self.start + self.len - base;
                         sparse_buffer(base, len, Some(self.clone())).map(Arc::new)
                     },
-                    |alias, tiles| {
+                    || host.lock_queue_order(),
+                    |order, alias, tiles| {
                         let shift = ((base - self.start) / page) as u32;
-                        let known: Vec<(u32, Tile)> = tiles
-                            .iter()
-                            .filter(|(at, _)| **at >= shift)
-                            .map(|(at, t)| (at - shift, *t))
-                            .collect();
-                        map_tiles(&alias.buffer, &known);
+                        map_view_tiles_ordered(
+                            order, s, &alias.buffer, shift, tiles.iter().map(|(&at, &tile)| (at, tile)),
+                        );
                     },
                 );
             }
@@ -7501,7 +7565,24 @@ mod tests {
     }
 
     #[test]
+    fn sparse_pin_words_matches_per_tile_or_across_boundaries() {
+        for first in 0..=130 {
+            for end in first..=130 {
+                let pins = [AtomicU64::new(0x42), AtomicU64::new(0x0100)];
+                let mut legacy = [0x42, 0x0100];
+                for tile in first..end.min(128) {
+                    legacy[tile / 64] |= 1 << (tile % 64);
+                }
+                pin_l0_words(&pins, first, end);
+                pin_l0_words(&pins, first, end);
+                assert_eq!(pins.map(|word| word.into_inner()), legacy, "{first}..{end}");
+            }
+        }
+    }
+
+    #[test]
     fn sparse_alias_is_hidden_during_mapping_and_published_once() {
+        let queue_order = Mutex::new(());
         let tiles = Mutex::default();
         let aliases = Mutex::new(vec![(1, "other")]);
         let is_target = |alias: &(u32, &str)| alias.0 == 2;
@@ -7514,13 +7595,23 @@ mod tests {
                 // A competing creator wins while this creator allocates off-lock.
                 assert!(tiles.try_lock().is_ok());
                 assert!(aliases.try_lock().is_ok());
+                assert!(queue_order.try_lock().is_ok());
                 let winner = get_or_map_sparse_alias(
                     &tiles,
                     &aliases,
                     is_target,
                     || Some((2, "winner")),
-                    |alias, _| {
+                    || {
+                        assert!(tiles.try_lock().is_ok());
+                        assert!(aliases.try_lock().is_ok());
+                        queue_order.lock().unwrap()
+                    },
+                    |_, alias, _| {
                         assert_eq!(*alias, (2, "winner"));
+                        assert!(matches!(
+                            queue_order.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
                         assert!(matches!(
                             tiles.try_lock(),
                             Err(std::sync::TryLockError::WouldBlock)
@@ -7537,7 +7628,8 @@ mod tests {
                 assert_eq!(winner, Some((2, "winner")));
                 Some((2, "loser"))
             },
-            |_, _| panic!("the losing creator must not enqueue mappings"),
+            || queue_order.lock().unwrap(),
+            |_, _, _| panic!("the losing creator must not enqueue mappings"),
         );
         assert_eq!(found, Some((2, "winner")));
         assert_eq!(*aliases.lock().unwrap(), [(1, "other"), (2, "winner")]);

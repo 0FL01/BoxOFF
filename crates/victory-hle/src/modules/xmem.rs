@@ -13,7 +13,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
-use victory_gpu::{PhysicalMappingClass, PhysicalPageIdentity, PhysicalPageInspection};
+use victory_gpu::{
+    PhysicalMappingClass, PhysicalPageAlias, PhysicalPageAliasSnapshot, PhysicalPageIdentity,
+    PhysicalPageInspection,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
     SetLastError,
@@ -2078,6 +2081,23 @@ unsafe impl victory_gpu::PhysicalPageBacking for CapturedPhysicalPage {
         }
     }
 
+    fn snapshot_aliases(
+        &self,
+        expected: PhysicalPageIdentity,
+        candidate: Option<PhysicalPageAlias>,
+        out: &mut [PhysicalPageAlias],
+    ) -> Option<PhysicalPageAliasSnapshot> {
+        let physical = physical_aliases_read()?;
+        snapshot_aliases_locked(
+            &physical,
+            &self.section,
+            self.index,
+            expected,
+            candidate,
+            out,
+        )
+    }
+
     unsafe fn access(
         &self,
         mode: victory_gpu::PhysicalPageAccess,
@@ -2110,6 +2130,10 @@ unsafe impl victory_gpu::PhysicalPageBacking for CapturedPhysicalPage {
 pub fn capture_physical_page(
     at: usize,
 ) -> Option<Arc<dyn victory_gpu::PhysicalPageBacking + Send + Sync>> {
+    Some(Arc::new(capture_ordinary_page(at)?))
+}
+
+fn capture_ordinary_page(at: usize) -> Option<CapturedPhysicalPage> {
     if at == 0
         || !at.is_multiple_of(PAGE)
         || at >= TITLE_MEMORY_CEILING
@@ -2144,7 +2168,92 @@ pub fn capture_physical_page(
     // Resolve and commit the owned mapping before publishing an allocation
     // owner. Never retain this holding range across a future GPU wait.
     drop(View::persistent_owned(owner.section.clone(), owner.index, 1)?);
-    Some(Arc::new(owner))
+    Some(owner)
+}
+
+fn physical_aliases_read() -> Option<RwLockReadGuard<'static, Physical>> {
+    // Mapping changes can notify GPU watch while holding the write lock.
+    // Report contention or poison as unavailable rather than waiting or
+    // reporting an empty snapshot during a mapping change.
+    PHYSICAL.try_read().ok()
+}
+
+pub(super) fn snapshot_physical_page_aliases(
+    anchor: PhysicalPageAlias,
+    expected: PhysicalPageIdentity,
+    out: &mut [PhysicalPageAlias],
+) -> Option<PhysicalPageAliasSnapshot> {
+    let physical = physical_aliases_read()?;
+    snapshot_anchored_aliases_locked(&physical, anchor, expected, out)
+}
+
+fn snapshot_anchored_aliases_locked(
+    physical: &Physical,
+    anchor: PhysicalPageAlias,
+    expected: PhysicalPageIdentity,
+    out: &mut [PhysicalPageAlias],
+) -> Option<PhysicalPageAliasSnapshot> {
+    let end = alias_page_end(anchor.at)?;
+    let (view, index) = physical.view_page(anchor.at, end)?;
+    if anchor.map_incarnation == 0 || anchor.map_incarnation != view.map_incarnation {
+        return None;
+    }
+    snapshot_aliases_locked(
+        physical,
+        &view.slice.section,
+        index,
+        expected,
+        Some(anchor),
+        out,
+    )
+}
+
+fn alias_page_end(at: usize) -> Option<usize> {
+    let end = at.checked_add(PAGE)?;
+    (at != 0 && at.is_multiple_of(PAGE) && end <= TITLE_MEMORY_CEILING).then_some(end)
+}
+
+fn snapshot_aliases_locked(
+    physical: &Physical,
+    section: &Arc<Section>,
+    index: usize,
+    expected: PhysicalPageIdentity,
+    anchor: Option<PhysicalPageAlias>,
+    out: &mut [PhysicalPageAlias],
+) -> Option<PhysicalPageAliasSnapshot> {
+    if expected.section != section.id
+        || expected.index != index
+        || section.whole_mapped.load(Ordering::Acquire)
+        || section.placed.load(Ordering::Acquire) != 0
+    {
+        return None;
+    }
+    let key = (Arc::as_ptr(section) as usize, index);
+    let aliases = physical.view_pages.get(&key).map_or(&[][..], Vec::as_slice);
+    let out = out.get_mut(..aliases.len())?;
+    for (&at, entry) in aliases.iter().zip(out.iter_mut()) {
+        let (view, mapped_index) = physical.view_page(at, alias_page_end(at)?)?;
+        if mapped_index != index
+            || !Arc::ptr_eq(&view.slice.section, section)
+            || view.map_incarnation == 0
+        {
+            return None;
+        }
+        *entry = PhysicalPageAlias {
+            at,
+            map_incarnation: view.map_incarnation,
+        };
+    }
+    out.sort_unstable_by_key(|alias| alias.at);
+    if out.windows(2).any(|pair| pair[0].at == pair[1].at)
+        || anchor.is_some_and(|anchor| !out.contains(&anchor))
+    {
+        return None;
+    }
+    Some(PhysicalPageAliasSnapshot {
+        count: out.len(),
+        section_bytes: section.size,
+    })
 }
 
 /// Snapshots xmem's mappings of aligned title pages under one read lock.
@@ -4020,11 +4129,42 @@ mod tests {
         assert_ne!(alias_before.map_incarnation, 0);
         assert_ne!(before.map_incarnation, alias_before.map_incarnation);
 
+        let indexed = |at: *mut c_void, view: PhysicalPageInspection| PhysicalPageAlias {
+            at: at as usize,
+            map_incarnation: view.map_incarnation,
+        };
+        let anchor = indexed(va, before);
+        let other_alias = indexed(alias, alias_before);
+        let identity = before.identity.unwrap();
+        let section = slice_of(a[0]).section;
+        let section_bytes = section.size;
+        let matches = |count| Some(PhysicalPageAliasSnapshot { count, section_bytes });
+        let snapshot = |anchor, expected, out: &mut [PhysicalPageAlias]| {
+            // Use the same snapshot with a blocking guard so other tests'
+            // allocator writes cannot make successful lookups flaky.
+            snapshot_anchored_aliases_locked(&physical_read(), anchor, expected, out)
+        };
+        let mut shown = [PhysicalPageAlias::default(); 2];
+        assert_eq!(snapshot(anchor, identity, &mut shown), matches(2));
+        assert!(shown.contains(&anchor));
+        assert!(shown.contains(&other_alias));
+        assert_eq!(snapshot(anchor, identity, &mut shown[..1]), None);
+        assert_eq!(section.captured_owners.load(Ordering::Acquire), 0);
+        drop(section);
+        let retained = capture_ordinary_page(va as usize).expect("retain the original page");
+
         assert_eq!(XMemMapPhysicalPages(va, 1, b.as_ptr()), va);
         let [replacement, _] = inspect();
         assert!(replacement.identity.is_some());
         assert_ne!(replacement.identity, before.identity);
         assert_ne!(replacement.map_incarnation, before.map_incarnation);
+        assert_eq!(snapshot(anchor, identity, &mut shown), None);
+        assert_eq!(
+            snapshot(indexed(va, replacement), identity, &mut shown),
+            None
+        );
+        assert_eq!(snapshot(other_alias, identity, &mut shown), matches(1));
+        assert_eq!(shown[0], other_alias);
         // SAFETY: `va` now maps B and is committed.
         assert_eq!(unsafe { va.cast::<u8>().read() }, 0x72);
 
@@ -4038,6 +4178,18 @@ mod tests {
         assert_ne!(after.map_incarnation, before.map_incarnation);
         assert_ne!(after.map_incarnation, replacement.map_incarnation);
         assert_eq!(alias_after.map_incarnation, alias_before.map_incarnation);
+        assert_eq!(snapshot(anchor, identity, &mut shown), None);
+        let new_anchor = indexed(va, after);
+        assert_eq!(snapshot(new_anchor, identity, &mut shown), matches(2));
+        assert!(shown.contains(&new_anchor));
+        assert!(shown.contains(&other_alias));
+        {
+            let _writer = physical();
+            assert_eq!(
+                snapshot_physical_page_aliases(new_anchor, identity, &mut shown),
+                None
+            );
+        }
         // SAFETY: `va` again maps A and is committed.
         assert_eq!(unsafe { va.cast::<u8>().read() }, 0x31);
 
@@ -4047,6 +4199,18 @@ mod tests {
         assert_eq!(inspect()[0].map_incarnation, 0);
         assert_eq!(XMemMapPhysicalPages(alias, 1, std::ptr::null()), alias);
         assert_eq!(XMemFreePhysicalPages(1, a.as_ptr()), 1);
+        assert_eq!(snapshot(other_alias, identity, &mut shown), None);
+        assert_eq!(
+            snapshot_aliases_locked(
+                &physical_read(),
+                &retained.section,
+                retained.index,
+                identity,
+                None,
+                &mut [],
+            ),
+            matches(0)
+        );
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
 
@@ -4319,6 +4483,19 @@ mod tests {
             section: slice_of(pages[0]).section.id,
             index: 0,
         };
+        let mut aliases = [PhysicalPageAlias::default(); 2];
+        let physical = physical_read();
+        for (at, view) in [va, alias].into_iter().zip(inspected) {
+            let anchor = PhysicalPageAlias {
+                at: at as usize,
+                map_incarnation: view.map_incarnation,
+            };
+            assert_eq!(
+                snapshot_anchored_aliases_locked(&physical, anchor, identity, &mut aliases),
+                None
+            );
+        }
+        drop(physical);
         assert_ne!(inspected[0].map_incarnation, inspected[1].map_incarnation);
         for view in inspected {
             assert_eq!(view.identity, Some(identity));

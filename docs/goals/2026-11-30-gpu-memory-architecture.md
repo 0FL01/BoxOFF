@@ -1,13 +1,316 @@
 # Goal: GPU-authoritative memory and sustained GTA VI performance
 
-Status: active
-Source: user VPM resumption directive and CPU-validated package, 2026-11-30
+Status: unmet
+Source: user physical-residency directive and verified external package, 2026-11-30
 Last updated: 2026-11-30
 
-**Resumed explicitly after the prior round closeout.** The working tree was clean
-at `a41451295733404b621a27109647fef686237984` (local `main` and `origin/main` at
-preflight); no repository/ancestor `AGENTS.md` governs these files. The closeout
-sections below are historical evidence, not the active execution directive.
+## Latest round closeout
+
+The user instructed us to capture progress, close the goals, and commit/push
+after rebasing on the updated remote. Execution for this round is closed; no
+game run or qualification is queued. The **10–15 rendered FPS** milestone and
+the **20–30+ FPS** objective remain unmet, not verified. The durable problem
+statement is [RAM/VRAM residency and coherence](../memory-residency.md).
+
+- Retained: indexed ordinary Section aliases with incarnations, ordered sparse
+  mapping transactions, exact synchronous completion, the opt-in diagnostics
+  and ByteOffset experiment, and bit-equivalent batched L0 pinning. The latter
+  removes redundant CPU metadata atomics; it is not a placement or FPS win.
+- Latest qualified gameplay artifact: `physical-residency-production`, frozen
+  EXE `fb22214dbe8feb469dd9f2971af0907ac023b996cf550800ef5fd08b30913dde`.
+  **146.85 ms / 6.81 FPS** versus **142.40 ms / 7.02 FPS** on the starting `main`.
+  Draw/drop workload and pressure differed; no cumulative FPS improvement was
+  established. No DEFAULT owner was admitted by the title.
+- DIRECT clock build (`41f3a7ca…`) observed 867 valid samples at 100 MHz; the
+  user-directed stop returned 130, with the mixer unloaded and no owned
+  streams. This exercises the default-off sampler but does not qualify a
+  stationary-room decomposition or a new gameplay baseline. Source builds
+  and raw evidence are separate from the last accepted game measurement.
+- The detached scoped owner and one-tile legacy mirror bridge, the checked
+  vkd3d source patch and DLL manifest, and the unexecuted Host/driver gates are
+  preserved in `$HOME/.local/share/boxon/research/physical-residency-closeout.LAMmnK/`
+  (`SHA256SUMS` verified). They are not merged into the title backend. The
+  separately named late-root GPU component gate passed before closeout;
+  the new three-arm full-Host gate was cancelled before launch. The rebuilt
+  vkd3d fork has not run its failure-injection GPU gates; no driver was deployed.
+
+## Historical checkpoint for this round: ordinary-owner routes before placement
+
+`git fetch origin main` confirmed clean `1c5f39447c3f3ee41f09a1b56fc671916b9d98ec`.
+Commit and push at the end, not between experimental arms. The finish line is
+the measured R1/R3 target below, not a passing component, a new control, or a
+win over an artificial comparator. Retain the prior accepted baseline until
+matched game evidence qualifies a replacement.
+
+- Source: `~/Downloads/boxon-physical-residency-verified-2026-11-30.zip`, SHA-256
+  `7a511c14c555db8e0af471e9528a212e85f49f5129f03631efe6f83efba261c2`.
+  All 230 manifest entries verified; extraction under
+  `$HOME/.cache/opencode-tmp/opencode/boxon-archive.n2QSCw/`. `DECISION.txt`,
+  `review/REPORT.txt`, `physical/`, `descriptors/`, `cross-stack/`, `root/`, and
+  the prior ZIP are source evidence and reproducible components, not a GPU or
+  gameplay measurement. Ordinary `Section.id + index`, no-op skip, and run
+  coalescing are already in main; don't rewrite them. Whole reassignment is a
+  separate identity defect, not a demonstrated frame bottleneck.
+- Native BAR-read discriminator (`$w/visible-vram-{read,stream}.log`,
+  `visible-vram-summary.json`): paired AB/BA on CPU 0, RX 6700 XT and the
+  patched process-local RADV. GPU filled both 64 MiB allocations and fenced;
+  every copy verified every byte. Driver-owned visible VRAM type 3/`0x7`
+  versus cached GTT type 5/`0xe`: six-trial median plain `memcpy` **0.011 vs
+  4.04 GiB/s**, the SSE4.1 streaming-load copy **0.093 vs 11.40 GiB/s**;
+  a dependent 4 KiB-stride randomized walk over 16 MiB took **1.48 µs vs
+  16.84 ns per load**. These are single-threaded CPU-read figures, not PCIe
+  capacity, GPU DMA, title demand or Wine import timing. The GTT walk can cache
+  its repeatedly visited lines; this is not uncached DRAM latency. They argue
+  against putting CPU-hot/read-heavy classes directly in WC visible VRAM;
+  leave that policy for separately qualified ranges. Source and commands
+  stay outside git with the run evidence.
+- R2/R3 gate: enumerate actual `(VA, incarnation)` memberships for the same
+  physical key, find all bound roots and shifted views (not just the marked
+  VA), account other representations and hold/revalidate late publications.
+  Old readers retire per queue. A descriptor copy cannot freeze PTEs. Snapshot
+  or CPU exclusion, not merely an `Arc<Section>`, owns a content version.
+  Initial capture pins the **Section**, so keep the retention interval and
+  possible promotion interference visible. Don't hold Wine/PHYSICAL mapping
+  locks through GPU waits.
+- First runtime comparison: untouched mapped L0, same-cohort staged L0, and
+  same-cohort staged unmapped DEFAULT, both eager to the captured owner before
+  CPU consumers and guest signals. Verify real bound routes, transfers and
+  correct bytes under partial writes, shifted/late routes, A→B→A, and an
+  independently gated old reader. Unresolved FIRST/bindless/I/O isn't empty;
+  40.91 MiB of marked ordinary exposure is not admitted coverage. Use actual
+  game bytes/workload and comparable quiet profiles; a vacuous cohort or a
+  staged-only win cannot replace the production baseline.
+- Keep the pager out of the placement discriminator. The prior stateful
+  MINOR|WP mechanism and Wine observer are inputs for demand, not permission to
+  close live aliases or raw I/O. Pinned vkd3d already has standard ByteOffset
+  views (OPTIONS22, stride 12/offset 4 GPU donor test); windows 0.62.2 requires
+  an exact 48-byte UAV shim, not a private shader ABI. Verify the actual model
+  before relying on that simplification. Donor AnyPS5 `2af8e79` (shared GTT
+  chunk cache) and VIctory-xmem `cd811c1` (physical BO pools) are alternatives
+  for the same manager, not prerequisites for DEFAULT or transferable FPS.
+- Current evidence root: `$HOME/.cache/opencode-tmp/opencode/boxon-physical-residency.rbsocX`.
+  Current-main release was rebuilt and pinned before changes (EXE SHA-256
+  `870e3c30f688ec1499e7b4d8b089ecd71c8370a36d23c5e9a4026fab2557fba8`).
+  `physical-residency-main-A` passed six clean fixed-room intervals: **142.40
+  ms/frame / 7.02 rendered FPS**, p90/p99 149.00/216.35 ms, prepare 49.75,
+  host execute/wait 77.70, landing 14.10 ms / 40.50 MB dirty spans, draws/drops
+  4,894/339.5. Game PSS 6.73 GiB, SwapPss 1.77 GiB, client resident VRAM/GTT
+  9.46/5.28 GiB. Tutorial and room captures inspected, room MAE 1.627; the
+  measurement window ended before the 8,069-sample CPU profile began. This run
+  is the current-main control, not an FPS gain over historical controls.
+- Portable local replay passed (`archive-replay.log`): 14 native physical
+  cases including 3,000 remaps, 345 schedules of the ordering model, 4,835,260
+  descriptor-oracle assertions, and the exact ABI layout fixture. On this
+  machine `/dev/udmabuf` was accessible and the 25 native ioctl/CPU checks
+  passed at the actual 64 MiB limit. No Vulkan/Wine import is proved by that
+  replay. PCIe link reports x16 at 16 GT/s, not achieved transfer throughput.
+- `physical-residency-routes-Q` (EXE `e5ae259f…3af25`) reached the same room
+  (MAE 1.407); instrumentation makes it **not a timing arm**. Six contained
+  windows had 38.41 MiB median unique ordinary fresh-mark exposure with full
+  indexed-alias snapshots, approximately 3,381 guest aliases, 1,233 tiled
+  canonical coordinates, 6,165 shifted coordinates and 2,148 not-yet-tiled
+  aliases. Across 41 windows: no sampled owner had *every* CPU alias already
+  tiled, and no sampled owner had populated tiles in more than one canonical
+  root. In the six windows, resolved Section virtual sizes totalled 710 MiB
+  per window, not retained or resident bytes. This rejects an all-already-tiled
+  admission rule. It supports a same-root pilot with multiple coordinates per
+  slot and **lazy late tile binding** (leave holes null until legacy would
+  allocate). Untiled aliases can still reach another root later. Counts are
+  software publications, not completed PTE observations, actual GPU accesses,
+  CPU demand, or exclusive route proof. The early log label `sparse_only` was
+  removed: it did not check alternate image/texture representations. Evidence:
+  `$w/physical-residency-routes-Q-{analysis,exact-intervals}.json` and `-routes.log`
+  (`$w/summarize-routes.py` pairs each row with its real coverage-window bounds),
+  where `$w` here is the current evidence root.
+- Independent source witness: an SRV/UAV uses the resource width to select its
+  shadow; a 2 GiB-crossing resource can use a separate mapped buffer even if
+  the declared write span fits inside one root. A placed texture can use an
+  independently versioned image with the same title bytes. No existing buffer
+  overlap in the Q snapshot does not prove absence of either route in a flight.
+  Next discriminator: track actual descriptor/resource identity (not only the
+  declared range), qualify a nonempty scope with no unresolved overlaps, and
+  use one checked suffix completion before landing or reusing staging. The old
+  warning-only wait is not sufficient for a GPU-authoritative version.
+- Exact-stack CPU profile (`main-A-offline/REPORT.md`): 8,069 samples, none lost;
+  `tables_cached` 4.67%, AVX2 copy and merge 7.58% of on-CPU samples. These
+  fractions do not divide frame latency or the blocked fence wait. The cinematic
+  reached 8.17 GiB client-resident GTT and 3.05 GiB available host RAM. Room
+  tile migrations were flat; reported local-budget headroom was 806 MiB.
+- Hardware gates (`gates/`) passed on RX 6700 XT: cached L0 type 5/`0xe`/heap 0,
+  DEFAULT type 0/`0x1`/heap 1. Both arms use the permanent sparse copy view,
+  two roots with shifted views, a UAV write, an independently gated old queue,
+  an A→B→A Win32 remap, partial and neighbor checks, and a late view. A separate
+  test using **Boxon's real sparse mapping entry points** resolves two aliases
+  of one root to the same DEFAULT slot, leaves the second coordinate null
+  until tile materialization, and verifies all six root/shifted coordinates
+  after late publication. These are byte gates, not a title owner enrollment.
+  Also passed 43 xmem, 24 DirectStorage, and the concurrent alias-publication
+  gate. Indexed snapshots validate (Section ID, index, VA incarnation), require
+  no capture or promotion pin, and refuse contention/overflow/whole/placed.
+- Matching-device descriptor probe passed after cloning an initialized isolated
+  prefix (first, clean-template attempt timed out before creating a device).
+  `71cae091` on patched RADV chose **VK_EXT_descriptor_heap** and returned
+  OPTIONS22 `CreateByteOffsetViewsSupported=1`. Logs:
+  `descriptor-probe/run.gnZHeE/`. This confirms a capability, not view-byte
+  correctness or an FPS effect. Keep existing shader semantics and fall back
+  on unsupported/untested view classes.
+- Matched narrow-candidate matrix: `$w/run-lighter-arms.sh` freezes one release
+  and compares both controls-off, pin-words only, structured ByteOffset only,
+  and controls-off again. Each arm uses the same own-save, warmed cache seed,
+  quiet mixer procedure and six uncaptured room windows. This is not the
+  staged-placement discriminator; don't promote either flag on image changes,
+  omitted work, or a difference within control drift. The independently parked
+  prior pin trial was never an accepted game B.
+- This matrix completed on EXE `bc5a80a330fcc6cf8086b1f73ec223ce0ca7afc0f8786b653da612a1bd30d7ff`.
+  All four room/image/neutral-input windows passed. The relevant medians:
+
+  | Arm | ms/frame | Rendered FPS | p50/p90/p99 ms | Prep / host wait-execute / copy-back ms | Draws / drops | Shifted resources created |
+  |---|---:|---:|---|---|---|---:|
+  | Foundation A1 | 153.90 | 6.50 | 144.40/154.70/193.30 | 57.75/80.70/14.85 | 4,910.5/338.5 | 647 |
+  | Pin words only | 140.60 | 7.11 | 141.95/147.95/198.80 | 47.30/78.90/14.15 | 4,881.5/341.5 | 645 |
+  | Structured ByteOffset only | 144.95 | 6.90 | 143.85/150.95/188.80 | 50.35/77.15/15.70 | 5,016/367 | 2 |
+  | Foundation A2 | 146.00 | 6.85 | 144.30/152.90/222.90 | 51.75/78.20/15.40 | 4,990.5/355.5 | 647 |
+
+  The six pin-batching preparation samples (45.80–48.10 ms) all beat both
+  same-EXE controls. Adopt this as a narrow metadata optimization on verified
+  bit parity and final release qualification (`VICTORY_PIN_WORDS=0` is the
+  legacy control), not as an FPS baseline claim: off-to-off drift was 7.90 ms,
+  and the improvement over initial main-A was just 1.80 ms with slightly less
+  work. ByteOffset issued real SRVs/UAVs and eliminated 645 of 647
+  artificial buffer-view creations in this scene/run without losing the room
+  image. The 1.05 ms difference against A2 is inside drift, with different
+  draw/drop and pressure histories. Keep it as a topology option, not an FPS
+  or physical-residency optimization. Bytes at different guest VAs still need
+  physical closure. Raw logs and images under `boxon-performance-pivot/`,
+  analyzer output at `$w/lighter-arms-analysis.json`.
+- Current qualification follow-up: `$w/run-final-gates.sh` rechecks the
+  hardware transport, same-root late publication and sparse ByteOffset bytes,
+  including wrong/absent suffix and inactive staging slots. The fence check
+  proves the queue reached a point; it is not proof by itself that a void
+  command-list submission ran. The test transport records a literal suffix
+  epoch and checks it separately before exposing payload. FIRST diagnostics
+  now inventory the actual texture refresh *candidates* drained by both
+  `Early::take` passes with the heap worker off. Their VAs are resolved at a
+  later pre-submit endpoint and could have changed since refresh; zero overlap
+  is not an exclusion proof. These are not demand faults or alias leases.
+- `$w/run-source-census.sh` is the next targeted title qualification, not a
+  performance arm. It distinguishes populated vs. potential multi-root
+  memberships, cached L0 vs. WC L1 routes, actual FIRST refresh candidates,
+  and a bounded comparison of the proposed eager upload to live legacy L0
+  bytes after preparation and before execution. Compare ordinary owners
+  across aliases *and* against the guarded CPU sample of an indexed alias;
+  sample between two membership checks without capture or a promotion pin.
+  This observation is not atomic with ordinary stores or I/O. Bindless can
+  leave data in a legacy GPU copy, and a partial refresh can leave untouched
+  bytes different. Whole-page differences are a warning (may lie outside the
+  active view), not a proof of game corruption. If live routes conflict inside
+  used spans, either seed from the correct old GPU version or narrow/decline the
+  cohort instead of overwriting it from CPU. Equal bytes alone do not establish
+  a lease, future stability, or native-I/O ordering.
+- **Source census completed** (`physical-residency-sources-Q`, EXE
+  `8877d6dd…c71cd`). In six contained room windows the median **617.5** sampled
+  ordinary owners (38.59 MiB) all had aliases in **multiple potential 2 GiB
+  roots**: zero had populated tiles in multiple roots, but a registry keyed to
+  just the currently populated root is insufficient. There were 1,257.5
+  populated tile coordinates (median 6.5 WC L1) and 2,080 untiled aliases.
+  FIRST consulted a median 1,085.5 refresh candidates per window, with no
+  observed overlap at the later pre-submit endpoint; this excludes neither
+  earlier remaps nor actual CPU/texture conflicts.
+- **CPU upload is not universally byte-equivalent.** Of 118 guarded samples
+  (97 distinct physical owners), two disagreed with mapped L0 and the legacy
+  aliases themselves disagreed in both cases. One had a fresh ordinary shader
+  mark (32,989 differing bytes in the full-page comparisons); one was in the
+  fixed-room window (11,493 bytes, no fresh mark). In the fixed room the three
+  fresh sampled pages also had at least one WC alias not included in the byte
+  comparison. This rules out blindly uploading whole CPU pages for all owners;
+  it does not prove the differing bytes are in live view ranges or that a
+  conservative nonempty cohort is impossible. Evidence: `$w/physical-residency-
+  sources-Q-{exact-intervals,byte-summary}.json` and `-bytes.log`.
+- Final component rerun `$w/closure-gates.p0Qcal/`: staged L0/DEFAULT type and
+  byte gates, late publication/hole semantics, ordinary and *sparse* ByteOffset
+  shader bytes and bounds, alias publication all passed. The sparse descriptor
+  gate compares the legacy view at shift 64 KiB/first 1 with root offset 65,548
+  (stride 12), and reads back through the opposite alias. The staging gate
+  rejects a completed fence with the suffix omitted, a replayed old suffix,
+  and a slot past the short suffix's active extent. `UpdateTileMappings` still
+  reports only issuance, not driver acceptance of every individual bind.
+- The next live-placement trial is under development in the detached research
+  worktree `$w/stage-worktree`, separate from the release checkout. It targets
+  a bounded, synchronous DIRECT flight with strict pre-submit byte equality,
+  complete current physical membership, lazy late routes across chunks, and
+  guarded restoration/landing. This scoped comparison can establish a first
+  locality signal, not persistent PTE/content ownership by itself. It is not
+  part of the qualified release until a nonempty title gate passes. A timed
+  staging comparison must report all extra restore/transfers/waits, and still
+  compare to untouched mapped L0. Do not relax the invariant on an empty
+  cohort or claim improvement from the component-only bytes.
+  The isolated `ScopedRoutes` hardware fixture (`$w/stage-route-gate.cA0i6g`)
+  passed: an untiled alias in a previously uncreated root joined when
+  materialized; after restoring it, overwriting the staged slot no longer
+  changed either legacy route. That does not exercise CPU/raw-I/O exclusion
+  or driver bind rejection. The scoped Host implementation builds, but no
+  title CPU/raw-I/O lease is registered; `unproved_cpu_io_scope` is an
+  intentional refusal, not a qualified in-game placement arm. The current
+  source census also identifies a ~710 MiB Section, so a 256 MiB retained
+  Section cap would veto it even with a lease. The research cap is 768 MiB
+  charged once per Section; it is not 768 MiB of new GPU allocation.
+  `physical-residency-stage-refusals-Q`, EXE `6fff140f…`, tried DEFAULT with
+  ByteOffset enabled: 17,008 logged attempts across 19 windows, zero staged
+  owners/binds/transfer bytes; the three sparse-writing candidates all hit
+  `unproved_cpu_io_scope`. It then hit a RADV SQC read GPUVM permission fault
+  at `0x8001072000` in the cutscene and exited 5 (`bounded_completion`). This
+  is a real execution failure, not a DEFAULT placement measurement. No staged
+  operation was issued; do not attribute the fault to placement. ByteOffset
+  remains opt-in and is not part of the qualified release.
+  That same-binary ByteOffset-off control (`physical-residency-stage-no-byteoffset-Q`)
+  passed the cutscene with the exact same 12 pipeline labels in the nearby
+  eight-list batch and reached the fixed room (MAE 1.684). It logged 16,510
+  lease refusals across 58 reporting windows, zero staged binds or bytes;
+  its **157.70 ms / 6.34 FPS** is a refusal diagnostic, not a treatment
+  effect. ByteOffset or its interaction with this build is the leading
+  discriminator; the passing earlier ByteOffset arm and absence of a
+  resource attribution mean this one pair is not a confirmed regression.
+  There is a separate smaller discriminator: stage only a private legacy L0
+  sparse tile and its covering shifted GPU resources, then restore **all**
+  GPU bytes to the original mirror before the unmodified marks, snapshots,
+  and current-VA copy-back. That does not dereference or seal guest memory,
+  change kernel I/O, or unify distinct VAs; it cannot qualify persistent
+  physical ownership. It can isolate placement cost before the title lease
+  exists. Unchecked driver binds can silently misroute and lose writes even
+  after a successful suffix fence, so require a checked vkd3d path or a
+  distinct-byte witness over every affected route including restore. The
+  exact-owner path still needs a CPU/alternate-route lease; a PTE guard
+  alone can deadlock (`XMemFreePhysicalPages` reads the caller's page list
+  with `PHYSICAL.write()` held) and raw kernel I/O can bypass the fault path.
+- Native staged DMA gate (`$w/transport-bench/run.dzFdkK/`): twelve timed
+  AB/BA pairs per size, all full-byte checks passed on the same RADV graphics
+  queue. Cached type-5 upload → working → cached type-5 readback; only the
+  working allocation differs (type 5/`0xe` vs type 0/`0x1`). GPU timestamp
+  medians at 1/4/16 MiB per leg were **0.127/0.469/1.858 ms** (GTT working)
+  versus **0.062/0.299/1.164 ms** (DEFAULT working). CPU submit-through-fence
+  medians were **0.256/0.636/2.058** vs **0.183/0.448/1.355 ms**. This
+  isolates placement-dependent transfer cost, not sparse mapping, shader
+  locality, copy-back, budget behavior, or the unchanged mapped-L0 baseline.
+- **Qualified release checkout:** `physical-residency-production` with default
+  pin batching, ByteOffset and all census flags unset. Bit-parity test passed;
+  the game completed six clean fixed-room intervals, image MAE 1.313, then a
+  separate 25 s CPU profile. **146.85 ms / 6.81 rendered FPS**, p50/p90/p99
+  147.05/156.80/204.15 ms, prepare 49.35, host execute/wait 81.70, copy-back
+  14.80 ms / 42.45 MB dirty spans. Draws/drops 5,001/361.5, no compile/pipeline
+  wait. Process PSS 8.87 GiB, no sampled SwapPss; resident VRAM/GTT 9.80/5.06
+  GiB. Against original main-A this was **4.45 ms slower / −0.21 FPS** with
+  more renderer work and different pressure; no cumulative FPS gain or gain
+  from placement is established. The bit-equivalent batching reduces duplicate
+  CPU metadata work, not PCIe traffic or landing. `victory.exe` SHA-256
+  `fb22214dbe8feb469dd9f2971af0907ac023b996cf550800ef5fd08b30913dde` at
+  `target/x86_64-pc-windows-msvc/release/victory.exe`, frozen copy and PDB under
+  `$w/physical-residency-production-inputs/prepared/`. This is the verified
+  executable with the foundation, not an achieved 10–15 FPS baseline.
+  Independent exact-EXE/PDB post-window profiling found **80 → 2** samples
+  on the targeted pin loop/helper in two 25 s profiles (both zero lost), not
+  a change in the pinned tile set. AVX2 copy/merge remained 7.84% of on-CPU
+  samples and descriptor tables 4.27%. Host execute/wait is still the largest
+  unresolved frame-time bucket, not a GPU timestamp. See `$w/production-offline/`.
 
 ## Active VPM checkpoint
 
@@ -306,17 +609,20 @@ stopped.
   above**, by addressing architectural causes rather than skipping work.
   Acceptance: equivalent own-save scene/input, release A/B/A, correct image and
   comparable draw/drop workload; report frame medians/tails and RAM/VRAM/GTT.
-  Status: in_progress. Current clean quiet reference is 144.45 ms/f (6.92 FPS);
-  neither it nor prior references imply that the complete title workload renders.
+  Status: closed unmet. Current qualified foundation run is 146.85 ms/f
+  (6.81 FPS); neither it nor prior references imply that the complete title
+  workload renders or that the regression/improvement is attributable.
 - R2 — Reconcile donor research with current main, investigate independently via
   `general`, and run real profiling/prototypes/low-level benchmarks.
-  Status: in_progress. Independent recon, local reproduction and component
-  gates are verified; CPU demand and qualified title cohort coverage remain open.
+  Status: verified for this round. Independent source recon, local archive
+  reproduction, profiling and component evidence are recorded. CPU demand and
+  qualified title cohort coverage remain unmeasured; no active work remains.
 - R3 — Implement and review confirmed improvements, commit/push accepted changes
   to main, build the current production executable, and preserve measured gains,
   failures, bottlenecks and reproducible next actions across sessions.
-  Status: in_progress for the FPS objective. Physical-owner correctness foundation
-  and mixer launcher are committed/pushed; no FPS optimization was adopted.
+  Status: closeout foundation only. No validated title placement or FPS
+  optimization was adopted. Production and opt-in experimental evidence are
+  separated above.
 - R4 — All subsequent game launches must be silent **through the mixer**, with
   volume0 for both the loading audio process and its replacement on transition
   to the3D world (user follow-up,2026-11-30). Preserve audio of other applications;
@@ -329,7 +635,8 @@ stopped.
 
 Work autonomously in evidence-led cycles: profile → hypothesis → independent
 `general` analysis → prototype → implementation → build → game → measurement →
-analysis/review → commit/push for deterministic improvements → profile again.
+analysis/review → reprofile the qualified local baseline. Commit/push confirmed
+changes at the end of the work, per the latest user instruction.
 Continue while promising falsifiable hypotheses remain. The plan is a GPS, not
 rails: revise it after evidence, including failed architectural assumptions.
 Do not mark this objective complete after one success or a synthetic-only gain.
@@ -716,6 +1023,7 @@ interleave controls rather than attributing drift to an architecture change.
 
 ## Previous round closeout status
 
-The previous round ended paused at the user's request, without an FPS improvement.
-The current active goal, opened by the new instruction, is governed by the VPM
-checkpoint above. The previous closeout is not a blocker for further work.
+Both recorded rounds are closed without a confirmed FPS improvement. The
+latest closeout at the top of this document owns the disposition. Resume
+only on a new directive; the design problem and unmet outcomes remain evidence
+for future work, not a queued experiment.

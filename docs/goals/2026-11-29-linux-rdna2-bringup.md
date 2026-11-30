@@ -1,6 +1,6 @@
 # Goal: Linux/RDNA2 compatibility and controllable-world bring-up
 
-Status: active objective; execution paused by user after the architecture round
+Status: closed by user; compatibility milestones verified, full objective unmet
 Source: user P0–P5 compatibility/Quick Boot work packages, R7–R23 follow-ups and Performance R&D pivot
 Last updated: 2026-11-30
 
@@ -30,7 +30,7 @@ contract before changing runtime, driver, input, caches or profiling scope.
 ## Current execution authority
 
 The 2026-11-30 architecture directive expanded memory/submission scope; the later
-user instruction closes that round with cleanup/commit/push and pauses execution.
+user instruction closes execution for all current goals with cleanup/commit/push.
 Follow the
 [GPU memory architecture goal](2026-11-30-gpu-memory-architecture.md) for current
 state; earlier closed rounds below remain historical evidence. No experiment is queued.
@@ -60,7 +60,7 @@ state; earlier closed rounds below remain historical evidence. No experiment is 
   draws. See [P0 evidence](linux-rdna2-bringup/performance-rd.md#p0-reference-identities-and-measurement-protocol).
   It is not a controlled speedup over the older 4K diagnostic/RGP run or a
   hardware ceiling. CPU copying and GPU work remain; trace findings are leads.
-- **Execution:** paused by the latest user instruction after the architecture round.
+- **Execution:** closed by the latest user instruction after the architecture round.
   Overnight timers remain closed; no game/build/profiling loop should resume on
   standing authorization alone.
 
@@ -85,7 +85,7 @@ documents the previous round. Open outcomes remain open.
 
 ## Completion
 
-**Not complete.** Preserve the existing outcome IDs/statuses and measured negative
-results when updating the linked documents. Close the goal only when the contract
-and remaining outcomes are satisfied with current evidence; a saved trace or a
-correct synthetic result alone is insufficient.
+**Execution closed; objective not fully met.** Preserve the existing outcome
+IDs/statuses and negative results. Verified room control does not establish
+universal correctness, sustained playable FPS, or the remaining hardware
+measurements. No launch or further analysis is queued.

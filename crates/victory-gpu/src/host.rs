@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock};
 mod large;
 mod owner_access;
 mod owner_census;
+mod submission_clock;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -117,6 +118,19 @@ fn late_most() -> usize {
 }
 
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
+
+/// Access to the host queue while respecting relay submission order.
+pub(crate) struct QueueOrder<'a> {
+    host: &'a Host,
+    _relay: Option<std::sync::MutexGuard<'static, u64>>,
+}
+
+impl QueueOrder<'_> {
+    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        self.host.queue()
+    }
+}
+
 static LINE: Mutex<Line> = Mutex::new(Line::new());
 static RELAY_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
@@ -542,6 +556,7 @@ pub(crate) struct Host {
     presenter: Mutex<Option<Presenter>>,
     /// Device-local VRAM card buffer engine (Wave64 GPU page hashing), lazily initialized.
     card: OnceLock<Option<Mutex<crate::card::CardEngine>>>,
+    submission_clock: Option<Mutex<submission_clock::Clock>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -964,7 +979,7 @@ impl Host {
             let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
             let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
             let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
-            Ok(Host {
+            let mut host = Host {
                 device,
                 depth_bounds_supported,
                 gpu_upload,
@@ -984,7 +999,10 @@ impl Host {
                 next_rtv: AtomicU32::new(0),
                 presenter: Mutex::new(None),
                 card: OnceLock::new(),
-            })
+                submission_clock: None,
+            };
+            host.submission_clock = submission_clock::Clock::enabled(&host);
+            Ok(host)
         }
     }
 
@@ -1016,18 +1034,28 @@ impl Host {
         *submitted += 1;
         let fence_val = *submitted;
         // SAFETY: caller holds `self.submitted`; `cmd` is closed; fence & event are ours.
-        unsafe {
+        let signal = unsafe {
             self.queue.ExecuteCommandLists(&[Some(cmd)]);
-            let waited = self
-                .queue
-                .Signal(&self.fence, fence_val)
-                .and_then(|()| self.fence.SetEventOnCompletion(fence_val, self.event));
-            match waited {
-                Ok(()) => {
-                    WaitForSingleObject(self.event, INFINITE);
-                }
-                Err(e) => tracing::warn!(error = %e, "card GPU wait failed"),
-            }
+            self.queue.Signal(&self.fence, fence_val)
+        };
+        self.require_submission_completion(fence_val, signal);
+    }
+
+    /// A synchronous caller may publish GPU output or recycle staging only
+    /// after its own exact queue point completes. The caller holds `submitted`
+    /// (which owns the event), but no sparse-mapping lock.
+    fn require_submission_completion(&self, value: u64, signal: windows::core::Result<()>) {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        // SAFETY: our live fence and exclusively held event.
+        let armed = signal.and_then(|()| unsafe { self.fence.SetEventOnCompletion(value, self.event) });
+        if let Err(error) = armed {
+            fail(format_args!("could not arm synchronous host fence {value}: {error}"));
+        }
+        // SAFETY: our live event, armed above for this submission.
+        let waited = unsafe { WaitForSingleObject(self.event, INFINITE) };
+        let done = Self::fence_completed(&self.fence);
+        if waited != WAIT_OBJECT_0 || done.is_none_or(|done| done < value) {
+            fail(format_args!("host fence {value} not completed: wait={waited:?}, fence={done:?}"));
         }
     }
 
@@ -2438,11 +2466,14 @@ impl Host {
     ///
     /// Must not be called from inside [`in_parallel`] while a submission holds
     /// `self.submitted`.
-    pub(crate) fn drain_and_signal<R>(&self, f: impl FnOnce() -> (R, bool)) -> (R, Option<u64>) {
+    pub(crate) fn drain_and_signal<R>(
+        &self,
+        f: impl FnOnce(&QueueOrder<'_>) -> (R, bool),
+    ) -> (R, Option<u64>) {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_in_flight_locked(&mut submitted);
-        let _order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let (result, signal) = f();
+        let order = self.lock_queue_order();
+        let (result, signal) = f(&order);
         let fence = if signal {
             *submitted += 1;
             let fence_val = *submitted;
@@ -2526,8 +2557,11 @@ impl Host {
 
     /// Serializes direct `self.queue` operations (such as `UpdateTileMappings`)
     /// with command-list submissions when `relay()` is active.
-    pub(crate) fn lock_queue_order(&self) -> Option<std::sync::MutexGuard<'static, u64>> {
-        relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+    pub(crate) fn lock_queue_order(&self) -> QueueOrder<'_> {
+        QueueOrder {
+            host: self,
+            _relay: relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())),
+        }
     }
 
     /// Drains in-flight GPU work without locking `self.submitted` (safe to call
@@ -3205,7 +3239,7 @@ impl Host {
             // the live bitmap; a warning-only drain does not establish that.
             let done = unsafe { self.fence.GetCompletedValue() };
             (done != u64::MAX && done >= *submitted)
-                .then(|| owner_census::Submission::observe(runs, &cpu_back))
+                .then(|| owner_census::Submission::observe(runs, &cpu_back, &early.consulted_first))
                 .flatten()
         } else {
             None
@@ -3267,6 +3301,7 @@ impl Host {
         }
         let mut async_signalled = false;
         let mut card_after_ran = false;
+        let mut queue_observation = None;
         // Single-submit merging: when not splitting for per-list timing and
         // `VICTORY_MERGE_GROUPS` is active, combine `first`, `card_before`,
         // all `lists`, and `card_after` into one `ExecuteCommandLists`.
@@ -3298,8 +3333,20 @@ impl Host {
                         &combined
                     };
                 *submitted += 1;
+                // Only the normal merged, synchronous title path. Keep its
+                // existing batch intact, including early/card/prelude work.
+                let sample = self
+                    .submission_clock
+                    .as_ref()
+                    .filter(|_| keep.is_some() && !relay_on && !allow_multi && !can_async)
+                    .and_then(|clock| submission_clock::Clock::start(clock, &self.queue));
                 // SAFETY: closed lists.
                 unsafe { self.queue.ExecuteCommandLists(submit_slice) };
+                let sample = sample.map(|sample| {
+                    let merged_enqueued = std::time::Instant::now();
+                    sample.enqueue_suffix(&self.queue);
+                    (sample, merged_enqueued, std::time::Instant::now())
+                });
                 crate::awake::sent(&self.device);
                 *submitted += 1;
                 let fence_val = *submitted;
@@ -3315,22 +3362,15 @@ impl Host {
                         }
                         async_signalled = true;
                     }
+                } else if let Some((sample, merged_enqueued, suffix_enqueued)) = sample {
+                    let observation =
+                        sample.finish(self, fence_val, prepared, merged_enqueued, suffix_enqueued);
+                    queue_observation = Some((observation, submit_slice.len()));
                 } else {
                     // SAFETY: the fence and event are ours; wait outside `QUEUE_ORDER`.
                     let signalled = unsafe { self.queue.Signal(&self.fence, fence_val) };
                     drop(order_guard.take());
-                    unsafe {
-                        match signalled.and_then(|()| {
-                            self.fence.SetEventOnCompletion(fence_val, self.event)
-                        }) {
-                            Ok(()) => {
-                                WaitForSingleObject(self.event, INFINITE);
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "host submission not waited for")
-                            }
-                        }
-                    }
+                    self.require_submission_completion(fence_val, signalled);
                 }
             }
         } else {
@@ -3397,16 +3437,7 @@ impl Host {
                 if !each && i + 1 == groups.len() {
                     drop(order_guard.take());
                 }
-                unsafe {
-                    match signalled
-                        .and_then(|()| self.fence.SetEventOnCompletion(fence_val, self.event))
-                    {
-                        Ok(()) => {
-                            WaitForSingleObject(self.event, INFINITE);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-                    }
-                }
+                self.require_submission_completion(fence_val, signalled);
                 #[cfg(feature = "diagnostics")]
                 if each {
                     // SAFETY: a plain query.
@@ -3675,6 +3706,9 @@ impl Host {
             crate::marks::clear_pending();
         }
         self.log_messages();
+        if let Some((observation, merged_lists)) = queue_observation {
+            observation.log(this_submission, runs.len(), merged_lists, gpu);
+        }
     }
 
     /// After a submission ran: what its shaders wrote goes back into title
@@ -7295,6 +7329,9 @@ struct Early {
     before: Vec<D3D12_RESOURCE_BARRIER>,
     after: Vec<D3D12_RESOURCE_BARRIER>,
     used_list: Option<EarlyReturn>,
+    /// Diagnostic only: title texture spans consulted for FIRST refresh by
+    /// this submission, before either pass can consume the global queue.
+    consulted_first: Vec<(usize, usize)>,
 }
 
 impl Early {
@@ -7344,6 +7381,12 @@ impl Early {
                 .map(|(staging, copy)| (staging, copy, std::sync::atomic::AtomicBool::new(false)))
                 .collect();
             if !due.is_empty() {
+                if owner_census::observes_first() {
+                    self.consulted_first.extend(due.iter().filter_map(|(staging, _, _)| {
+                        let (at, len) = staging.memory();
+                        at.checked_add(len).filter(|&end| at < end).map(|end| (at, end))
+                    }));
+                }
                 if crate::watch::ask_once_enabled() {
                     let mut tex_spans = Vec::new();
                     for (staging, _, _) in &due {

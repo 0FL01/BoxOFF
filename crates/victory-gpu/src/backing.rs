@@ -21,6 +21,23 @@ pub struct PhysicalPageIdentity {
     pub index: usize,
 }
 
+/// An aligned guest VA and the incarnation of the indexed view showing it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PhysicalPageAlias {
+    pub at: usize,
+    /// Nonzero for a tracked view.
+    pub map_incarnation: u64,
+}
+
+/// Metadata for a complete snapshot of the ordinary aliases of one page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicalPageAliasSnapshot {
+    /// Number of valid entries written to the caller's output slice.
+    pub count: usize,
+    /// Size of the underlying section allocation in bytes.
+    pub section_bytes: usize,
+}
+
 /// Whether a short owned-view callback can modify the physical bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PhysicalPageAccess {
@@ -47,6 +64,23 @@ pub enum PhysicalPageAccess {
 /// view, then invalidate current aliases, including when the callback unwinds.
 pub unsafe trait PhysicalPageBacking: Send + Sync {
     fn identity(&self) -> PhysicalPageIdentity;
+
+    /// Snapshots every indexed ordinary alias of `expected`. If supplied, the
+    /// candidate VA must still show `expected` in the specified incarnation.
+    ///
+    /// On success, `out[..snapshot.count]` contains the aliases in ascending VA
+    /// order; a zero count means this retained page has no indexed aliases.
+    /// `None` means the snapshot is unavailable (including a stale candidate
+    /// or insufficient output capacity); ignore `out` then.
+    /// The snapshot does not pin the mappings or cover out-of-band host changes.
+    fn snapshot_aliases(
+        &self,
+        _expected: PhysicalPageIdentity,
+        _candidate: Option<PhysicalPageAlias>,
+        _out: &mut [PhysicalPageAlias],
+    ) -> Option<PhysicalPageAliasSnapshot> {
+        None
+    }
 
     /// Runs `access` exactly once on success; never calls it on failure.
     /// A write bumps the physical generation after the callback, releases the
@@ -88,6 +122,30 @@ pub struct PhysicalPageInspection {
 
 type Inspect = fn(&[usize], &mut [PhysicalPageInspection]);
 static INSPECT: OnceLock<Inspect> = OnceLock::new();
+
+type SnapshotAliases = fn(
+    PhysicalPageAlias,
+    PhysicalPageIdentity,
+    &mut [PhysicalPageAlias],
+) -> Option<PhysicalPageAliasSnapshot>;
+static SNAPSHOT_ALIASES: OnceLock<SnapshotAliases> = OnceLock::new();
+
+pub fn set_physical_page_alias_provider(provider: SnapshotAliases) {
+    let _ = SNAPSHOT_ALIASES.set(provider);
+}
+
+/// Validates the anchor VA, incarnation, and byte identity and snapshots all
+/// its indexed ordinary aliases in one observation. No allocation is retained.
+/// On success, `out[..snapshot.count]` includes the anchor and is sorted by VA.
+/// On `None` (including overflow or an uncertain match), ignore `out`.
+/// The snapshot does not pin the mappings or cover out-of-band host changes.
+pub fn snapshot_physical_page_aliases(
+    anchor: PhysicalPageAlias,
+    expected: PhysicalPageIdentity,
+    out: &mut [PhysicalPageAlias],
+) -> Option<PhysicalPageAliasSnapshot> {
+    SNAPSHOT_ALIASES.get()?(anchor, expected, out)
+}
 
 pub fn set_physical_page_inspector(provider: Inspect) {
     let _ = INSPECT.set(provider);

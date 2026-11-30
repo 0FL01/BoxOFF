@@ -3,16 +3,17 @@
 //! This module transports bytes; it does not select a cohort, track guest aliases,
 //! own content versions, or serialize access to a renderer queue.
 
-use std::ptr::NonNull;
+use std::{collections::HashSet, mem::ManuallyDrop, ptr::NonNull};
 
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::Interface;
 
 use super::PHYSICAL_PAGE_BYTES;
 
 const TILE_BYTES: u64 = PHYSICAL_PAGE_BYTES as u64;
-const MAX_TILES: u32 = 256;
+pub(crate) const MAX_TILES: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SparsePlacement {
@@ -78,8 +79,7 @@ impl FencePoint<'_> {
     }
 }
 
-/// One contiguous, one-to-one mapping. Several resource views can bind the same
-/// heap tiles by submitting their mappings separately.
+/// One contiguous, one-to-one mapping.
 #[derive(Clone, Copy)]
 pub(crate) struct TileRun {
     pub(crate) resource_tile: u32,
@@ -87,8 +87,16 @@ pub(crate) struct TileRun {
     pub(crate) tiles: u32,
 }
 
-/// A buffer-only heap with no placed or CPU-mapped payload view. Both arms use
-/// identical staged copies; CUSTOM L0 may still be internally mapped by vkd3d.
+/// One reserved buffer's bindings, sorted by resource tile with no overlap.
+/// Different coordinates and views may intentionally share a heap slot.
+#[derive(Clone, Copy)]
+pub(crate) struct TileBinding<'a> {
+    pub(crate) buffer: &'a ID3D12Resource,
+    pub(crate) runs: &'a [TileRun],
+}
+
+/// A buffer-only heap for reserved views. CUSTOM L0 may be internally mapped
+/// by vkd3d; the transport always uses staging resources for CPU access.
 pub(crate) struct SparseTileHeap {
     heap: ID3D12Heap,
     tiles: u32,
@@ -131,29 +139,49 @@ impl SparseTileHeap {
         Ok(Self { heap, tiles })
     }
 
-    /// Queues one mapping update, or returns `Ok(false)` without changing it if
-    /// any old use is still outstanding. A queued bind is not a completed bind:
-    /// subsequent consumers need queue order or a signalled point from this queue.
+    /// Queues all validated updates, or returns `Ok(false)` if any old use is
+    /// still outstanding. Consumers need queue order or a point from this queue.
     ///
     /// # Safety
-    /// The buffer is a reserved raw buffer on the same device as this heap and
-    /// queue. Serialize mapping changes with new submissions. `last_uses` must
+    /// The buffers are reserved raw buffers on the same device as this heap
+    /// and queue. Serialize mapping changes with new submissions. `last_uses` must
     /// cover all old users of the target coordinates and any old use being
     /// invalidated at the heap offsets, including via other views or queues.
     /// Keep old/new heaps and resources alive through the mapping update and all
     /// relevant uses. Supply the appropriate alias/data barriers separately.
-    pub(crate) unsafe fn bind(
+    pub(crate) unsafe fn map_many(
         &self,
         queue: &ID3D12CommandQueue,
-        buffer: &ID3D12Resource,
-        runs: &[TileRun],
+        bindings: &[TileBinding<'_>],
         last_uses: &[FencePoint<'_>],
     ) -> Result<bool> {
+        ensure!(!bindings.is_empty(), "no sparse buffers to bind");
+        let mut buffers = HashSet::with_capacity(bindings.len());
+        for &TileBinding { buffer, runs } in bindings {
+            ensure!(
+                buffers.insert(buffer.as_raw()),
+                "duplicate sparse buffer binding"
+            );
+            self.validate_runs(buffer, runs)?;
+        }
+        for &point in last_uses {
+            if !point.completed()? {
+                return Ok(false);
+            }
+        }
+        for &TileBinding { buffer, runs } in bindings {
+            // SAFETY: all ranges and last-use points passed validation before any update.
+            unsafe { self.queue_mapping(queue, buffer, runs) };
+        }
+        Ok(true)
+    }
+
+    fn validate_runs(&self, buffer: &ID3D12Resource, runs: &[TileRun]) -> Result<()> {
         ensure!(
-            !runs.is_empty() && runs.len() <= self.tiles as usize,
+            !runs.is_empty() && u32::try_from(runs.len()).is_ok(),
             "invalid sparse tile run count"
         );
-        // SAFETY: the caller supplies a live reserved buffer.
+        // SAFETY: `buffer` is a live resource handle.
         let desc = unsafe { buffer.GetDesc() };
         ensure!(
             desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -181,12 +209,17 @@ impl SparseTileHeap {
                 "sparse heap tile out of range"
             );
         }
-        for &point in last_uses {
-            if !point.completed()? {
-                return Ok(false);
-            }
-        }
+        Ok(())
+    }
 
+    /// # Safety
+    /// The mapping and all GPU ordering have been validated by `map_many`.
+    unsafe fn queue_mapping(
+        &self,
+        queue: &ID3D12CommandQueue,
+        buffer: &ID3D12Resource,
+        runs: &[TileRun],
+    ) {
         let coordinates: Vec<_> = runs
             .iter()
             .map(|run| D3D12_TILED_RESOURCE_COORDINATE {
@@ -219,7 +252,6 @@ impl SparseTileHeap {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
-        Ok(true)
     }
 }
 
@@ -239,8 +271,13 @@ unsafe impl Send for SparseStaging {}
 
 impl SparseStaging {
     pub(crate) fn new(device: &ID3D12Device, tiles: u32) -> Result<Self> {
+        Self::with_trailer(device, tiles, 0)
+    }
+
+    fn with_trailer(device: &ID3D12Device, tiles: u32, trailer: u64) -> Result<Self> {
         let bytes = tile_bytes(tiles)?;
         let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
+        let readback_desc = buffer_desc(bytes + trailer, D3D12_RESOURCE_FLAG_NONE);
         let mut upload: Option<ID3D12Resource> = None;
         let mut readback: Option<ID3D12Resource> = None;
         let readback_heap = D3D12_HEAP_PROPERTIES {
@@ -264,7 +301,7 @@ impl SparseStaging {
                 .CreateCommittedResource(
                     &readback_heap,
                     D3D12_HEAP_FLAG_NONE,
-                    &desc,
+                    &readback_desc,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut readback,
@@ -401,16 +438,318 @@ impl Drop for SparseStaging {
     }
 }
 
+fn reserved(
+    device: &ID3D12Device,
+    tiles: u32,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource> {
+    let desc = buffer_desc(tile_bytes(tiles)?, flags);
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: a raw-buffer descriptor and a valid resource out pointer.
+    unsafe {
+        device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+    }?;
+    resource.context("no reserved raw buffer returned")
+}
+
+pub(crate) fn alias_barrier(
+    before: Option<&ID3D12Resource>,
+    after: Option<&ID3D12Resource>,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                // SAFETY: these are borrowed COM pointers, never released by the barrier.
+                pResourceBefore: before.map_or_else(
+                    || ManuallyDrop::new(None),
+                    |resource| unsafe { std::mem::transmute_copy(resource) },
+                ),
+                pResourceAfter: after.map_or_else(
+                    || ManuallyDrop::new(None),
+                    |resource| unsafe { std::mem::transmute_copy(resource) },
+                ),
+            }),
+        },
+    }
+}
+
+/// A cohort heap, a permanent one-to-one copy view, and reusable CPU staging.
+/// All three use identical slot indices. A batch copies only the dense prefix
+/// of slots in use; it never needs to copy through each title view separately.
+pub(crate) struct SparseBatch {
+    transfer: ID3D12Resource,
+    heap: SparseTileHeap,
+    staging: SparseStaging,
+    queue: ID3D12CommandQueue,
+    transfer_bound: bool,
+    suffix_epoch: u32,
+    suffix_slots: u32,
+}
+
+impl SparseBatch {
+    pub(crate) fn new(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        placement: SparsePlacement,
+        capacity: u32,
+    ) -> Result<Self> {
+        let mut queue_device: Option<ID3D12Device> = None;
+        // SAFETY: live queue, and the output slot matches the requested interface.
+        unsafe {
+            ensure!(
+                queue.GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                "sparse batch requires a direct mapping queue"
+            );
+            queue.GetDevice(&mut queue_device)?;
+        }
+        ensure!(
+            queue_device.as_ref() == Some(device),
+            "sparse batch queue device mismatch"
+        );
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: `options` has this feature query's exact layout and size.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )?;
+        }
+        ensure!(
+            options.WriteBufferImmediateSupportFlags.0 & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0
+                != 0,
+            "sparse suffix literal marker unsupported on the mapping queue"
+        );
+        let heap = SparseTileHeap::new(device, placement, capacity)?;
+        let transfer = reserved(device, capacity, D3D12_RESOURCE_FLAG_NONE)
+            .context("create sparse batch transfer view")?;
+        let staging = SparseStaging::with_trailer(device, capacity, size_of::<u32>() as u64)?;
+        Ok(Self {
+            transfer,
+            heap,
+            staging,
+            queue: queue.clone(),
+            transfer_bound: false,
+            suffix_epoch: 0,
+            suffix_slots: 0,
+        })
+    }
+
+    pub(crate) fn heap(&self) -> &ID3D12Heap {
+        &self.heap.heap
+    }
+
+    /// Validates every view before queuing any updates, including the permanent
+    /// transfer-view bind on the first successful call. Returns `Ok(false)`
+    /// without changing mappings if one of the supplied points is still live.
+    ///
+    /// # Safety
+    /// Provide reserved buffers on this device and serialize mapping updates
+    /// with submissions. The points must cover all outstanding uses of the
+    /// affected coordinates and heap slots, on every participating queue. Keep
+    /// the resources and old/new heaps alive through the update and their uses.
+    /// Consumers must follow the update on this queue or wait on its signal.
+    pub(crate) unsafe fn map_many(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        bindings: &[TileBinding<'_>],
+        last_uses: &[FencePoint<'_>],
+    ) -> Result<bool> {
+        ensure!(queue == &self.queue, "sparse batch mapping queue mismatch");
+        ensure!(
+            !bindings.is_empty(),
+            "no title views to bind in sparse batch"
+        );
+        if self.transfer_bound {
+            // SAFETY: the caller orders the use of every affected coordinate and slot.
+            return unsafe { self.heap.map_many(queue, bindings, last_uses) };
+        }
+
+        let transfer_run = [TileRun {
+            resource_tile: 0,
+            heap_tile: 0,
+            tiles: self.heap.tiles,
+        }];
+        let mut all = Vec::with_capacity(bindings.len() + 1);
+        all.push(TileBinding {
+            buffer: &self.transfer,
+            runs: &transfer_run,
+        });
+        all.extend_from_slice(bindings);
+        // SAFETY: the transfer view is new; the caller orders every other use.
+        self.transfer_bound = unsafe { self.heap.map_many(queue, &all, last_uses) }?;
+        Ok(self.transfer_bound)
+    }
+
+    fn slot_offset(&self, slot: u32, bytes: usize) -> Result<u64> {
+        ensure!(
+            slot < self.heap.tiles,
+            "sparse staging slot out of range: {slot}"
+        );
+        ensure!(
+            bytes == PHYSICAL_PAGE_BYTES,
+            "sparse staging requires a full tile per slot"
+        );
+        Ok(u64::from(slot) * TILE_BYTES)
+    }
+
+    /// # Safety
+    /// No submitted command may still read this upload slot.
+    pub(crate) unsafe fn write_upload_slot(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+        let offset = self.slot_offset(slot, bytes.len())?;
+        // SAFETY: the caller ensures this upload slot has no in-flight readers.
+        unsafe { self.staging.write_upload(offset, bytes) }
+    }
+
+    /// Poisons the previous completion marker and sets the next suffix's
+    /// exact extent and literal marker. A queue signal alone cannot tell
+    /// whether a void ExecuteCommandLists call actually enqueued that list.
+    ///
+    /// # Safety
+    /// Every previous use of the staging resources has retired.
+    pub(crate) unsafe fn arm_suffix(&mut self, slots: u32) -> Result<()> {
+        self.active_bytes(slots)?;
+        self.suffix_epoch = self
+            .suffix_epoch
+            .checked_add(1)
+            .context("sparse suffix epoch exhausted")?;
+        self.suffix_slots = slots;
+        let trailer = self.staging.bytes as usize;
+        // SAFETY: this batch reserved a u32 trailer after the page-aligned
+        // payload in the mapped readback buffer. No GPU can access it.
+        unsafe {
+            self.staging
+                .readback_data
+                .as_ptr()
+                .add(trailer)
+                .cast::<u32>()
+                .write_volatile(0);
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The queue point for this suffix has completed, regardless of whether
+    /// the device accepted the suffix. No GPU may write during the CPU copy.
+    pub(crate) unsafe fn readback_slot(&self, slot: u32, target: &mut [u8]) -> Result<()> {
+        ensure!(
+            slot < self.suffix_slots,
+            "sparse readback slot outside active suffix"
+        );
+        let offset = self.slot_offset(slot, target.len())?;
+        // SAFETY: the queue point has completed and this aligned trailer is
+        // part of the live mapping, not a view into the payload.
+        let marker = unsafe {
+            self.staging
+                .readback_data
+                .as_ptr()
+                .add(self.staging.bytes as usize)
+                .cast::<u32>()
+                .read_volatile()
+        };
+        ensure!(
+            self.suffix_epoch != 0 && marker == self.suffix_epoch,
+            "sparse suffix did not publish the expected epoch"
+        );
+        // SAFETY: the caller supplies a completed readback and excludes GPU writers.
+        unsafe { self.staging.readback_into(offset, target) }
+    }
+
+    fn active_bytes(&self, slots: u32) -> Result<u64> {
+        ensure!(
+            slots <= self.heap.tiles,
+            "sparse batch exceeds its staging capacity"
+        );
+        tile_bytes(slots)
+    }
+
+    /// Records one upload from slot zero through `slots - 1`. The aliasing
+    /// barrier after it publishes the copy to all root and shifted views.
+    ///
+    /// # Safety
+    /// Record on an open direct list on this device. Submit after `map_many`
+    /// and the CPU uploads, then run the title work and suffix in GPU order.
+    /// The transfer view must enter in COMMON. Retain this batch and keep all
+    /// participating mappings and staging bytes valid through completion.
+    pub(crate) unsafe fn record_prefix(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        slots: u32,
+    ) -> Result<()> {
+        let bytes = self.active_bytes(slots)?;
+        const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+        const DEST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+        let view = &self.transfer;
+        // SAFETY: live resources in the appropriate states, as required above.
+        unsafe {
+            list.ResourceBarrier(&[
+                alias_barrier(None, Some(view)),
+                crate::host::transition(view, COMMON, DEST),
+            ]);
+            self.staging.record_upload(list, view, 0, 0, bytes)?;
+            list.ResourceBarrier(&[
+                crate::host::transition(view, DEST, COMMON),
+                alias_barrier(Some(view), None),
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Records one readback of the same dense range after the ordered title
+    /// work. Only this transfer view's resource state is changed.
+    ///
+    /// # Safety
+    /// Record on an open direct list on this device. The prefix and all title
+    /// users must precede this list in GPU order. The transfer view must enter
+    /// in COMMON. Retain the batch and mappings through completion, and fence
+    /// this work before CPU readback or reuse of these staging slots.
+    pub(crate) unsafe fn record_suffix(&self, list: &ID3D12GraphicsCommandList) -> Result<()> {
+        ensure!(self.suffix_epoch != 0, "sparse suffix not armed");
+        let bytes = self.active_bytes(self.suffix_slots)?;
+        let list2: ID3D12GraphicsCommandList2 = list
+            .cast()
+            .context("sparse suffix marker command unavailable")?;
+        // SAFETY: a live buffer with an aligned trailer after its payload.
+        let marker_address = unsafe { self.staging.readback.GetGPUVirtualAddress() };
+        ensure!(
+            marker_address != 0,
+            "sparse suffix readback has no GPU address"
+        );
+        let marker = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: marker_address + self.staging.bytes,
+            Value: self.suffix_epoch,
+        };
+        const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+        const SOURCE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let view = &self.transfer;
+        // SAFETY: the alias barrier orders title writes before this view's readback.
+        unsafe {
+            list.ResourceBarrier(&[
+                alias_barrier(None, Some(view)),
+                crate::host::transition(view, COMMON, SOURCE),
+            ]);
+            self.staging.record_readback(list, view, 0, 0, bytes)?;
+            list.ResourceBarrier(&[crate::host::transition(view, SOURCE, COMMON)]);
+            // A literal in the recorded list: replaying an old list cannot
+            // certify new bytes by reading a mutable upload marker.
+            list2.WriteBufferImmediate(1, &raw const marker, None);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backing::eager::EagerPage;
     use crate::backing::{PhysicalPageAccess, PhysicalPageBacking, PhysicalPageIdentity};
     use std::ffi::c_void;
-    use std::mem::ManuallyDrop;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
     use windows::core::{GUID, HRESULT, Interface};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
@@ -564,19 +903,6 @@ mod tests {
         Ok(())
     }
 
-    fn reserved(device: &ID3D12Device, tiles: u32) -> Result<ID3D12Resource> {
-        let desc = buffer_desc(
-            tile_bytes(tiles)?,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        );
-        let mut resource: Option<ID3D12Resource> = None;
-        // SAFETY: a raw-buffer descriptor and a valid resource out pointer.
-        unsafe {
-            device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
-        }?;
-        resource.context("no reserved raw buffer returned")
-    }
-
     struct Commands {
         _allocator: ID3D12CommandAllocator,
         list: ID3D12CommandList,
@@ -613,24 +939,56 @@ mod tests {
         unsafe { list.ResourceBarrier(&[crate::host::transition(buffer, before, after)]) };
     }
 
-    fn alias_barrier(
-        list: &ID3D12GraphicsCommandList,
-        before: &ID3D12Resource,
-        after: &ID3D12Resource,
-    ) {
+    fn alias(list: &ID3D12GraphicsCommandList, before: &ID3D12Resource, after: &ID3D12Resource) {
         // SAFETY: barrier members borrow live resources without releasing them.
+        unsafe { list.ResourceBarrier(&[alias_barrier(Some(before), Some(after))]) };
+    }
+
+    fn invert_shader(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+        const SHADER: &str = r#"
+RWByteAddressBuffer bytes : register(u0);
+[RootSignature("UAV(u0)")]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint offset = id.x * 4u;
+    bytes.Store(offset, ~bytes.Load(offset));
+}
+"#;
+        let mut blob: Option<ID3DBlob> = None;
+        // SAFETY: static source and valid compiler output pointer.
         unsafe {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                        pResourceBefore: std::mem::transmute_copy(before),
-                        pResourceAfter: std::mem::transmute_copy(after),
-                    }),
-                },
-            }]);
+            D3DCompile(
+                SHADER.as_ptr().cast(),
+                SHADER.len(),
+                windows::core::s!("sparse_batch"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut blob,
+                None,
+            )?;
         }
+        let blob = blob.context("no bytecode for sparse batch test shader")?;
+        // SAFETY: the blob owns both the shader and its embedded root signature.
+        let (root, pso) = unsafe {
+            let code =
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, code)?;
+            let pso: ID3D12PipelineState =
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })?;
+            (root, pso)
+        };
+        Ok((root, pso))
     }
 
     fn wait(point: FencePoint<'_>) -> Result<()> {
@@ -833,15 +1191,17 @@ mod tests {
     }
 
     fn exercise(placement: SparsePlacement) -> Result<()> {
-        const PAGES: u32 = 3;
+        const PAGES: u32 = 4;
         const PATCH_AT: u64 = 7 * 4096;
         const PATCH_BYTES: u64 = 4096;
         const PATCH_SOURCE: u64 = 2 * TILE_BYTES + PATCH_AT;
+        const PATCH_B_AT: u64 = PATCH_AT + PATCH_BYTES;
         const CPU_VIEW_BYTES: usize = 3 * PHYSICAL_PAGE_BYTES;
         const OWNER_OFFSET: usize = PHYSICAL_PAGE_BYTES;
         const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
         const DEST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
         const SOURCE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
         let host = crate::host::host().context("no hardware D3D12 host")?;
         let device = &host.device;
@@ -859,11 +1219,6 @@ mod tests {
             "D3D12 tiled resources unavailable"
         );
 
-        let heap = SparseTileHeap::new(device, placement, PAGES)?;
-        check_vulkan_placement(device, &heap.heap, placement)?;
-        let root = reserved(device, PAGES)?;
-        let alias = reserved(device, 2)?;
-        let mut staging = SparseStaging::new(device, PAGES)?;
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -881,6 +1236,90 @@ mod tests {
             producer.as_raw() != consumer.as_raw(),
             "fixture expected distinct D3D12 queues"
         );
+        let mut batch = SparseBatch::new(device, &producer, placement, PAGES)?;
+        check_vulkan_placement(device, batch.heap(), placement)?;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let root_a = reserved(device, 3, uav)?;
+        let shift_a = reserved(device, 2, uav)?;
+        let root_b = reserved(device, 4, uav)?;
+        let shift_b = reserved(device, 5, uav)?;
+        let mut probe = SparseStaging::new(device, 6)?;
+        let (signature, invert) = invert_shader(device)?;
+
+        // A's tile zero also appears in B, as happens when two guest GPU
+        // regions reach the same physical owner. Each root has other slots.
+        let initial = [
+            TileBinding {
+                buffer: &root_a,
+                runs: &[TileRun {
+                    resource_tile: 0,
+                    heap_tile: 0,
+                    tiles: 2,
+                }],
+            },
+            TileBinding {
+                buffer: &shift_a,
+                runs: &[TileRun {
+                    resource_tile: 1,
+                    heap_tile: 0,
+                    tiles: 1,
+                }],
+            },
+            TileBinding {
+                buffer: &root_b,
+                runs: &[
+                    TileRun {
+                        resource_tile: 1,
+                        heap_tile: 3,
+                        tiles: 1,
+                    },
+                    TileRun {
+                        resource_tile: 3,
+                        heap_tile: 0,
+                        tiles: 1,
+                    },
+                ],
+            },
+            TileBinding {
+                buffer: &shift_b,
+                runs: &[
+                    TileRun {
+                        resource_tile: 2,
+                        heap_tile: 3,
+                        tiles: 1,
+                    },
+                    TileRun {
+                        resource_tile: 4,
+                        heap_tile: 0,
+                        tiles: 1,
+                    },
+                ],
+            },
+        ];
+        let replacement_runs = [0, 1, 3, 4, 0].map(|resource_tile| {
+            [TileRun {
+                resource_tile,
+                heap_tile: 2,
+                tiles: 1,
+            }]
+        });
+        let replacement_root_a = [
+            replacement_runs[0][0],
+            TileRun {
+                resource_tile: 2,
+                heap_tile: 2,
+                tiles: 1,
+            },
+        ];
+        let mut rebind = [&shift_a, &root_b, &shift_b]
+            .into_iter()
+            .zip(&replacement_runs[1..4])
+            .map(|(buffer, runs)| TileBinding { buffer, runs })
+            .collect::<Vec<_>>();
+        rebind.push(TileBinding {
+            buffer: &root_a,
+            runs: &replacement_root_a,
+        });
 
         let mut expected: Vec<u8> = (0..PAGES as usize * PHYSICAL_PAGE_BYTES)
             .map(|i| (i.wrapping_mul(73) ^ (i >> 6) ^ ((i / PHYSICAL_PAGE_BYTES) * 91)) as u8)
@@ -910,66 +1349,76 @@ mod tests {
         );
         // SAFETY: the staging slab hasn't been submitted.
         unsafe {
-            staging.write_upload(0, eager.before())?;
-            staging.write_upload(TILE_BYTES, &expected[PHYSICAL_PAGE_BYTES..])?;
+            batch.arm_suffix(PAGES)?;
+            batch.write_upload_slot(0, eager.before())?;
+            for (slot, bytes) in expected
+                .chunks_exact(PHYSICAL_PAGE_BYTES)
+                .enumerate()
+                .skip(1)
+            {
+                batch.write_upload_slot(slot as u32, bytes)?;
+            }
         }
-        let initialize = record(device, |list| {
-            transition(list, &root, COMMON, DEST);
-            // SAFETY: initialized staging and entire root bound by queue order.
-            unsafe { staging.record_upload(list, &root, 0, 0, PAGES as u64 * TILE_BYTES) }?;
-            transition(list, &root, DEST, COMMON);
-            Ok(())
-        })?;
+        // SAFETY: the full prefix is staged and will follow the initial bind.
+        let prefix = record(device, |list| unsafe { batch.record_prefix(list, PAGES) })?;
         let produce = record(device, |list| {
-            transition(list, &root, COMMON, DEST);
-            // SAFETY: the root is bound and staging still contains the initial pattern.
-            unsafe { staging.record_upload(list, &root, PATCH_AT, PATCH_SOURCE, PATCH_BYTES) }?;
-            transition(list, &root, DEST, COMMON);
+            transition(list, &root_a, COMMON, DEST);
+            transition(list, &root_b, COMMON, UAV);
+            // SAFETY: A's write and B's read/modify/write are to disjoint slots.
+            // B's root UAV points to the 4 KiB patch within its bound tile one.
+            unsafe {
+                batch
+                    .staging
+                    .record_upload(list, &root_a, PATCH_AT, PATCH_SOURCE, PATCH_BYTES)?;
+                list.SetComputeRootSignature(&signature);
+                list.SetPipelineState(&invert);
+                list.SetComputeRootUnorderedAccessView(
+                    0,
+                    root_b.GetGPUVirtualAddress() + TILE_BYTES + PATCH_B_AT,
+                );
+                list.Dispatch((PATCH_BYTES / (64 * 4)) as u32, 1, 1);
+            }
+            transition(list, &root_a, DEST, COMMON);
+            transition(list, &root_b, UAV, COMMON);
             Ok(())
         })?;
         let consume = record(device, |list| {
-            alias_barrier(list, &root, &alias);
-            transition(list, &alias, COMMON, SOURCE);
-            // SAFETY: second alias tile is bound to root tile zero; offset zero is unbound.
-            unsafe { staging.record_readback(list, &alias, TILE_BYTES, 0, TILE_BYTES) }?;
-            transition(list, &alias, SOURCE, COMMON);
+            alias(list, &root_a, &shift_a);
+            alias(list, &root_a, &shift_b);
+            alias(list, &root_b, &shift_b);
+            transition(list, &shift_a, COMMON, SOURCE);
+            transition(list, &shift_b, COMMON, SOURCE);
+            // SAFETY: each expected shifted coordinate is bound by queue order;
+            // the probe slots do not overlap with one another or the suffix.
+            unsafe {
+                probe.record_readback(list, &shift_a, TILE_BYTES, 0, TILE_BYTES)?;
+                probe.record_readback(list, &shift_b, 2 * TILE_BYTES, TILE_BYTES, TILE_BYTES)?;
+                probe.record_readback(
+                    list,
+                    &shift_b,
+                    4 * TILE_BYTES,
+                    2 * TILE_BYTES,
+                    TILE_BYTES,
+                )?;
+            }
+            transition(list, &shift_a, SOURCE, COMMON);
+            transition(list, &shift_b, SOURCE, COMMON);
             Ok(())
         })?;
+        // SAFETY: the consumer waits on the producer before reading the cohort.
+        let suffix = record(device, |list| unsafe { batch.record_suffix(list) })?;
         let mut pending = PendingFixture(true);
         // SAFETY: all lists and mappings are live through the tracked points.
         unsafe {
             ensure!(
-                heap.bind(
-                    &producer,
-                    &root,
-                    &[TileRun {
-                        resource_tile: 0,
-                        heap_tile: 0,
-                        tiles: PAGES,
-                    }],
-                    &[]
-                )?,
-                "initial root bind rejected"
+                batch.map_many(&producer, &initial, &[])?,
+                "initial multi-root bind rejected"
             );
-            ensure!(
-                heap.bind(
-                    &producer,
-                    &alias,
-                    &[TileRun {
-                        resource_tile: 1,
-                        heap_tile: 0,
-                        tiles: 1,
-                    }],
-                    &[]
-                )?,
-                "initial alias bind rejected"
-            );
-            producer.ExecuteCommandLists(&[Some(initialize.list.clone())]);
-            producer.ExecuteCommandLists(&[Some(produce.list.clone())]);
+            producer.ExecuteCommandLists(&[Some(prefix.list.clone()), Some(produce.list.clone())]);
             producer.Signal(&producer_done, 1)?;
             consumer.Wait(&producer_done, 1)?;
             consumer.Wait(&gate, 1)?;
-            consumer.ExecuteCommandLists(&[Some(consume.list.clone())]);
+            consumer.ExecuteCommandLists(&[Some(consume.list.clone()), Some(suffix.list.clone())]);
             consumer.Signal(&consumer_done, 1)?;
         }
         let last_uses = [
@@ -987,13 +1436,19 @@ mod tests {
             !last_uses[1].completed()?,
             "consumer finished before the guest remap"
         );
-        let rebind = [TileRun {
-            resource_tile: 1,
-            heap_tile: 2,
-            tiles: 1,
-        }];
+        let out_of_range = TileBinding {
+            buffer: &shift_b,
+            runs: &[TileRun {
+                resource_tile: 5,
+                heap_tile: 1,
+                tiles: 1,
+            }],
+        };
+        // SAFETY: both buffers and fences remain live. The invalid trailing
+        // group must leave the valid leading rebind untouched as well.
+        let invalid = unsafe { batch.map_many(&producer, &[rebind[0], out_of_range], &last_uses) };
         // SAFETY: both prior queue users are named; the gated consumer is still live.
-        let early = unsafe { heap.bind(&producer, &alias, &rebind, &last_uses) };
+        let early = unsafe { batch.map_many(&producer, &rebind, &last_uses) };
         // Replace the exact guest VA while the second queue cannot take its
         // readback. Keep A's existing alias and create another A alias after
         // the remap; distinguish each section through real guest stores.
@@ -1024,11 +1479,15 @@ mod tests {
         // SAFETY: release only the independent fixture gate, never a queue completion fence.
         unsafe { gate.Signal(1) }?;
         wait(last_uses[1])?;
+        pending.0 = false;
+        ensure!(
+            invalid.is_err(),
+            "mapping batch accepted an out-of-range trailing group"
+        );
         ensure!(
             !early?,
             "rebind accepted after producer completion with outstanding consumer"
         );
-        pending.0 = false;
         let (mut guest, late_a) = remapped?;
         let patch = PATCH_AT as usize..(PATCH_AT + PATCH_BYTES) as usize;
         let patch_source_start = PATCH_SOURCE as usize;
@@ -1036,9 +1495,31 @@ mod tests {
             patch_source_start..patch_source_start + PATCH_BYTES as usize,
             patch.start,
         );
+        let b_start = (3 * TILE_BYTES + PATCH_B_AT) as usize;
+        for byte in &mut expected[b_start..b_start + PATCH_BYTES as usize] {
+            *byte = !*byte;
+        }
         let mut actual = vec![0; PHYSICAL_PAGE_BYTES];
+        for (probe_slot, expected_slot) in [0, 3, 0].into_iter().enumerate() {
+            // SAFETY: both queues retired, including the complete alias probe.
+            unsafe { probe.readback_into(probe_slot as u64 * TILE_BYTES, &mut actual) }?;
+            let at = expected_slot * PHYSICAL_PAGE_BYTES;
+            ensure!(
+                actual == expected[at..at + PHYSICAL_PAGE_BYTES],
+                "root write -> shifted read lost or changed bytes in probe slot {probe_slot}"
+            );
+        }
+        for (slot, bytes) in expected
+            .chunks_exact(PHYSICAL_PAGE_BYTES)
+            .enumerate()
+            .skip(1)
+        {
+            // SAFETY: the consumer fence completed the full-slab readback.
+            unsafe { batch.readback_slot(slot as u32, &mut actual) }?;
+            ensure!(actual == bytes, "first batch corrupted slot {slot}");
+        }
         // SAFETY: the consumer fence completed the full-page readback.
-        unsafe { staging.readback_into(0, &mut actual) }?;
+        unsafe { batch.readback_slot(0, &mut actual) }?;
         ensure!(
             actual == expected[..PHYSICAL_PAGE_BYTES],
             "root write -> alias read lost bytes or touched a neighbor"
@@ -1076,57 +1557,162 @@ mod tests {
             "exact guest remap B -> A did not restore the landed bytes without touching B"
         );
 
-        // Reuse both staging slabs after both fences. Rebind the old alias to
-        // tile two, write through it, then inspect the entire root (including
-        // tile zero's previous value and the unrelated guard tile one).
+        // Reuse both slabs after both fences. Move the complete slot-zero
+        // route class to slot two and publish a late view at the new epoch.
+        // Slot two also has a distinct tile coordinate in root A itself.
+        let late = reserved(device, 1, uav)?;
+        rebind.push(TileBinding {
+            buffer: &late,
+            runs: &replacement_runs[4],
+        });
         let new_patch = vec![0xc5; PATCH_BYTES as usize];
         // SAFETY: all old users retired.
-        unsafe { staging.write_upload(0, &new_patch)? };
-        let produce = record(device, |list| {
-            alias_barrier(list, &root, &alias);
-            transition(list, &alias, COMMON, DEST);
-            // SAFETY: the alias maps replacement tile two by producer queue order.
-            unsafe { staging.record_upload(list, &alias, TILE_BYTES + PATCH_AT, 0, PATCH_BYTES) }?;
-            transition(list, &alias, DEST, COMMON);
-            Ok(())
-        })?;
-        let consume = record(device, |list| {
-            alias_barrier(list, &alias, &root);
-            transition(list, &root, COMMON, SOURCE);
-            // SAFETY: the root remains fully resident and readback slab is free.
-            unsafe { staging.record_readback(list, &root, 0, 0, PAGES as u64 * TILE_BYTES) }?;
-            transition(list, &root, SOURCE, COMMON);
+        unsafe {
+            batch.arm_suffix(PAGES)?;
+            for (slot, bytes) in expected.chunks_exact_mut(PHYSICAL_PAGE_BYTES).enumerate() {
+                bytes[0] ^= 0xff;
+                batch.write_upload_slot(slot as u32, bytes)?;
+            }
+            probe.write_upload(0, &new_patch)?;
+        }
+        // SAFETY: these lists surround the title work on the mapping queue.
+        let prefix = record(device, |list| unsafe { batch.record_prefix(list, PAGES) })?;
+        let suffix = record(device, |list| unsafe { batch.record_suffix(list) })?;
+        let title = record(device, |list| {
+            transition(list, &shift_a, COMMON, DEST);
+            transition(list, &shift_b, COMMON, DEST);
+            // SAFETY: the shifts write disjoint slots, including the rebound A coordinate.
+            unsafe {
+                probe.record_upload(list, &shift_a, TILE_BYTES + PATCH_AT, 0, PATCH_BYTES)?;
+                probe.record_upload(list, &shift_b, 2 * TILE_BYTES + PATCH_B_AT, 0, PATCH_BYTES)?;
+            }
+            transition(list, &shift_a, DEST, COMMON);
+            transition(list, &shift_b, DEST, COMMON);
+            for (view, tile, probe_slot) in [
+                (&late, 0, 0),
+                (&root_a, 0, 1),
+                (&root_a, 2, 2),
+                (&root_b, 3, 3),
+                (&shift_b, 4, 4),
+                (&root_b, 1, 5),
+            ] {
+                alias(list, &shift_a, view);
+                if view != &shift_b {
+                    alias(list, &shift_b, view);
+                }
+                transition(list, view, COMMON, SOURCE);
+                // SAFETY: all spans are bound and write disjoint probe slots.
+                unsafe {
+                    probe.record_readback(
+                        list,
+                        view,
+                        tile * TILE_BYTES,
+                        probe_slot * TILE_BYTES,
+                        TILE_BYTES,
+                    )
+                }?;
+                transition(list, view, SOURCE, COMMON);
+            }
             Ok(())
         })?;
         let mut pending = PendingFixture(true);
-        // SAFETY: queue order covers the rebind and Wait orders alias writes before the read.
+        // SAFETY: all uses follow the mapping update on the same queue and
+        // the one completion point covers the prefix, title and suffix.
         unsafe {
             ensure!(
-                heap.bind(&producer, &alias, &rebind, &last_uses)?,
-                "completed two-queue rebind not accepted"
+                batch.map_many(&producer, &rebind, &last_uses)?,
+                "completed two-queue rebind and late view not accepted"
             );
-            producer.ExecuteCommandLists(&[Some(produce.list.clone())]);
+            producer.ExecuteCommandLists(&[
+                Some(prefix.list.clone()),
+                Some(title.list.clone()),
+                Some(suffix.list.clone()),
+            ]);
             producer.Signal(&producer_done, 2)?;
-            consumer.Wait(&producer_done, 2)?;
-            consumer.ExecuteCommandLists(&[Some(consume.list.clone())]);
-            consumer.Signal(&consumer_done, 2)?;
         }
         wait(FencePoint {
-            fence: &consumer_done,
+            fence: &producer_done,
             value: 2,
         })?;
         pending.0 = false;
-        // SAFETY: the fence is complete, the entire readback is initialized, and the device is live.
-        unsafe {
-            device.GetDeviceRemovedReason()?;
-            actual.resize(expected.len(), 0);
-            staging.readback_into(0, &mut actual)?;
-        }
+        // SAFETY: live device after the fence retired.
+        unsafe { device.GetDeviceRemovedReason()? };
         expected[patch_source_start..patch_source_start + PATCH_BYTES as usize]
             .copy_from_slice(&new_patch);
+        expected[b_start..b_start + PATCH_BYTES as usize].copy_from_slice(&new_patch);
+        for (slot, bytes) in expected.chunks_exact(PHYSICAL_PAGE_BYTES).enumerate() {
+            // SAFETY: the suffix initialized every active slot under the completed fence.
+            unsafe { batch.readback_slot(slot as u32, &mut actual) }?;
+            ensure!(actual == bytes, "reused batch corrupted slot {slot}");
+        }
+        for (probe_slot, expected_slot) in [2, 2, 2, 2, 2, 3].into_iter().enumerate() {
+            // SAFETY: the title list completed all late-view and root probes.
+            unsafe { probe.readback_into(probe_slot as u64 * TILE_BYTES, &mut actual) }?;
+            let at = expected_slot * PHYSICAL_PAGE_BYTES;
+            ensure!(
+                actual == expected[at..at + PHYSICAL_PAGE_BYTES],
+                "shifted write -> root or late-view read corrupted probe slot {probe_slot}"
+            );
+        }
+        // Replay the old list after arming a shorter flight. A nonzero but
+        // old GPU-written epoch must not certify any of its bytes.
+        // SAFETY: no GPU uses the staging buffers after the checked fence.
+        unsafe { batch.arm_suffix(1)? };
+        let short = record(device, |list| unsafe { batch.record_suffix(list) })?;
+        let mut pending = PendingFixture(true);
+        // SAFETY: the previously executed list is retired and still live.
+        unsafe {
+            producer.ExecuteCommandLists(&[Some(suffix.list.clone())]);
+            producer.Signal(&producer_done, 3)?;
+        }
+        wait(FencePoint {
+            fence: &producer_done,
+            value: 3,
+        })?;
+        pending.0 = false;
+        actual.fill(0x6f);
+        // SAFETY: the replay has retired; the CPU can read the trailer.
+        ensure!(unsafe { batch.readback_slot(0, &mut actual) }.is_err());
         ensure!(
-            actual == expected,
-            "rebound alias wrote the wrong slot, or a neighboring byte changed"
+            actual.iter().all(|&byte| byte == 0x6f),
+            "old epoch escaped the suffix check"
+        );
+        pending.0 = true;
+        // SAFETY: the short list follows the retired replay on the same queue.
+        unsafe {
+            producer.ExecuteCommandLists(&[Some(short.list.clone())]);
+            producer.Signal(&producer_done, 4)?;
+        }
+        wait(FencePoint {
+            fence: &producer_done,
+            value: 4,
+        })?;
+        pending.0 = false;
+        // SAFETY: only slot zero was initialized by the short suffix.
+        unsafe { batch.readback_slot(0, &mut actual) }?;
+        ensure!(actual == expected[..PHYSICAL_PAGE_BYTES]);
+        actual.fill(0x6f);
+        ensure!(unsafe { batch.readback_slot(1, &mut actual) }.is_err());
+        ensure!(
+            actual.iter().all(|&byte| byte == 0x6f),
+            "inactive slot escaped the suffix check"
+        );
+
+        // The queue can reach a new signal even if no suffix list ran.
+        // SAFETY: no staging users remain after the previous exact fence.
+        unsafe {
+            batch.arm_suffix(1)?;
+            producer.Signal(&producer_done, 5)?;
+        }
+        wait(FencePoint {
+            fence: &producer_done,
+            value: 5,
+        })?;
+        // SAFETY: no suffix is in flight, so inspecting the trailer is safe.
+        ensure!(unsafe { batch.readback_slot(0, &mut actual) }.is_err());
+        ensure!(
+            actual.iter().all(|&byte| byte == 0x6f),
+            "stale payload escaped the suffix check"
         );
         Ok(())
     }

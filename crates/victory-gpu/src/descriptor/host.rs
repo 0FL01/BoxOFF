@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
-    VIEW_TAG, View, freed_views_since, freed_views_total, stale_views, view_at, view_is_live,
-    views_at_batch,
+    VIEW_TAG, View, byte_offset, freed_views_since, freed_views_total, stale_views, view_at,
+    view_is_live, views_at_batch,
 };
 use crate::host::{Host, host};
 
@@ -4326,6 +4326,44 @@ fn buffer_raw_alignment(raw: bool, element: u64) -> u64 {
     }
 }
 
+/// Use the sparse root only when the legacy search can represent this view
+/// with a shifted resource. A formerly unrepresentable, empty, or clamped
+/// view goes through the existing path unchanged.
+fn sparse_byte_offset_window(
+    address: u64,
+    len: u64,
+    first: u64,
+    count: u32,
+    stride: u32,
+) -> Option<(Arc<crate::shadow::Shadow>, byte_offset::Window)> {
+    let element = u64::from(stride);
+    let (start, size) = checked_view_span(0, first, count, element)?;
+    if start.checked_add(size)? > len {
+        return None;
+    }
+    let root = crate::shadow::find(address, len)?;
+    if !root.is_sparse() {
+        return None;
+    }
+    let base = root.offset(address);
+    let offset = base.checked_add(start)?;
+    let window = byte_offset::Window::new(offset, count, stride, root.buffer_width())?;
+    if !legacy_sparse_shift_exists(base, element) {
+        return None;
+    }
+    Some((root, window))
+}
+
+/// For a validated stride (at most 2048), page shifts repeat modulo the
+/// stride within `element` pages. That is inside `sparse_on_element`'s
+/// 4096-page search, so checking the first cycle needs no alias allocation.
+fn legacy_sparse_shift_exists(base: u64, element: u64) -> bool {
+    let page = crate::watch::PAGE as u64;
+    !base.is_multiple_of(element)
+        && (1..=(base / page).min(element - 1))
+            .any(|shift| (base - shift * page).is_multiple_of(element))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4340,6 +4378,27 @@ fn buffer_srv(
     let structured = raw_stride(buf.StructureByteStride);
     let element = if structured { 0 } else { element_size(&desc) };
     let raw = buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if !structured
+        && buf.StructureByteStride != 0
+        && buf.Flags == D3D12_BUFFER_SRV_FLAG_NONE
+        && desc.Format == DXGI_FORMAT_UNKNOWN
+        && desc.Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        && byte_offset::enabled()
+        && let Some((root, window)) = sparse_byte_offset_window(
+            address,
+            len,
+            buf.FirstElement,
+            buf.NumElements,
+            buf.StructureByteStride,
+        )
+    {
+        // SAFETY: the checked window lies in the live sparse root on this
+        // OPTIONS22 device; the caller owns publication of the destination.
+        unsafe { window.create_srv(&host()?.device, &root.buffer, at) };
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(stride = buf.StructureByteStride, "sparse ByteOffset SRV issued"));
+        return Some(Some(root.buffer.clone()));
+    }
     let shadow = crate::shadow::for_view(address, len, buffer_raw_alignment(raw, element))?;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
@@ -4444,6 +4503,7 @@ fn buffer_uav(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    has_counter: bool,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     if desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
@@ -4454,6 +4514,29 @@ fn buffer_uav(
     let structured = raw_stride(buf.StructureByteStride);
     let whole = if structured { 0 } else { uav_element_size(&desc).unwrap_or(0) };
     let raw = buf.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    if !structured
+        && buf.StructureByteStride != 0
+        && buf.Flags == D3D12_BUFFER_UAV_FLAG_NONE
+        && desc.Format == DXGI_FORMAT_UNKNOWN
+        && !has_counter
+        && buf.CounterOffsetInBytes == 0
+        && byte_offset::enabled()
+        && let Some((root, window)) = sparse_byte_offset_window(
+            address,
+            len,
+            buf.FirstElement,
+            buf.NumElements,
+            buf.StructureByteStride,
+        )
+        // SAFETY: a live resource; sparse aliases inherit the root's UAV flag.
+        && unsafe { root.buffer.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+    {
+        // SAFETY: as for buffer_srv; this buffer also allows UAVs.
+        unsafe { window.create_uav(&host()?.device, &root.buffer, at) };
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(stride = buf.StructureByteStride, "sparse ByteOffset UAV issued"));
+        return Some(Some(root.buffer.clone()));
+    }
     let shadow = crate::shadow::for_view(address, len, buffer_raw_alignment(raw, whole))?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -4744,12 +4827,12 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 None
             }
         }
-        View::Unordered(resource, _counter, desc) => {
+        View::Unordered(resource, counter, desc) => {
             let resource = *resource as crate::object::This;
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav(data as u64, len, uav_desc(desc), *counter != 0, at)
                     }
                     _ => None,
                 };
@@ -4809,7 +4892,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav(address, len, uav_desc(words), false, at)
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
             }
@@ -5570,13 +5653,20 @@ void main() {
     uav_buf.Store(16, v_null);
 }
 "#;
+        compile_descriptor_cs(device, PROBE_HLSL)
+    }
+
+    fn compile_descriptor_cs(
+        device: &ID3D12Device,
+        source: &str,
+    ) -> (ID3D12RootSignature, ID3D12PipelineState) {
         let mut code: Option<ID3DBlob> = None;
-        // SAFETY: static source and entry point strings; out pointer ours.
+        // SAFETY: source and entry point live through the call; out pointer ours.
         unsafe {
             D3DCompile(
-                PROBE_HLSL.as_ptr().cast(),
-                PROBE_HLSL.len(),
-                s!("bindless_probe"),
+                source.as_ptr().cast(),
+                source.len(),
+                s!("descriptor_probe"),
                 None,
                 None,
                 s!("main"),
@@ -5861,7 +5951,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if buffer_srv(start + 16, 128, srv, at(0)).is_none() {
             null_for(&View::Placed(false, placed, [0; 16]), at(0));
         }
-        if buffer_uav(start + 272, 128, uav(written), at(1)).is_none() {
+        if buffer_uav(start + 272, 128, uav(written), false, at(1)).is_none() {
             null_for(&View::Placed(true, placed, [0; 16]), at(1));
         }
         // What the shader read, as a raw view of 32 dwords of our own.
@@ -5902,6 +5992,332 @@ void main(uint3 id : SV_DispatchThreadID) {
             (&title[..68], &title[100..]),
             (&before[..68], &before[100..])
         );
+    }
+
+    #[test]
+    fn byte_offset_replaces_only_representable_sparse_shifts() {
+        let page = crate::watch::PAGE as u64;
+        assert!(!legacy_sparse_shift_exists(4, 12));
+        assert!(legacy_sparse_shift_exists(page, 12));
+        assert!(!legacy_sparse_shift_exists(page + 4, 12));
+        assert!(legacy_sparse_shift_exists(2 * page, 12));
+        assert!(!legacy_sparse_shift_exists(3 * page, 12)); // already element-aligned
+    }
+
+    const STRUCTURED_VIEW_PROBE: &str = r#"
+#define RS "DescriptorTable(SRV(t0), UAV(u0, numDescriptors = 2))"
+struct Record { uint3 value; };
+StructuredBuffer<Record> input : register(t0);
+RWStructuredBuffer<Record> output : register(u0);
+RWByteAddressBuffer seen : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint inputCount, inputStride, outputCount, outputStride;
+    input.GetDimensions(inputCount, inputStride);
+    output.GetDimensions(outputCount, outputStride);
+    seen.Store4(0, uint4(inputCount, inputStride, outputCount, outputStride));
+    seen.Store3(16, input[0].value);
+    seen.Store3(28, input[1].value);
+    seen.Store3(40, input[2].value);
+    output[0].value = uint3(101, 102, 103);
+    output[1].value = uint3(104, 105, 106);
+    output[2].value = uint3(107, 108, 109);
+}
+"#;
+
+    fn structured_probe_heap(
+        device: &ID3D12Device,
+        seen: &ID3D12Resource,
+    ) -> (ID3D12DescriptorHeap, [D3D12_CPU_DESCRIPTOR_HANDLE; 2]) {
+        // SAFETY: a live 64-byte report buffer that allows unordered access;
+        // the descriptor is written to the third slot of this new heap.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 3,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let first = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step =
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: first + i * step as usize,
+            };
+            let report = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 16,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(seen, None::<&ID3D12Resource>, Some(&report), at(2));
+            (heap, [at(0), at(1)])
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an OPTIONS22 GPU and the native shader compiler"]
+    fn structured_byte_offset_views_read_write_and_bound_two_elements() {
+        let host = host().expect("D3D12 GPU");
+        let device = &host.device;
+        assert!(byte_offset::supported(device), "OPTIONS22 ByteOffset support");
+        let (signature, pso) = compile_descriptor_cs(device, STRUCTURED_VIEW_PROBE);
+        let (input, input_cpu) = host.shared_buffer(64).unwrap();
+        let (output, output_cpu) = host.shared_buffer(64).unwrap();
+        let (seen, seen_cpu) = host.shared_buffer(64).unwrap();
+        let input_words: [u32; 16] = std::array::from_fn(|i| 1000 + i as u32);
+        let sentinel = [0xdead_beefu32; 16];
+        let window = byte_offset::Window::new(4, 2, 12, 64).unwrap();
+        let (heap, [srv, uav]) = structured_probe_heap(device, &seen);
+        let list = host.new_list().unwrap();
+        // SAFETY: all buffers are 64 bytes and CPU writes precede submission.
+        // The three live descriptors fit the heap and the two structured views
+        // have OPTIONS22 support, exact bounds, and no UAV counter.
+        unsafe {
+            input_cpu.cast::<[u32; 16]>().write(input_words);
+            output_cpu.cast::<[u32; 16]>().write(sentinel);
+            seen_cpu.cast::<[u32; 16]>().write(sentinel);
+            window.create_srv(device, &input, srv);
+            window.create_uav(device, &output, uav);
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetComputeRootSignature(&signature);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        host.execute(&[&list]);
+        drop(heap);
+
+        let mut expected_seen = sentinel;
+        expected_seen[..4].copy_from_slice(&[2, 12, 2, 12]);
+        expected_seen[4..10].copy_from_slice(&input_words[1..7]);
+        expected_seen[10..13].fill(0);
+        let mut expected_output = sentinel;
+        expected_output[1..7].copy_from_slice(&[101, 102, 103, 104, 105, 106]);
+        // SAFETY: the synchronous execute returned, and both mappings are live.
+        unsafe {
+            assert_eq!(seen_cpu.cast::<[u32; 16]>().read(), expected_seen);
+            assert_eq!(output_cpu.cast::<[u32; 16]>().read(), expected_output);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires OPTIONS22, sparse buffers, and the native shader compiler"]
+    fn structured_byte_offset_sparse_root_matches_legacy_shifted_views() {
+        use crate::backing::transport::{
+            SparsePlacement, SparseStaging, SparseTileHeap, TileBinding, TileRun, alias_barrier,
+        };
+        use crate::host::transition;
+        use crate::watch::PAGE;
+
+        struct PendingSparseUse(bool);
+
+        impl Drop for PendingSparseUse {
+            fn drop(&mut self) {
+                if self.0 {
+                    // Do not unwind and release resources with outstanding mappings or work.
+                    std::process::abort();
+                }
+            }
+        }
+
+        const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+        const COPY_DEST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+        const COPY_SOURCE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const SRV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const STRIDE: u32 = 12;
+        const FIRST: u64 = 1;
+        const COUNT: u32 = 2;
+        let page = PAGE as u64;
+        let within_tile = (FIRST * u64::from(STRIDE)) as usize;
+        let view_offset = page + within_tile as u64;
+        assert_eq!(view_offset, 65548);
+
+        let host = host().expect("D3D12 GPU");
+        let device = &host.device;
+        assert!(byte_offset::supported(device), "OPTIONS22 ByteOffset support");
+        let (signature, pso) = compile_descriptor_cs(device, STRUCTURED_VIEW_PROBE);
+        let backing = SparseTileHeap::new(device, SparsePlacement::L0, 2).unwrap();
+        // Separate input and output backing: each root and its shifted view
+        // alias a tile, but the SRV and UAV never alias each other.
+        let (input_root, input_shift) = crate::shadow::sparse_descriptor_test_views().unwrap();
+        let (output_root, output_shift) = crate::shadow::sparse_descriptor_test_views().unwrap();
+        let roots = [&input_root.buffer, &output_root.buffer];
+        let shifts = [&input_shift.buffer, &output_shift.buffer];
+        let input = [31u32, 37, 41, 43, 47, 53];
+        let mut input_tile = vec![0xa5; PAGE];
+        for (bytes, value) in input_tile[within_tile..].chunks_exact_mut(4).zip(input) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        let output_tile = vec![0xd7; PAGE];
+        let mut expected_output = output_tile.clone();
+        for (bytes, value) in expected_output[within_tile..]
+            .chunks_exact_mut(4)
+            .zip([101u32, 102, 103, 104, 105, 106])
+        {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        let sentinel = [0xdead_beefu32; 16];
+        let mut expected_report = sentinel;
+        expected_report[..4].copy_from_slice(&[COUNT, STRIDE, COUNT, STRIDE]);
+        expected_report[4..10].copy_from_slice(&input);
+        expected_report[10..13].fill(0); // One read outside the descriptor.
+
+        let mut staging = SparseStaging::new(device, 2).unwrap();
+        let (seen, seen_cpu) = host.shared_buffer(64).unwrap();
+        let (heap, [srv, uav]) = structured_probe_heap(device, &seen);
+        let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+        let window = byte_offset::Window::new(view_offset, COUNT, STRIDE, input_root.buffer_width())
+            .unwrap();
+        assert_eq!(input_root.buffer_width(), output_root.buffer_width());
+        let mut readback = vec![0; PAGE];
+        let mut pending = PendingSparseUse(false);
+        // SAFETY: no submissions have read this upload storage yet.
+        unsafe {
+            staging.write_upload(0, &input_tile).unwrap();
+            staging.write_upload(page, &output_tile).unwrap();
+        }
+        {
+            let runs = |resource_tile| {
+                [0, 1].map(|heap_tile| {
+                    [TileRun {
+                        resource_tile,
+                        heap_tile,
+                        tiles: 1,
+                    }]
+                })
+            };
+            let root_runs = runs(1);
+            let shift_runs = runs(0);
+            let bindings = [
+                TileBinding { buffer: roots[0], runs: &root_runs[0] },
+                TileBinding { buffer: roots[1], runs: &root_runs[1] },
+                TileBinding { buffer: shifts[0], runs: &shift_runs[0] },
+                TileBinding { buffer: shifts[1], runs: &shift_runs[1] },
+            ];
+            let order = host.lock_queue_order();
+            // SAFETY: fresh reserved buffers; the mapping and both fixture
+            // submissions use the same DIRECT queue with retained backing.
+            pending.0 = unsafe { backing.map_many(order.queue(), &bindings, &[]) }.unwrap();
+            assert!(pending.0);
+        }
+
+        for (legacy, readback_offset, list) in
+            [(true, 0, &lists[0]), (false, page, &lists[1])]
+        {
+            let views = if legacy { shifts } else { roots };
+            let (other_output, copy_offset) = if legacy { (roots[1], page) } else { (shifts[1], 0) };
+            let cmd = &list.list;
+            // SAFETY: both root tiles are mapped and enter COMMON. Views,
+            // descriptors and staging live through the synchronous fence.
+            unsafe {
+                seen_cpu.cast::<[u32; 16]>().write(sentinel);
+                for (root, upload_offset) in roots.into_iter().zip([0, page]) {
+                    cmd.ResourceBarrier(&[
+                        alias_barrier(None, Some(root)),
+                        transition(root, COMMON, COPY_DEST),
+                    ]);
+                    staging
+                        .record_upload(cmd, root, page, upload_offset, page)
+                        .unwrap();
+                    cmd.ResourceBarrier(&[transition(root, COPY_DEST, COMMON)]);
+                }
+                if legacy {
+                    cmd.ResourceBarrier(&[
+                        alias_barrier(Some(roots[0]), Some(shifts[0])),
+                        alias_barrier(Some(roots[1]), Some(shifts[1])),
+                    ]);
+                    let legacy_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: FIRST,
+                                NumElements: COUNT,
+                                StructureByteStride: STRIDE,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let legacy_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                FirstElement: FIRST,
+                                NumElements: COUNT,
+                                StructureByteStride: STRIDE,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    device.CreateShaderResourceView(views[0], Some(&legacy_srv), srv);
+                    device.CreateUnorderedAccessView(
+                        views[1],
+                        None::<&ID3D12Resource>,
+                        Some(&legacy_uav),
+                        uav,
+                    );
+                } else {
+                    window.create_srv(device, views[0], srv);
+                    window.create_uav(device, views[1], uav);
+                }
+                cmd.ResourceBarrier(&[
+                    transition(views[0], COMMON, SRV),
+                    transition(views[1], COMMON, UAV),
+                    transition(&seen, COMMON, UAV),
+                ]);
+                cmd.SetDescriptorHeaps(&[Some(heap.clone())]);
+                cmd.SetComputeRootSignature(&signature);
+                cmd.SetPipelineState(&pso);
+                cmd.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+                cmd.Dispatch(1, 1, 1);
+                cmd.ResourceBarrier(&[
+                    transition(views[0], SRV, COMMON),
+                    transition(views[1], UAV, COMMON),
+                    transition(&seen, UAV, COMMON),
+                ]);
+                // Read the tile back through the other alias, so in either
+                // arm a write to an independent allocation cannot pass.
+                cmd.ResourceBarrier(&[
+                    alias_barrier(Some(views[1]), Some(other_output)),
+                    transition(other_output, COMMON, COPY_SOURCE),
+                ]);
+                staging
+                    .record_readback(cmd, other_output, copy_offset, readback_offset, page)
+                    .unwrap();
+                cmd.ResourceBarrier(&[transition(other_output, COPY_SOURCE, COMMON)]);
+            }
+            let before = host.completed_fence();
+            list.close();
+            pending.0 = true;
+            host.execute(&[list]);
+            let completed = host.completed_fence();
+            if completed <= before || completed == u64::MAX {
+                crate::host::fail(format_args!("sparse structured descriptor test did not retire"));
+            }
+            pending.0 = false;
+            // SAFETY: the fence retired the full-tile copy and the report UAV writes.
+            let report = unsafe {
+                staging.readback_into(readback_offset, &mut readback).unwrap();
+                seen_cpu.cast::<[u32; 16]>().read()
+            };
+            let arm = if legacy { "legacy shifted" } else { "ByteOffset root" };
+            assert_eq!(report, expected_report, "{arm}: dimensions and reads");
+            assert_eq!(readback, expected_output, "{arm}: writes and neighboring bytes");
+        }
     }
 
     /// End-to-end GPU execution test proving that buffer SRVs, 16-byte-aligned
