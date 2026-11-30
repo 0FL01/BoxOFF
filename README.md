@@ -103,6 +103,7 @@ See [docs/architecture.md](docs/architecture.md) for crate layout and CLI subcom
 
 ## Known Limitations
 
+- **RAM/VRAM residency and coherence remain a fundamental open architectural problem** for sustained performance on discrete GPUs. Zero-copy or a renderer change alone does not resolve GPU-hot data locality, CPU access costs, or memory pressure. See [the durable memory-residency problem statement](docs/memory-residency.md) for evidence and the 30+ rendered FPS objective; historical peak FPS is not a sustained heavy-scene result.
 - Ray-traced indirect lighting uses a constant ambient fallback.
 - Tested on AMD Radeon RX 6800 under Linux Proton (`vkd3d-proton` + Mesa RADV); untested on NVIDIA or Intel GPUs.
 - Long-duration multi-hour stability runs have not yet been formally timed.

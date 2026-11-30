@@ -25,6 +25,15 @@ Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
 
+## Physical memory architecture: open problem
+
+Emulating console shared memory on a discrete GPU requires solving residency,
+coherence and lifetime across RAM/GTT and VRAM. This is a cross-backend
+architectural priority, not merely a copy-back optimization. See
+[RAM/VRAM residency and coherence](memory-residency.md) for the durable problem,
+measured evidence, donor comparisons and completion criteria. The renderer
+path above describes the existing implementation, not a required end state.
+
 ## Crates
 
 | Crate | Role |

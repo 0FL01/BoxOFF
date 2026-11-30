@@ -11,6 +11,13 @@ sections below are historical evidence, not the active execution directive.
 
 ## Active VPM checkpoint
 
+**Durable architectural problem:** [RAM/VRAM residency and coherence](../memory-residency.md).
+The sustained 30+ rendered FPS objective requires addressing both redundant
+synchronization and actual locality/capacity costs. VPM and native Vulkan are
+candidate implementation paths, not predetermined solutions. The linked problem
+statement preserves the evidence and completion criteria across R&D rounds;
+this checkpoint continues to own execution and experiment status.
+
 Use one persistent physical-owner manager. A stable physical allocation and
 range, not guest VA, identifies bytes; aliases and GPU bindings have independent
 generations. GPU-written buffer versions remain GPU-authoritative across submits;
