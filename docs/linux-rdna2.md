@@ -1184,7 +1184,17 @@ pipeline preparation is not equivalent to ordinary warming. Sampled RSS/PSS last
 9348.8/8421.7 MiB, swap0; driver local10559 of11137/system3546 MiB last. These
 loading figures cannot be compared to gameplay as a memory or performance gain.
 
-Next gate is full `warm --used` under identical `MESA_VK_TRACE=rgp`, instruction
-timing and128 MiB/SE buffer (no trigger/PER_SUBMIT). Only on success, one600 s
-gameplay attempt to accommodate observed profiling compilation overhead, still
-tutorial-gated; do not relax phase validation or extrapolate synthetic bottlenecks.
+The initial matching warm was safely stopped (verified timeout1114979, targeted
+SIGINT, exit130), after finding the actual pinned VKD3D cause in
+`device_workarounds.c:467–476`: exact string `MESA_VK_TRACE=rgp` forces DEBUG_UTILS
+**and APP_CACHE_ONLY/NO_SERIALIZE_SPIRV/IGNORE_SPIRV**. Warming alone cannot remove
+that cross-process cache override. No cache was deleted or manually rewritten.
+
+Synthetic `rgp-list-094733` validates a process-local alternative: Mesa's equivalent
+one-element list **`MESA_VK_TRACE=rgp,`**, explicit **`VKD3D_CONFIG=debug_utils`**.
+The same bindless test passes, RADV captures3 submits, while actual VKD3D info logs
+normal disk-cache load/merge and no exact-string forced override. Native/AMD0.1.6
+wave/category/timing comparison passes again. Keep tracing backend/instruction
+timing unchanged; this is not a driver/runtime patch. Full offline warm with these
+same flags is the next gate, then a bounded tutorial-gated run. Do not call this a
+gameplay performance improvement or extrapolate synthetic bottlenecks.
