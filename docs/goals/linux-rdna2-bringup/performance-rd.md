@@ -36,10 +36,10 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P1/P3 placed-memory eligibility.** The first clean release scene
-  window and separate reference smokes are recorded. With matching isolated
-  preparation, confirm nonzero placed/direct-shadow activity and room control.
-  Resume P0 ratios only when the reference arms reach the same verified scene.
+- **Target: P1/P3 placed-memory A/B/A.** Hardware and gameplay eligibility pass.
+  Compare `PORT_PLACED=0/1/0` in the stationary room with the isolated Vulkan
+  layer active in all arms, matching caches and no capture during the sampled
+  windows. Resume P0 ratios only when reference runtimes reach the same scene.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -198,10 +198,19 @@ reads back the 4 KiB write through its title VA. The flag was explicitly on,
 so this was not the test's disabled early return. Logs are in external
 `boxon-performance-pivot/placed-check`. No system layer install or Vulkan/Proton
 replacement. This is host-write routing, not a GPU-write→CPU coherence or
-remap/reuse proof. Next qualify in-game placed bytes, fallbacks, direct-shadow GPU
-use and visual/control integrity; only then compare `PORT_PLACED=0/1/0` with
-the layer held constant across arms. The layer can raise Vulkan API to 1.4,
-so comparing no-layer A with layer+placed B would confound the mechanism.
+remap/reuse proof.
+
+**Local gameplay eligibility pass:** after isolated warm (2,887 matched,
+2,558 built / 294 loaded, 35 unsupported, zero missing),
+`placed-eligibility-series-x` ran 300 s/124. One reservation and one direct GPU
+shadow covered **193,986,560 bytes (185 MiB)**, zero placement fallbacks; card
+bytes remained zero. Fresh tutorial 4787 gated eight L plus eight S pulses;
+input recording and frames 4831/4869 show camera and locomotion response in a
+coherently rendered room. Binary/HUD and save-seed integrity passed. This was a
+moving-camera eligibility check, not an FPS result or proof of remap/reuse safety.
+The A/B/A launched after this pass is `PORT_PLACED=0/1/0` with the layer held
+constant across arms. The layer can raise Vulkan API to 1.4, so comparing
+no-layer A with layer+placed B would confound the mechanism.
 
 **Measurement before switching to lazy copy-back:** keep eager `Shadow::sparse_back`
 and sample successful changed-data landings, not submitted marks or runtime merge
