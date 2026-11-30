@@ -1198,3 +1198,39 @@ wave/category/timing comparison passes again. Keep tracing backend/instruction
 timing unchanged; this is not a driver/runtime patch. Full offline warm with these
 same flags is the next gate, then a bounded tutorial-gated run. Do not call this a
 gameplay performance improvement or extrapolate synthetic bottlenecks.
+
+The list-mode matching warm now passes: **2851/2851 recipes matched,2816 loaded,
+35 unsupported,0 built/missing shaders/shader misses;3074 shader hits**. Fresh
+config/full-key/SHA checks pass again. One300 s `rgp-list-frame` gameplay run is
+active; normal bound retained after resolving the cache-policy cause. The new
+tiny list-mode synthetic trace has0 sampled instructions (AMD agrees); the earlier
+2-wave/34-instruction and55-wave/4016-instruction cross-checks remain the nonzero
+timing evidence. External offline workflow smoke checks pass for both sampled and
+unsampled captures: valid JSON/CSV,60 exact code-object/PSO/loader hash joins,
+and explicit `cycles.available=false` when no sampled/identified kernel exists.
+
+#### Reusable machine-readable interface (external tools only)
+
+Ignored `.env.boxon-rgp` locates the external tooling root and records the tested
+process-local flags; it does not edit `.env.boxon-input`. Source it only for an
+authorized bounded profiling stage. `analyze-capture.sh CAP OUTPUT_DIR` serially
+runs the pinned OpenRGP CLI and thin exports of its existing C++ API, plus the
+official bundled LLVM PAL-note reader. No Qt, daemon, ROCm installation or custom
+SQTT implementation is required. Both sampled/unsampled smoke directories have
+`validation.json`; `decoder-cross-validation.json` records the AMD0.1.6 comparisons.
+
+Outputs: `quality.json` (all-SE/desync/unknown/incomplete/sample gates),
+`export.json`, CSV `export.{waves,insts,occupancy,dispatches,spm}`,
+`kernels.json` (existing OpenRGP signature/CO/ISA + per-mnemonic counts/cycles/stalls),
+`cycles-status.json`, `codeobjects/codeobjects.json` (full per-stage VGPR/SGPR/LDS/
+scratch/wave metadata + exact PSO/loader hash joins), `codeobjects/queues.json`,
+input SHA256/revisions and `completed.txt`. A partial directory without the footer
+is not a successful analysis. Missing instruction samples/ISA identity are explicit
+capability limits, never a zero GPU-cost conclusion.
+
+OpenRGP wave-to-ISA matching accepts an80% category walk and first-best candidate;
+it is **heuristic**, without uniqueness proof. Semantic labels such as matmul/norm
+are generic pattern guesses, not GTA pass names. Keep exact CO/PSO/loader links,
+heuristic ISA signatures and unidentified guest hashes separate. Wave cycles and
+summed overlapping wave lifetimes are not frame time; occupancy/gaps cover the
+observed hardware scope, inferred dispatch boundaries are not exact API events.

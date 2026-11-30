@@ -452,10 +452,12 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   SIGINT (exit130), no broad kill. Equivalent Mesa list `MESA_VK_TRACE=rgp,`
   + explicit VKD3D_CONFIG=debug_utils passes the same synthetic test, enables RADV
   capture while VKD3D logs ordinary disk-cache load/merge and no forced override.
-  Native/AMD0.1.6 comparison passes again. Matching full warm with this exact
-  process-local configuration is active (game-gate/warm-rgp-list.log).
-  Only if it succeeds: one bounded gameplay attempt (normally300 s;600 only if
-  measured startup still needs it), existing tutorial gate/probe; no blind extension.
+  Native/AMD0.1.6 comparison passes again (new tiny trace has0 instruction samples;
+  earlier2-wave/34-instruction nonzero comparison remains the timing evidence).
+  Matching full warm passed:2851/2851 matched,2816 loaded,35 unsupported,
+  0 built/missing shaders/shader misses,3074 shader hits. Fresh config/full-key/SHA
+  pass again; one300 s rgp-list-frame game is active with existing tutorial gate.
+  Normal bound retained after cache-policy cause resolved; no blind extension.
   Touch RADV trigger only after confirmed tutorial/control.
   PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
   Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling
