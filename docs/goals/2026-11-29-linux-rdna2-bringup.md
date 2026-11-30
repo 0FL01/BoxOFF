@@ -378,7 +378,27 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
     All native streams decode with no desync/unknown/incomplete waves. Cross-check
     against AMD matches all three, including zero-sample limits. JSON/CSV/ISA/SPM
     exports work; legacy CLI tokens uses a different tokenizer and is not the
-    native quality gate. Read native SqttDecode quality via thin external API export.
+     native quality gate. Read native SqttDecode quality via thin external API export.
+
+- R23: Validate an isolated patched Mesa/RADV baseline on RX 6700 XT.
+  - Source: latest user dedicated Mesa RECON; artifacts/builds in `.artifacts`,
+    system Mesa unchanged; P0 AnyXboxX4309c955 memory-model image-intrinsics fix,
+    P1 stock26.3.1 comparison, P2 separate lazy-L2 investigation, P3 future-backend
+    comparison only. This explicitly supersedes the earlier new-driver deferral.
+  - Acceptance: after the current R22 gameplay capture attempt, establish actual
+    VKD3D descriptor backend; build matching stock/patched drivers, test existing
+    GPU regressions and a cross-wave image/texel-buffer coherence reproduction
+    with isolated `VK_DRIVER_FILES`/caches; retain RAW_TYPED_LOADS without contrary
+    evidence. Adopt the validated patched driver as process-local working baseline,
+    retain stock control and document correctness/hardware/performance limits.
+    Investigate lazy-L2 independently (Navi22, barriers, indirect/queue/readback),
+    not as part of the P0 correctness arm. Compare future DMA-BUF/placed/xmem
+    semantics without importing that stack or Windows presets.
+  - Primary evidence: pinned source/patch/build manifests under ignored
+    `.artifacts`, stock/patched coherence results and existing GPU checks,
+    bounded phase-gated game/RGP observations and documented adoption decision.
+  - Status: pending
+  - Evidence: no Mesa build/driver replacement yet; system26.2.6 remains control.
 
 ### Constraints
 - One agent, no subagents. Latest user instruction authorizes further game
@@ -418,6 +438,9 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   narrowly supported RDNA2/lighting fixes, runtime CLI/preparation scripts/docs.
 - Donor sources and diagnostic/proprietary artifacts stay in external cache;
   personal game/profile/runtime paths stay in ignored configuration.
+- Latest R23 exception: user explicitly requests Mesa sources/builds/artifacts in
+  ignored `.artifacts/`. Use process-local driver selection and separate caches;
+  no system installation. Analyzer/capture/proprietary assets remain external.
 - Measured copy-back/descriptor-retirement/resource-reclamation paths and focused
   startup input via the existing helper are included by the latest R11/R20/R21
   instructions. Do not weaken fence/frame lifetime guards to lower a counter.
@@ -454,10 +477,18 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   capture while VKD3D logs ordinary disk-cache load/merge and no forced override.
   Native/AMD0.1.6 comparison passes again (new tiny trace has0 instruction samples;
   earlier2-wave/34-instruction nonzero comparison remains the timing evidence).
-  Matching full warm passed:2851/2851 matched,2816 loaded,35 unsupported,
-  0 built/missing shaders/shader misses,3074 shader hits. Fresh config/full-key/SHA
-  pass again; one300 s rgp-list-frame game is active with existing tutorial gate.
-  Normal bound retained after cache-policy cause resolved; no blind extension.
+   Matching full warm passed:2851/2851 matched,2816 loaded,35 unsupported,
+   0 built/missing shaders/shader misses,3074 shader hits. Repeat in a new process
+   passes2874 matched/2839 loaded/35 unsupported/3094 DXIL hits/0 misses. Existing
+   VKD3D pipeline_library_log exposes identifier/creation feedback; backend reuse
+   is NOT inferred from the Boxon loaded count. Mesa RGP capture_shader_stats also
+   changes keep_statistic_info in the RADV key (latest user source confirmation).
+   Game095051 ended300 s/124, helpers0/0, integrity passed; it reaches coherent
+   room/tutorial but no trigger/.rgp. Recorded Enter17863 ms was NOT requested by
+   observer (keys.txt empty); sent=false incorrectly suppressed tutorial checks.
+   External observer now allows the existing fresh tutorial/control gate regardless
+   of startup-input ownership. Next one300 s unchanged-mode game tests that fix;
+   no driver change before this control attempt. R23 follows its completed result.
   Touch RADV trigger only after confirmed tutorial/control.
   PER_SUBMIT must be unset for gameplay (synthetic showed it captures EVERY submit).
   Export measured occupancy/stalls/derived-SPM/queues/ISA, preserve units/sampling
