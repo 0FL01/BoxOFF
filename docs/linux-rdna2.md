@@ -956,3 +956,28 @@ It may reclaim only old tiles backed by already-unmapped title memory. Preserve
 600-frame eligibility, submission drain, unmap fence and retirement; no mode1,
 card-budget or marks changes. Judge eligible tile returns and occupancy separately
 from retained heap capacity; do not claim RAM/VRAM savings before measurement.
+
+### Unmapped-only tile sweep: logical returns, not a physical-memory fix
+
+`night-sweep-unmapped-033110` completed300 s (124), helpers0/0. It uses the same
+v2 marked executable, tutorial gate and finite control sequence as032404, with
+only existing `SWEEP_TILES=2` changed. Captures show coherent gameplay and the
+same camera/locomotion response. Four targeted tests and full prepared identity
+pass;600-frame age, submission drain, unmap fence and retirement are unchanged.
+
+The sweep logs **12461 cumulative tile returns =778.8125 MiB slot capacity**;
+this is not unique resident bytes released to the driver. Sampled assigned slots
+fall49603→46834 with2769 reusable; heaps remain3104 MiB, final idle heaps0.
+Active snapshots remain885 MiB. PSS9883.0→9854.7 MiB peak-to-last, driver local
+12023/system3653 MiB final; copy-back20.3 ms/f / late frame208.4 ms interval
+medians. Different live resources/cache history and capture/input overhead prevent
+a controlled physical-memory/FPS attribution. Keep sweep2 experimental, not a
+default. Never use mode1 or weaken age/fences to improve these figures.
+
+The next narrow R11 prototype targets **retirement metadata**, not earlier GPU
+release: coherent-scene backlog is still2.26 million individually boxed records.
+`keep_owner_batch` already accumulates displaced owners in two vectors, only to
+enqueue every element separately. Retaining those vectors as one tuple through
+the existing retirement queue can remove per-owner records/boxes without dropping
+any owner early; the guard is captured after collection. Validate ownership and
+both existing guards, then compare actual PSS/CPU, not merely fewer containers.
