@@ -36,9 +36,10 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P0.** First clean release scene window is recorded. Test independent
-  reference workspaces up to their compatibility/preparation gates; compare only
-  when all arms reach the same verified scene.
+- **Target: P1/P3 placed-memory eligibility.** The first clean release scene
+  window and separate reference smokes are recorded. With matching isolated
+  preparation, confirm nonzero placed/direct-shadow activity and room control.
+  Resume P0 ratios only when the reference arms reach the same verified scene.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -99,6 +100,36 @@ complete. This is a clean reference for this local room/camera, not the ceiling,
 a playable-FPS claim, an isolated GPU-time measurement or a comparison to the
 older 4K diagnostic/RGP runs. Software title commit was 6,196 MiB last, not PSS
 or measured driver residency. `scene-window.json` is the external evidence.
+
+Why prioritize structure: even treating the measured copy-back bucket as
+entirely removable and holding all other work fixed gives about 126.7 ms, or
+7.9 FPS, not 20 FPS. That is an accounting scenario, not a runtime forecast:
+placement may also change uploads and scheduling, and the host wait bucket
+cannot identify how GPU execution and submission starvation divide it.
+
+The external `boxon-performance-pivot` workspace contains the immutable launch
+copies, executable/PDB SHA files, warm logs, per-arm working data, input record,
+phase witnesses, and aggregate. Preserve this separation for repeats: verify the
+seed hash, run `config` and the full target probe, warm declarative recipes, then
+launch one bounded process. The default local release and PDB were restored
+from the verified pre-pivot archive; the benchmark executes its pinned external
+copy. Do not transplant opaque PSO or driver blobs between caches.
+
+### Independent reference smokes
+
+Both pristine source trees build with the pinned MSVC release toolchain. Both
+reject our `[controls]` TOML section (`unknown field`, expected `paths`). Their
+isolated configs now supply only paths; fork configuration was not changed.
+
+| Unmodified release | Local evidence | Limit |
+|---|---|---|
+| Upstream `885ca1a` | Full target `b0054b4bd16f92bf`; isolated warm: 2,887 recipes, 2,846 matched, 2,552 built / 294 loaded, 41 missing. Same Series X/1080p/0.667 requested and 1920×1080 presenter observed. Bounded 55 s startup/124, 13-draw menu, no input or capture | Different preparation coverage and no verified world window. Do not compare menu FPS. Stock release lacks the opt-in capture gate. |
+| Legendary `778f49b` | Release builds; title and all linked DLLs map/bind, zero missing imports. `warm --used` finds **0** recipes: its own `known-pipelines.bin` book is not Boxon's VPR1 recipe format. Bind-only, no `--execute` | No matching warm and no unattended fresh-prompt route in its stock release. First collect that reference's own book and a controlled startup/scene witness; do not copy foreign opaque cache state or call this a performance sample. |
+
+These are preparation/compatibility results, **not** an A/B/A or a ceiling on
+this machine. Ancestor containment does not make feature sets, emitted shaders
+or workload coverage identical. The reference recipe or input gates are not
+reasons to stop useful independent work on the fork.
 
 ## P1: eligibility before toggling
 
@@ -166,7 +197,8 @@ under Proton; the assertion checks the reservation is genuinely placed and
 reads back the 4 KiB write through its title VA. The flag was explicitly on,
 so this was not the test's disabled early return. Logs are in external
 `boxon-performance-pivot/placed-check`. No system layer install or Vulkan/Proton
-replacement. Next qualify in-game placed bytes, fallbacks, direct-shadow GPU
+replacement. This is host-write routing, not a GPU-write→CPU coherence or
+remap/reuse proof. Next qualify in-game placed bytes, fallbacks, direct-shadow GPU
 use and visual/control integrity; only then compare `PORT_PLACED=0/1/0` with
 the layer held constant across arms. The layer can raise Vulkan API to 1.4,
 so comparing no-layer A with layer+placed B would confound the mechanism.
