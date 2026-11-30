@@ -891,11 +891,23 @@ not a free memory optimization, nor evidence that891 MiB was a leak. Scene
 progression differs substantially, so neither frame medians nor whole-run PSS
 differences establish a controlled same-scene performance/memory ratio.
 
-Both runs have recognizable hands-up frames. The marked run subsequently
-reaches a blown-out car-interior phase; the slower marks-off run has not reached
-that camera phase within300 s. It would be invalid to call the earlier, clearer
-marks-off frame a correctness fix. A separately bounded **600 s** marks-off
-extension is now running specifically to capture that phase and its longer
-memory trend (captures350/450/550 s, third census560 s). Keep marks on as the
-baseline default; no local emitter defect is established and no `none/load/select`
-bisect is justified from the current mismatched images.
+Both300 s runs have recognizable hands-up frames. It would be invalid to call
+the earlier, clearer marks-off frame a correctness fix from different phases.
+The separately bounded **600 s** marks-off extension `marks-off-phase600-030626`
+has now completed (124, helpers0/0), reaching car exterior5157, a white5512 and
+a clear **office close-up5677**. The marked5667 overexposed close-up was previously
+mislabelled as car interior. Phase/transition/exposure alignment is not yet
+proved; next is a marked300 s correctness-only capture burst every10 s from170
+to290 s. It retains the v2 executable, prepared baseline identity and all policies;
+extra screenshot readback overhead precludes a clean performance comparison.
+Keep marks on as the baseline default; no emitter change or `none/load/select`
+bisect yet.
+
+The600 s arm has109 resource and84 nonbusy snapshot samples: final active0 /
+free278 MiB snapshots but **11241.0→10164.3 MiB PSS** peak-to-last,137.8 MiB
+peak process swap, **4832 MiB tileheaps,76868/77312 assigned**, no idle heap.
+Final driver local/system usage12018/6371 MiB; target/write textures4178→4177→
+4210 MiB over three censuses. New snapshot copying totals1293763.2 MB. Lower
+snapshot retention does not prevent later streaming/physical pressure. Its CPU
+sample is still at the ordinary late-profile trigger, not at600 s; do not describe
+it as an end-of-extended-run profile.

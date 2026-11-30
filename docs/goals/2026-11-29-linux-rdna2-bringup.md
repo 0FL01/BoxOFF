@@ -183,7 +183,10 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   - Evidence: final offline namespaces baseline d31e24d39693c6e1 and marks-off
     261fa3ce7c86b0a8 prepared with exact native/Wine/runtime target parity.
     Each: 25735 translations, 2265 recipes all matched, 2042 built/188 loaded,
-    35 unsupported/0 missing shaders. Visual/copy-back/frame comparison next.
+    35 unsupported/0 missing shaders. Isolated300 s comparison demonstrates
+    snapshot/filter CPU tradeoff;600 s marks-off reaches a clear office close-up.
+    Marked close-up is overexposed, but phase/exposure alignment still needs a
+    denser capture sequence before an emitter defect/bisect is justified.
 - R13 (A2): Investigate GPU allocation churn and adapt missing pooling/lazy-list
   mechanisms only if the actual allocation/lifetime path confirms churn.
   - Source: user's donor runs 122–126 / docs/run-amd-6700xt.md lines 473–489.
@@ -439,14 +442,20 @@ Complete the frozen Required Outcomes using the listed Change Envelope and Prima
   Cost:664079 MB new snapshots versus934.5 MB, copy-back interval median185.6
   versus17.9 ms/f; 69.22% late self CPU is memcpy+slice comparison. Keep marks1
   default for now; no shader-emission defect has been isolated.
-  IMPORTANT visual alignment: both arms have coherent hands-up frames. Marked
-  arm later has blown-out car interior; slower marks-off has not reached that
-  same camera phase within300 s. Do not infer a marks correctness fix from
-  mismatched frames. Next run is specifically600 s marks-off (allowed maximum)
-  to capture that interior phase and longer memory trend, not a new policy.
-  Captures350/450/550 s and memory sampling extended accordingly. If the same
-  fault persists, do NOT start none/load/select emission bisect. No builds or
-  second game during this bounded comparison. Keep SWEEP/card unchanged.
+  Phase600-030626 completed at600 s (124), observers0/0,109 resource/84
+  nonbusy snapshot samples. Snapshots0 active+278 pooled MiB at last sample;
+  PSS11241.0 peak→10164.3 last MiB, tileheaps4832 MiB with76868/77312
+  assigned; local12018/system6371 MiB final. Small snapshot capacity does NOT
+  prevent later physical pressure. Newly copied snapshots1293763.2 MB.
+  VISUAL: both arms have coherent hands-up frames. Off5157 has a coherent car
+  exterior,5512 is white,5677 is a clear office close-up. Marked5667 is an
+  overexposed close-up, previously mislabelled car interior; exact camera/phase
+  equivalence remains unproven. Next: marked300 s with game-only captures every
+  10 s from170 through290 to distinguish persistent bad office rendering from
+  transient cut/exposure. Same v2 binary, prepared baseline key, no policy change;
+  denser captures add overhead and are NOT a controlled frametime benchmark.
+  Do not start emission bisect without a confirmed local phase-matched defect.
+  SWEEP/card remain unchanged until this correctness question is resolved.
   Baseline sparse-write
   counters total1.78 TB declared ranges but only934.5 MB of new snapshots:
   retaining891 MiB is demonstrably reused, not automatically wasted/leaked RAM.
