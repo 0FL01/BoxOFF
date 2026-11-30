@@ -36,10 +36,10 @@ do not turn an unmeasured lead or incomplete RGP attribution into a prerequisite
 
 ## Current checkpoint
 
-- **Target: P0/P1.** Upstream's prep-only scanner now covers the entire recorded
-  recipe set; finish the native Legendary book smoke. Then qualify actual
-  `COLD_SKIP` work without diagnostics in a clean release. Placed-memory has
-  no visually equivalent B and stays off. No cross-runtime ceiling yet.
+- **Target: P1.** Both reference preparation paths are exercised. Qualify
+  actual `COLD_SKIP` work without diagnostics in a clean release before an
+  isolated single-switch comparison. Placed-memory has no visually equivalent
+  B and stays off. P0 still needs a matched room window for each runtime.
 - **Gate:** identical scene/control state, console, effective scale and output, no
   profiling instrumentation in measurement windows, stable controls and matching
   warm per runtime. If the scene cannot be demonstrated, retain startup evidence
@@ -141,13 +141,15 @@ reasons to stop useful independent work on the fork.
   unsupported. `upstream-scanner-prep/warm.log` is the external evidence.
   The pristine launch executable, PDB and worktree passed integrity again.
   This repairs offline coverage, not shader support or scene equivalence.
-- Legendary must record its own pipeline book from an executed launch with
-  `VICTORY_PIPELINE_BOOK=1`, then warm the known/early intersection via
-  `warm --used`. A menu-only recording can establish book/worker plumbing,
-  not room coverage. Check actual selected work, refusal/hang counts and later
-  room coverage; a zero-work repeat alone does not prove successful warm.
-  Keep original shader containers and book data external and disable recording
-  in measured arms.
+- Legendary's native progress: immutable `778f49b` `legendary-book-bootstrap`
+  ran 55 s/124 with `VICTORY_PIPELINE_BOOK=1`, no input/captures, real Series X
+  1920×1080 with scale patch 0.667. The book contains **60,680 known** pipeline
+  descriptions; `warm --used` selected and built **one** early-used pipeline,
+  with zero refusals/process exits. Legendary reported 2,097,152 host views,
+  not Boxon's 2,294,784. This proves native recording and warming work, not
+  room coverage or an organized cold/warm performance comparison. Retain
+  the book externally and leave recording off in measured arms. Do not warm
+  60,680 descriptions just to inflate a coverage number.
 - Upstream diagnostics have a `want` handler and the key-file transport
   exists in release as well. Legendary diagnostics capture frames but lack
   both that handler and a prompt-gated input file; timed `VICTORY_KEYS` is not
