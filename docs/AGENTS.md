@@ -1,15 +1,6 @@
-# Rules for the VKtory codebase
+# VKtory engineering lessons (donor reference)
 
-These rules apply to every change, whether a person or a coding agent writes it. Each rule says why it
-exists: almost every one came from an incident that cost hours or days. When a rule turns out wrong or
-missing, propose a change to this file in its own pull request, with the incident behind it.
-Rule numbers quoted in older entries of `docs/learnings/` refer to an earlier numbering of this file.
-
-## Goal
-
-Xbox Series X parity on the target system (Linux, AMD RX 9070 XT, RADV): no glitches and a stable
-30 fps, then higher. Lower resolution is fine; accuracy is not negotiable. Wording: this is a port of
-the platform layer, not emulation.
+These incident-derived notes are retained for technical context. Boxon's current target and working direction are defined by [root AGENTS.md](../AGENTS.md) and the [native Vulkan goal](goals/2026-11-30-native-vulkan.md). Do not inherit the donor's RDNA4-only target, contribution process or fixed implementation order. Rule references in donor learnings retain their original meaning.
 
 ## Scope
 

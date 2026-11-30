@@ -1,8 +1,6 @@
-# VKtory
+# Boxon — native Vulkan
 
-VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
-instead of a Direct3D 12 translation layer. The name is VIctory + Vulkan: it is a fork of
-[VIctory](https://github.com/Marvisak/VIctory) (see [CREDITS.md](CREDITS.md)).
+Boxon now uses the **direct Vulkan backend** from [VKtory](https://github.com/vktory6/VKtory/tree/8a3cb80a510cbf5c05b75c741db83943dcff98b2) under Linux/Wine/Proton. The prior Boxon D3D12 implementation is archived at [legacy-d3d12](https://github.com/0FL01/Boxon/tree/legacy-d3d12). This is a forward-only architecture replacement. Donor authorship and GPL notices are preserved in [CREDITS.md](CREDITS.md).
 
 This is a port of the title's platform layer, not an emulator. The title's own x64 code runs
 natively. VKtory supplies what the console would: a loader, high-level implementations of the
@@ -14,7 +12,7 @@ repository holds no game files, shaders, captures, saves or data tables (see
 
 ## ⚠️ Expectations: read this first
 
-**VKtory is a work in progress for developers. It is not ready to play.**
+**Boxon native Vulkan is an unqualified development baseline for Navi22.** Donor measurements below describe VKtory on its reference system, not measured Boxon results. See [cutover status](docs/goals/2026-11-30-native-vulkan.md) and [RAM/VRAM residency](docs/memory-residency.md).
 
 - **Not 30 fps yet.** The title targets 30 fps. On the reference system (RX 9070 XT) the reference scenes run at
   roughly 22-23 fps, with long stalls and hitches while the world streams in. See
@@ -87,15 +85,7 @@ The full list of open work, with what is known and where to start: [docs/ROADMAP
 
 ## Target system
 
-**Linux with an AMD RDNA4 GPU (RX 9070 XT) on RADV is the target.** Every design decision and every
-optimisation is made for this exact system, and that will not change.
-
-Fixes for NVIDIA or other GPUs, other drivers, or a Windows port are welcome **only if** they do not
-limit how far the code can be optimised for the target system and do not make the code worse or
-messier. Changes that add vendor branches through hot paths, lowest-common-denominator designs,
-abstraction layers for other platforms, or extra maintenance burden on the target path will not be
-merged, however useful they are elsewhere. Work on other platforms happens in your own fork first (see
-[Contributing](#contributing)).
+**RX 6700 XT (Navi22, 12 GB), Ryzen 7 5700X, 32 GiB RAM, Fedora Linux, RADV, Wine/Proton 11.** The donor's RX 9070 XT data remains useful comparative evidence. Boxon targets the actual RDNA2 system and may change the full software stack. There is one renderer direction: native Vulkan.
 
 ## Building
 
@@ -176,7 +166,7 @@ What keeps a fork mergeable:
 5. Never commit anything from the title: no game files, shaders, captures, dumps or saves. `cargo
    xtask policy` checks the tree.
 
-Issues and pull requests go to the project page: https://github.com/vktory6/VKtory
+Boxon issues and pull requests: https://github.com/0FL01/Boxon. Upstream VKtory: https://github.com/vktory6/VKtory.
 
 ## License
 

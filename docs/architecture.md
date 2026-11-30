@@ -1,5 +1,8 @@
 # Architecture
 
+Boxon now adopts the VKtory native Vulkan architecture below. See [active cutover](goals/2026-11-30-native-vulkan.md) and [RAM/VRAM residency](memory-residency.md). Remaining inherited D3D12-era code is reference/deletion material, not a second renderer target.
+
+
 ```
  maintainer's files (outside repo)             VIctory
  ───────────────────────────             ─────────────────────────────────────────

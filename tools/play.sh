@@ -67,10 +67,13 @@ run() {
 }
 
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
+# The private mixer lives through the complete run, including wineserver cleanup.
+export -f run autopress
+export B D VKTORY_ROOT
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
-    export -f run autopress
-    export B D
-    "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run
+    sh "$VKTORY_ROOT/tools/perf/mixer-muted-run.sh" --log "$D/mixer.jsonl" -- \
+        "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c 'set -euo pipefail; run'
 else
-    run
+    sh "$VKTORY_ROOT/tools/perf/mixer-muted-run.sh" --log "$D/mixer.jsonl" -- \
+        bash -c 'set -euo pipefail; run'
 fi

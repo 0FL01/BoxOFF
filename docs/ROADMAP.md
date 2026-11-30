@@ -1,5 +1,8 @@
 # VKtory roadmap
 
+**Donor roadmap at VKtory `8a3cb80`.** Its measurements and RX 9070 XT target are historical donor context, not local Boxon evidence or a mandatory execution plan. Follow [Boxon's active native Vulkan goal](goals/2026-11-30-native-vulkan.md) for current priorities.
+
+
 Open work for contributors, grouped by area. Each item has a goal, what is already known, and where to start.
 Measurements and the reasoning behind them live in `docs/learnings/`; read the "Current state" section of the
 topic file before you start. Every number below was measured on the reference system (AMD RX 9070 XT / RDNA4,
