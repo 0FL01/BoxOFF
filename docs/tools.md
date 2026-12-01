@@ -395,6 +395,12 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - **Limits:** the marks serialise the frame: sums are upper bounds (prison 48.7 ms marked vs 45.5 ms unmarked busy),
   good for ranking; the clamp prologue and texture refresh copies are outside the op spans; classes are name regexes
   (attr.py `label`).
+- **RT activity diagnostic:** on a native `tools/play.sh` run set `EXTRA_ENV=VKB_STATS=p1`
+  (the launcher sets `VKB_STATS=1` before applying `EXTRA_ENV`). Request one `<run>/shot.gpuprof` with
+  `VKB_LIGHTING` unset. `gpuprof activity` rows join `COMPUTE_SHADER_INVOCATIONS` to the first marked
+  indirect dispatch of the selected screen-probe trace and its candidate screen-probe Miss consumer.
+  The scratch args are read **after** the frame, not at consumption. The separate query and its
+  barrier perturb timings, and even nonzero invocations do not prove valid or fresh probe output.
 
 ### Translation cost ranking (vk-xlcost + rank.py)
 - **Answers:** which compute shaders our translation makes far costlier than the console's own code, weighted by

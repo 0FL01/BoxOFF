@@ -136,12 +136,15 @@ impl Live {
                         (self.log)(&line);
                     }
                 }
-                let _ = std::fs::remove_file(&gp);
+                if !windowed {
+                    let _ = std::fs::remove_file(&gp);
+                }
             }
-            if arm.start || gp.exists() {
-                self.be.gpu_prof_start();
+            let one_shot = gp.exists();
+            if arm.start || one_shot {
+                self.be.gpu_prof_start(one_shot);
                 self.gpuprof = true;
-                self.frec_window = arm.start;
+                self.frec_window = arm.start && !one_shot;
             }
             // `<shot>.texcheck`: the texture contents against title memory now (`texcheck`).
             let tc = base.with_extension("texcheck");

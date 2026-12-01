@@ -513,7 +513,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let h = blake3::hash(container);
     let id = u32::from_le_bytes(h.as_bytes()[..4].try_into().unwrap());
     CONTAINER_ID.with(|c| c.set(id));
+    let was_miss = BVH_MISS.with(|b| b.replace(lower::intersect::miss_selected(h.as_bytes())));
     let r = translate_any(container);
+    BVH_MISS.with(|b| b.set(was_miss));
     CONTAINER_ID.with(|c| c.set(0));
     r
 }
@@ -524,6 +526,7 @@ thread_local! {
     /// stores it with a past-the-title-window sample (`lower` `memory`) so the host can name the
     /// shader. 0 outside `translate` (tools that run the stages themselves, tests).
     static CONTAINER_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static BVH_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// See [`CONTAINER_ID`].

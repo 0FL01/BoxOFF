@@ -194,8 +194,16 @@ impl Dev {
                     return Err(e);
                 }
             };
-            self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
-            let ptr = self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8;
+            let ptr = self.dev.bind_buffer_memory(buf, mem, 0)
+                .and_then(|()| self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()));
+            let ptr = match ptr {
+                Ok(p) => p.cast::<u8>(),
+                Err(e) => {
+                    self.dev.destroy_buffer(buf, None);
+                    self.dev.free_memory(mem, None);
+                    return Err(e.to_string());
+                }
+            };
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             Ok(Buf { buf, mem, ptr, size, addr })
         }

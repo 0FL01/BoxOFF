@@ -400,6 +400,7 @@ impl VulkanBackend {
             self.write_null_slot(index);
             return Exit::Final("the words name a view record without a description");
         };
+        let mut light_view = None;
         let binding = if srv { 0 } else { 1 };
         if resource != 0 && !self.images.contains_key(&resource) && self.lazy.contains_key(&resource) {
             match self.ensure_image_or(resource, !self.index_slots) {
@@ -499,6 +500,7 @@ impl VulkanBackend {
                 let ta = crate::tick::Tick::now();
                 let made = self.view_for(key, depth, srv);
                 self.pf("be:   view_for (vkCreateImageView on a miss)", ta);
+                light_view = Some(key);
                 made
             }
         };
@@ -525,6 +527,9 @@ impl VulkanBackend {
                 self.queue_desc(binding, index, &blob);
                 self.pf("be:   image descriptor blob + queue", ta);
                 self.show_image(index, im);
+                if let (Some(lighting), Some(key)) = (self.lighting.as_mut(), light_view) {
+                    lighting.publish(index, v.addr, resource, binding, key);
+                }
                 self.slot_flags.set(index, slotcache::FLAG_IMAGE);
                 if self.placed_keys.contains_key(&resource) || self.evictable(resource) {
                     self.slot_set(index, Some(resource));
@@ -587,6 +592,7 @@ impl VulkanBackend {
     /// Before a slot is written (`write_view`): what it showed goes (its image, twin, copy of an
     /// unaligned view, stride table entries).
     pub(crate) fn slot_reset(&mut self, index: u32) {
+        if let Some(lighting) = &mut self.lighting { lighting.forget(index); }
         let oob = u64::from(index) >= SLOT_STRIDES_COUNT;
         let prev = self.slot_flags.take_bits(index, slotcache::FLAG_HOOK | slotcache::FLAG_IMAGE | slotcache::FLAG_BUFFER);
         if (prev & slotcache::FLAG_HOOK) != 0 || oob {
@@ -659,6 +665,9 @@ impl VulkanBackend {
     /// Null descriptors at a shader-visible slot, across the bindings written non-null (and its
     /// raw twin).
     pub(crate) fn write_null_slot(&mut self, index: u32) {
+        if let Some(lighting) = self.lighting.as_mut() {
+            lighting.forget(index);
+        }
         let oob = u64::from(index) >= SLOT_STRIDES_COUNT;
         if self.slot_flags.has(index, slotcache::FLAG_IMAGE) || oob {
             self.show_image(index, None);

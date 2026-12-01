@@ -20,6 +20,7 @@ pub mod tape;
 mod cbpool;
 mod desccheck;
 mod descstage;
+mod lighting;
 pub mod dev;
 pub mod tmem;
 pub mod fmt;
@@ -268,6 +269,7 @@ pub struct VulkanBackend {
     // layouts
     set_layouts: [vk::DescriptorSetLayout; 2],
     pipe_layout: vk::PipelineLayout,
+    lighting: Option<lighting::Lighting>,
     dbx: ash::ext::descriptor_buffer::Device,
     /// Descriptor sizes per set-0 binding, and the sampler descriptor size.
     dsz: [u64; 7],
@@ -645,6 +647,7 @@ pub struct VulkanBackend {
     /// gpuprof.rs: the profiled frame's indirect ops (pipeline, scratch slot offset, kind code), so
     /// the report can give the clamped argument sizes per pipeline.
     prof_indirect: Vec<(u64, u64, u32)>,
+    prof_activity: Option<Result<gpuprof::DispatchActivity, String>>,
     /// The per-format clear value conversion (clear.rs `color_value`) on; `VKB_CLEAR_CONVERT=0` turns it
     /// off (A/B; s1 switched it within one run through a `<shot>.convert` trigger since removed).
     /// Owner: correctness/sentinel agent. Removed once a run on main with it on has shown nothing
@@ -732,6 +735,7 @@ impl VulkanBackend {
                 host_path,
                 set_layouts,
                 pipe_layout,
+                lighting: lighting::Lighting::configured(),
                 dbx,
                 dsz,
                 null_blobs: [Blob::new(0); 7],
@@ -857,7 +861,7 @@ impl VulkanBackend {
                 lost: false,
                 submits: 0,
                 qpool: vk::QueryPool::null(),
-                qstats: crate::envc!("VKB_STATS").is_ok(),
+                qstats: crate::envc!("VKB_STATS").is_ok_and(|v| v != "p1"),
                 snap: None,
                 written: Default::default(),
                 texback: Default::default(),
@@ -952,6 +956,7 @@ impl VulkanBackend {
                 mark_tags: vec![],
                 prof_tags: gpuprof::ProfTags::default(),
                 prof_indirect: vec![],
+                prof_activity: None,
                 clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
             };
@@ -1310,6 +1315,7 @@ impl VulkanBackend {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         self.lat_collect(done);
         self.fill_clock_collect(done);
+        if self.lighting.is_some() { self.collect_sky_samples(done); }
         let mut keep = vec![];
         for (s, cbs) in std::mem::take(&mut self.inflight) {
             if s <= done {
@@ -1347,7 +1353,8 @@ impl VulkanBackend {
         if self.retired.iter().any(|r| r.0 <= done) {
             // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
             // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
-            let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
+            let lighting = self.lighting.as_ref();
+            let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done && !r.2.as_ref().is_some_and(|img| lighting.is_some_and(|l| l.pins(img.image, done)))).collect();
             for (_, views, img) in passed {
                 unsafe {
                     for v in views {
@@ -2906,7 +2913,8 @@ impl VulkanBackend {
         // Counted in threads: whole groups of them, and the program told how many of the last
         // one run (victory-gpu draw.rs `dispatch`, `dispatch_groups`).
         let mut direct = direct;
-        if let Some(threads) = self.rec.counted_threads.take() {
+        let counted = self.rec.counted_threads.take();
+        if let Some(threads) = counted {
             let Some(size) = tr.first().and_then(|t| t.threads) else {
                 self.fail("dispatch counted in threads without the program's group size (dropped)", || format!("{id:#x}"));
                 return;
@@ -2928,9 +2936,12 @@ impl VulkanBackend {
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             match (direct, indirect) {
                 (Some((x, y, z)), _) => self.vk.cmd_dispatch(cb, x, y, z),
-                (_, Some((b, o))) => self.vk.cmd_dispatch_indirect(cb, b, o),
+                (_, Some((b, o))) => self.prof_dispatch_indirect(cb, b, o),
                 _ => {}
             }
+        }
+        if self.lighting.is_some() {
+            self.lighting_after_dispatch(cb, id, direct, counted, &tr);
         }
         self.dirty = true;
         self.dispatches += 1;
@@ -4011,6 +4022,7 @@ impl Backend for VulkanBackend {
             self.serial -= 1;
             return;
         }
+        if let Some(lighting) = self.lighting.as_mut() { lighting.submitted(self.serial); }
         self.vk.ledger.submitted(&cbs, self.serial);
         self.inflight.push((self.serial, cbs));
         if let Some((_, temps)) = setup {
@@ -4070,7 +4082,13 @@ impl Drop for VulkanBackend {
         self.aside_join();
         unsafe {
             let idle = self.wait_submitted_idle();
+            if self.lighting.is_some() && let Err(e) = idle && e != vk::Result::ERROR_DEVICE_LOST {
+                self.keep_lighting_after_failed_idle(e);
+                return;
+            }
+            if !self.prof_activity_shutdown(idle) { return; }
             self.vk.shutdown();
+            drop(self.lighting.take());
             if idle.is_ok() && let Some(stage) = self.stage.take() {
                 self.d.free_buf(stage);
             }

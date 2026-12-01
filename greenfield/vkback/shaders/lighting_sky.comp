@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_buffer_reference : require
+
+// First sky prototype: classify no direction until the title's map projection
+// is known. Sample all admitted texels, not the replacement's screen cache.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2DArray sky_map;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Exposure { vec4 factors; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Sky { vec4 value; uint token; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Report { vec4 mean_count; vec4 factors; uint token; };
+layout(push_constant) uniform Params { Exposure exposure; Sky current; Report diagnostic; uint token; } p;
+shared vec4 sums[64];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    ivec2 extent = textureSize(sky_map, 0).xy;
+    vec4 s = vec4(0.0);
+    for (ivec2 q = ivec2(gl_LocalInvocationID.xy); q.y < extent.y; q.y += 8) {
+        for (int x = q.x; x < extent.x; x += 8) {
+            vec3 c = texelFetch(sky_map, ivec3(x, q.y, 0), 0).rgb;
+            if (!any(isnan(c)) && !any(isinf(c))) s += vec4(max(c, vec3(0)), 1.0);
+        }
+    }
+    sums[lane] = s;
+    barrier();
+    for (uint step = 32; step != 0; step >>= 1) {
+        if (lane < step) sums[lane] += sums[lane + step];
+        barrier();
+    }
+    if (lane == 0) {
+        vec4 factors = p.exposure.factors;
+        float factor = factors.x;
+        vec4 result = vec4(0.0, 0.0, 0.0, -1.0);
+        if (sums[0].w > 0.0 && factor > 1e-3 && factor < 1e9) {
+            vec3 incident = sums[0].rgb / sums[0].w / factor;
+            if (all(lessThanEqual(incident, vec3(65408)))) result = vec4(incident, factor);
+        }
+        p.current.value = result;
+        p.current.token = p.token;
+        // Completed timeline only, a separate per-set range from the live input.
+        p.diagnostic.mean_count = vec4(sums[0].rgb / max(sums[0].w, 1.0), sums[0].w);
+        p.diagnostic.factors = factors;
+        p.diagnostic.token = p.token;
+    }
+}

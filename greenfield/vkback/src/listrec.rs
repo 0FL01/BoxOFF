@@ -125,6 +125,7 @@ pub struct ListRec {
     /// which slots this list set.
     root_consts: [[Vec<u32>; ROOT_SLOTS]; 2],
     root_consts_set: [u64; 2],
+    root_const0_written: [u64; 2],
     root_tables: [[u64; ROOT_SLOTS]; 2],
     root_tables_set: [u64; 2],
     root_views: [[u64; ROOT_SLOTS]; 2],
@@ -151,6 +152,7 @@ impl ListRec {
             cbv_heap_start: 0,
             root_consts: std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())),
             root_consts_set: [0; 2],
+            root_const0_written: [0; 2],
             root_tables: [[0; ROOT_SLOTS]; 2],
             root_tables_set: [0; 2],
             root_views: [[0; ROOT_SLOTS]; 2],
@@ -184,6 +186,9 @@ impl ListRec {
             c.resize(end, 0);
         }
         c[offset as usize..end].copy_from_slice(values);
+        if offset == 0 && !values.is_empty() {
+            self.root_const0_written[s] |= 1 << i;
+        }
     }
 
     #[inline]
@@ -191,6 +196,13 @@ impl ListRec {
         let s = stage_idx(stage);
         let set = (slot as usize) < ROOT_SLOTS && self.root_consts_set[s] & (1 << slot) != 0;
         if set { self.root_consts[s][slot as usize].get(dword as usize).copied().unwrap_or(0) } else { 0 }
+    }
+
+    #[inline]
+    pub(crate) fn root_const0_if_written(&self, stage: Stage, slot: u32) -> Option<u32> {
+        let s = stage_idx(stage);
+        ((slot as usize) < ROOT_SLOTS && self.root_const0_written[s] & (1 << slot) != 0)
+            .then(|| self.root_consts[s][slot as usize][0])
     }
 
     #[inline]
@@ -248,6 +260,7 @@ impl ListRec {
         self.cbv_heap_start = 0;
         // Only the bits are cleared: a slot's constants are emptied when it is next set, keeping its memory.
         self.root_consts_set = [0; 2];
+        self.root_const0_written = [0; 2];
         self.root_tables_set = [0; 2];
         self.root_views_set = [0; 2];
         self.targets.clear();
@@ -307,6 +320,9 @@ mod tests {
         // A gap before the offset reads 0; a later write past the end grows the slot.
         r.set_root_constants(Stage::Graphics, 1, 2, &[10, 20]);
         assert_eq!(r.root_const(Stage::Graphics, 1, 0), 0);
+        assert_eq!(r.root_const0_if_written(Stage::Graphics, 1), None);
+        r.set_root_constants(Stage::Graphics, 1, 0, &[0]);
+        assert_eq!(r.root_const0_if_written(Stage::Graphics, 1), Some(0));
         assert_eq!((r.root_const(Stage::Graphics, 1, 2), r.root_const(Stage::Graphics, 1, 3)), (10, 20));
         r.set_root_constants(Stage::Graphics, 1, 62, &[77, 88]);
         assert_eq!((r.root_const(Stage::Graphics, 1, 2), r.root_const(Stage::Graphics, 1, 61)), (10, 0));
@@ -324,6 +340,7 @@ mod tests {
         r.reset(0);
         assert_eq!(r.root_view(Stage::Graphics, 0), None);
         r.set_root_constants(Stage::Graphics, 1, 5, &[99]);
+        assert_eq!(r.root_const0_if_written(Stage::Graphics, 1), None);
         assert_eq!((r.root_const(Stage::Graphics, 1, 2), r.root_const(Stage::Graphics, 1, 5)), (0, 99));
         assert_eq!(r.root_const(Stage::Graphics, 1, 62), 0);
     }

@@ -100,6 +100,9 @@ impl VulkanBackend {
     /// Slot `index`'s descriptor shows `image` now (None: no image).
     pub(crate) fn show_image(&mut self, index: u32, image: Option<vk::Image>) {
         use vk::Handle;
+        if let Some(lighting) = self.lighting.as_mut() {
+            lighting.forget(index);
+        }
         let i = index as usize;
         // Bind log (device-loss study): which serials were in flight when a slot came to show an
         // image made while earlier batches may run, on the clock of the address-binding report

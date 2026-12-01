@@ -10,7 +10,7 @@
 
 use crate::fx::{FxNew, HashMap};
 use std::collections::BTreeMap;
-use crate::{VulkanBackend, MK_CAP};
+use crate::{VulkanBackend, MK_CAP, SCRATCH_SLOTS};
 use ash::vk;
 
 /// The profiled frame's list and pass numbering. A pass is a render pass instance, or a run of
@@ -46,7 +46,167 @@ impl ProfTags {
     }
 }
 
+const ACTIVITY_HASHES: [&str; 2] = [
+    "f22a76fcb967ee59913034a650e8e904",
+    "b48d48f8304e5bd3a984a95e9eef364c",
+];
+
+/// A separate pool for the first indirect dispatch of each exact shader in a requested P1 frame.
+pub(crate) struct DispatchActivity {
+    pool: vk::QueryPool,
+    samples: [Option<DispatchSample>; ACTIVITY_HASHES.len()],
+}
+
+struct DispatchSample {
+    present: u64,
+    list: u32,
+    title_list: u64,
+    op: u32,
+    cb_gen: u64,
+    pipe: u64,
+    offset: u64,
+    scratch_gen: u64,
+}
+
 impl VulkanBackend {
+    fn new_dispatch_activity(&self) -> Result<DispatchActivity, String> {
+        // Dev::new and the full_features umem device used by live both enable queried core features.
+        let features = unsafe { self.d.instance.get_physical_device_features(self.d.phys) };
+        if features.pipeline_statistics_query != vk::TRUE {
+            return Err("pipelineStatisticsQuery unavailable".into());
+        }
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::PIPELINE_STATISTICS)
+            .query_count(ACTIVITY_HASHES.len() as u32)
+            .pipeline_statistics(vk::QueryPipelineStatisticFlags::COMPUTE_SHADER_INVOCATIONS);
+        let pool = unsafe { self.d.dev.create_query_pool(&info, None) }
+            .map_err(|e| format!("query pool creation failed: {e}"))?;
+        Ok(DispatchActivity { pool, samples: Default::default() })
+    }
+
+    fn select_dispatch_activity(&mut self, buffer: vk::Buffer, offset: u64) -> Option<(vk::QueryPool, u32)> {
+        let activity = self.prof_activity.as_mut()?.as_mut().ok()?;
+        // Restrict the witness to normal batch mode and an op with a timestamp mark to join.
+        if !self.marks_on || !self.batch || self.marks.len() >= MK_CAP as usize || self.scratch.as_ref()?.buf != buffer {
+            return None;
+        }
+        let pipe = self.rec.cur_pipeline;
+        let [(stage, shader)] = self.pipelines.get(&pipe)?.shaders.as_slice() else { return None };
+        if stage != "compute" {
+            return None;
+        }
+        let hash = self.cfg.shaders.get(*shader as usize)?.1.as_str();
+        let query = ACTIVITY_HASHES.iter().position(|&selected| hash == selected)?;
+        let slot = &mut activity.samples[query];
+        if slot.is_some() {
+            return None;
+        }
+        let &(op, "op: dispatch", cb_gen) = self.marks.last()? else { return None };
+        let list = self.prof_tags.list;
+        let title_list = *self.prof_tags.lists.get(list.checked_sub(1)? as usize)?;
+        *slot = Some(DispatchSample { present: self.present_no, list, title_list, op, cb_gen, pipe, offset, scratch_gen: self.scratch_next });
+        Some((activity.pool, query as u32))
+    }
+
+    /// Brackets the real indirect dispatch, after pre_op and bindings, on the very same tape.
+    pub(super) fn prof_dispatch_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64) {
+        let selected = self.select_dispatch_activity(buffer, offset);
+        unsafe {
+            if let Some((pool, q)) = selected {
+                self.vk.cmd_reset_query_pool(cb, pool, q, 1);
+                self.vk.cmd_begin_query(cb, pool, q, vk::QueryControlFlags::empty());
+            }
+            self.vk.cmd_dispatch_indirect(cb, buffer, offset);
+            if let Some((pool, q)) = selected {
+                self.vk.cmd_end_query(cb, pool, q);
+                // Publish the clamp's scratch writes for readback after the frame. This does not
+                // sample the arguments consumed by the indirect engine.
+                let bars = [vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer).offset(offset).size(12)];
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&bars));
+            }
+        }
+    }
+
+    /// A failed submission may leave a serial unsignaled. Check it before waiting; never use a
+    /// failed wait or an unsubmitted recording as permission to reset, read or destroy queries.
+    fn gpu_prof_wait(&mut self) -> bool {
+        if self.lost || self.cb.is_some() || !self.ended.is_empty() {
+            return false;
+        }
+        self.flush_held();
+        if self.held_failed() {
+            return false;
+        }
+        self.drain_submits();
+        if self.held_failed() {
+            return false;
+        }
+        self.wait_gpu();
+        !self.lost
+    }
+
+    fn dispatch_activity_report(&self, activity: &DispatchActivity) -> Vec<String> {
+        let mut out = vec![];
+        for (q, (hash, sample)) in ACTIVITY_HASHES.iter().zip(&activity.samples).enumerate() {
+            let Some(s) = sample else {
+                out.push(format!("gpuprof activity {hash}: no matching marked indirect dispatch"));
+                continue;
+            };
+            let mut invocations = [0u64; 1];
+            let result = unsafe { self.d.dev.get_query_pool_results(activity.pool, q as u32, &mut invocations, vk::QueryResultFlags::TYPE_64) };
+            let identity = format!("present {} list {} ({:#x}) op {} cb_gen {} pso {:#x} scratch_kind 2 scratch_offset {:#x} scratch_gen {}",
+                s.present, s.list, s.title_list, s.op, s.cb_gen, s.pipe, s.offset, s.scratch_gen);
+            if let Err(e) = result {
+                out.push(format!("gpuprof activity {hash} {identity} compute_invocations=unavailable({e})"));
+                continue;
+            }
+            let args = match &self.scratch {
+                Some(sc) if self.scratch_next - s.scratch_gen < SCRATCH_SLOTS => {
+                    let ptr = unsafe { sc.ptr.add(s.offset as usize).cast::<u32>() };
+                    let triple: [u32; 3] = std::array::from_fn(|i| unsafe { ptr.add(i).read_volatile() });
+                    format!("{triple:?}")
+                }
+                _ => "unavailable (scratch ring reused or missing)".into(),
+            };
+            out.push(format!("gpuprof activity {hash} {identity} compute_invocations={} scratch_args_postframe={args}", invocations[0]));
+        }
+        out
+    }
+
+    fn finish_dispatch_activity(&mut self) -> Vec<String> {
+        match self.prof_activity.take() {
+            Some(Ok(activity)) => {
+                let out = self.dispatch_activity_report(&activity);
+                unsafe { self.d.dev.destroy_query_pool(activity.pool, None) };
+                out
+            }
+            Some(Err(e)) => vec![format!("gpuprof activity: {e}")],
+            None => vec![],
+        }
+    }
+
+    /// Teardown can still own a request that did not make it to the report present.
+    pub(super) fn prof_activity_shutdown(&mut self, idle: Result<(), vk::Result>) -> bool {
+        if let Some(Ok(activity)) = self.prof_activity.take() {
+            if let Err(e) = idle && e != vk::Result::ERROR_DEVICE_LOST {
+                eprintln!("vkback: gpuprof activity teardown could not prove device idle ({e}); retaining Vulkan resources");
+                self.vk.retain_workers_after_failed_idle();
+                std::mem::forget(self.d.keep.take());
+                std::mem::forget(self.tm.take());
+                return false;
+            }
+            unsafe { self.d.dev.destroy_query_pool(activity.pool, None) };
+        }
+        true
+    }
+
     /// A render pass began: the op mark just made (the draw's) gets a new pass number, described
     /// by its targets (format and size).
     pub(crate) fn prof_render_pass(&mut self, ext: vk::Extent2D) {
@@ -130,8 +290,17 @@ impl VulkanBackend {
     }
 
     /// Starts a profiled frame: clears the marks and their pool (host reset).
-    pub fn gpu_prof_start(&mut self) {
-        self.wait_gpu();
+    pub fn gpu_prof_start(&mut self, one_shot: bool) {
+        self.marks_on = false;
+        if !self.gpu_prof_wait() {
+            return;
+        }
+        if let Some(Ok(old)) = self.prof_activity.take() {
+            unsafe { self.d.dev.destroy_query_pool(old.pool, None) };
+        }
+        if one_shot && crate::envc!("VKB_STATS").is_ok_and(|v| v == "p1") {
+            self.prof_activity = Some(self.new_dispatch_activity());
+        }
         unsafe { self.d.dev.reset_query_pool(self.mk_pool, 0, MK_CAP) };
         self.marks.clear();
         self.mark_tags.clear();
@@ -142,16 +311,20 @@ impl VulkanBackend {
 
     /// Ends the profiled frame: waits for the GPU and reports. Marks stay off afterwards.
     pub fn gpu_prof_report(&mut self) -> Vec<String> {
-        self.wait_gpu();
-        self.marks_on = false;
+        if !std::mem::replace(&mut self.marks_on, false) || !self.gpu_prof_wait() {
+            return vec!["gpuprof: frame unavailable (GPU completion not established)".into()];
+        }
+        let mut out = self.finish_dispatch_activity();
         let n = self.marks.len();
         if n < 2 {
-            return vec!["gpuprof: no marks recorded".into()];
+            out.push("gpuprof: no marks recorded".into());
+            return out;
         }
         let mut r = vec![0u64; n];
         let ok = unsafe { self.d.dev.get_query_pool_results(self.mk_pool, 0, &mut r, vk::QueryResultFlags::TYPE_64) };
         if ok.is_err() {
-            return vec![format!("gpuprof: query results not ready ({n} marks)")];
+            out.push(format!("gpuprof: query results not ready ({n} marks)"));
+            return out;
         }
         let period = unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period as f64;
         let mut by_class: HashMap<&'static str, (f64, u64)> = HashMap::default();
@@ -186,7 +359,7 @@ impl VulkanBackend {
             }
         }
         let total: f64 = by_class.values().map(|v| v.0).sum();
-        let mut out = vec![format!("gpuprof: {n} marks, {:.2} ms serialised GPU time in marked spans", total / 1e3)];
+        out.push(format!("gpuprof: {n} marks, {:.2} ms serialised GPU time in marked spans", total / 1e3));
         let mut cl: Vec<_> = by_class.into_iter().collect();
         cl.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for (k, (us, c)) in cl {

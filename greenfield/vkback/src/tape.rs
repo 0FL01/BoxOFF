@@ -99,6 +99,7 @@ pub enum Op {
     Push { layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, offset: u32, at: u32, len: u32 },
     UpdateBuffer { buf: vk::Buffer, offset: u64, at: u32, len: u32 },
     BindPipeline(vk::PipelineBindPoint, vk::Pipeline),
+    BindComputeSet(vk::PipelineLayout, vk::DescriptorSet),
     /// vkback's two descriptor buffers, their offsets for sets 0 and 1 and the embedded samplers of set 2 (`bind_descriptors`).
     BindDescriptors(vk::PipelineBindPoint, vk::PipelineLayout, [vk::DeviceAddress; 2]),
     BindVertexBuffer { first: u32, buf: vk::Buffer, offset: u64, size: Option<u64>, stride: Option<u64> },
@@ -344,6 +345,12 @@ impl Tape {
             unsafe { self.f.dev.destroy_command_pool(st.pool, None) };
         }
     }
+
+    /// Dropping the senders also makes workers destroy their pools. Retain them when teardown
+    /// could not prove device idle and any of those pools could still be pending.
+    pub(crate) fn retain_workers_after_failed_idle(&self) {
+        std::mem::forget(std::mem::take(&mut *self.workers.borrow_mut()));
+    }
 }
 
 /// One Execute's tapes on their way into Vulkan.
@@ -517,6 +524,7 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::Push { layout, stages, offset, at, len } => d.cmd_push_constants(cb, *layout, *stages, *offset, &bytes[*at as usize..(*at + *len) as usize]),
             Op::UpdateBuffer { buf, offset, at, len } => d.cmd_update_buffer(cb, *buf, *offset, &bytes[*at as usize..(*at + *len) as usize]),
             Op::BindPipeline(bp, p) => d.cmd_bind_pipeline(cb, *bp, *p),
+            Op::BindComputeSet(layout, set) => d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, *layout, 0, &[*set], &[]),
             Op::BindDescriptors(bp, layout, a) => {
                 crate::desccheck::check_bind(*a);
                 let infos = [
@@ -640,6 +648,9 @@ impl Tape {
     }
     pub unsafe fn cmd_bind_pipeline(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, p: vk::Pipeline) {
         direct_or_tape!(self, cb, self.f.dev.cmd_bind_pipeline(cb, bp, p), Op::BindPipeline(bp, p))
+    }
+    pub(crate) unsafe fn bind_compute_set(&self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: vk::DescriptorSet) {
+        direct_or_tape!(self, cb, self.f.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]), Op::BindComputeSet(layout, set))
     }
     /// `VulkanBackend::bind_descriptors`'s three calls: the resource and sampler descriptor buffers
     /// at `a`, sets 0 and 1 at their starts, set 2's embedded samplers.

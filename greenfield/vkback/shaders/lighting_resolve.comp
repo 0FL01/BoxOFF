@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_buffer_reference : require
+
+// Diffuse-output witness based on the Foxhound 297f58a constant/crease
+// control (from Belobug). Not a change to exposure or a full GI estimator.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D scene_depth;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D packed_light;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sky { vec4 value; uint token; };
+layout(push_constant) uniform Params {
+    Sky sky;
+    uvec2 extent;
+    float level;
+    uint sky_token;
+} p;
+
+float depth_at(ivec2 pixel) {
+    ivec2 q = clamp(pixel, ivec2(0), ivec2(p.extent) - 1);
+    return texelFetch(scene_depth, q, 0).r;
+}
+
+uint rgb9e5(vec3 rgb) {
+    rgb = clamp(rgb, vec3(0), vec3(65408));
+    float m = max(max(rgb.r, rgb.g), rgb.b);
+    if (m == 0.0) return 0u;
+    int e = int(clamp(floor(log2(m)) + 16.0, 0.0, 31.0));
+    float scale = exp2(float(24 - e));
+    if (floor(m * scale + 0.5) > 511.0 && e < 31) {
+        ++e;
+        scale *= 0.5;
+    }
+    uvec3 q = min(uvec3(511), uvec3(floor(rgb * scale + 0.5)));
+    return (uint(e) << 27u) | (q.b << 18u) | (q.g << 9u) | q.r;
+}
+
+void main() {
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(xy, p.extent))) return;
+    ivec2 q = ivec2(xy);
+    float d = depth_at(q);
+    // Reverse-Z background is not a diffuse-lit surface. Keep title output.
+    if (!(d > 0.0 && d <= 1.0)) return;
+    const ivec2 taps[4] = ivec2[4](ivec2(-3, 0), ivec2(3, 0), ivec2(0, -3), ivec2(0, 3));
+    float occ = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float n = depth_at(q + taps[i]);
+        if (n > d && n <= 1.0) {
+            // Ignore jumps too large to represent a nearby surface.
+            float rel = (n - d) / d;
+            occ += smoothstep(0.005, 0.06, rel) * (1.0 - smoothstep(0.20, 0.40, rel));
+        }
+    }
+    float shade = 1.0 - occ * 0.14;
+    vec3 incident = vec3(1.0, 0.94, 0.86);
+    if (p.sky_token != 0u) {
+        if (p.sky.token != p.sky_token) return;
+        vec4 sky = p.sky.value;
+        // An invalid update explicitly invalidates the previous sample, not the title light.
+        if (!(sky.a > 0.0)) return;
+        incident = sky.rgb;
+    }
+    uint light = rgb9e5(incident * (p.level * shade));
+    imageStore(packed_light, q, uvec4(light, 0, 0, 0));
+}

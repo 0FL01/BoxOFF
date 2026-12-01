@@ -32,8 +32,16 @@ impl VulkanBackend {
             if self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, None, true) {
                 self.exact_texel(index, srv, format);
             }
-        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && at % self.view_align() != 0 {
-            self.exact_texel(index, srv, format);
+        } else {
+            let located = self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false);
+            if !located && typed && at % self.view_align() != 0 {
+                self.exact_texel(index, srv, format);
+            }
+            if located && srv && !raw && format == 0 && stride == 16 && len >= 16
+                && let Some(lighting) = &mut self.lighting
+            {
+                lighting.exposure_view(index, slot_addr, at);
+            }
         }
     }
 
