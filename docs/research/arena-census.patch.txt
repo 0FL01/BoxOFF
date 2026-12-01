@@ -1,0 +1,147 @@
+diff --git a/greenfield/vkback/src/arena.rs b/greenfield/vkback/src/arena.rs
+index f2b7c91..be4ceb9 100644
+--- a/greenfield/vkback/src/arena.rs
++++ b/greenfield/vkback/src/arena.rs
+@@ -71,6 +71,22 @@ pub struct Arena {
+     pending: Vec<u32>,
+ }
+ 
++/// Adopted arena capacity by memory type, not additional bytes beside driver heap usage.
++/// Pending requests may be queued, allocating, or already completed (including failure);
++/// successful maker allocations not yet adopted are not observable from this snapshot.
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct Census {
++    pub adopted_blocks: usize,
++    pub capacity_bytes: u64,
++    pub free_bytes: u64,
++    /// Occupancy only: includes fresh/not-yet-ready blocks; not a reclaimability decision.
++    pub whole_empty_bytes: u64,
++    pub partial_slack_bytes: u64,
++    /// Largest raw interval, not a guarantee that an aligned request fits.
++    pub largest_free_bytes: u64,
++    pub pending_requests: usize,
++}
++
+ /// Blocks made ahead on thread `vkback-arena` (boat30-2, 2026-11-29): a 256 MiB vkAllocateMemory took
+ /// the renderer ~57 ms in GTT (the kernel clears the pages on the CPU; b2-b1: 514 ms in 9 slow frames of
+ /// the boat cutscenes' stream-in, "img:    of which a new arena block in GTT"), and the spare block was
+@@ -138,6 +154,31 @@ impl Arena {
+         let empty = self.blocks.iter().filter(|b| b.free.get(&0) == Some(&block())).count();
+         (empty, self.blocks.iter().flat_map(|b| b.free.values().copied()).max().unwrap_or(0))
+     }
++
++    /// Observation only: all adopted blocks, including fresh/not-yet-ready ones, plus pending
++    /// request counts. Does not receive from the maker or decide readiness/reclaimability.
++    pub fn census(&self) -> BTreeMap<u32, Census> {
++        let mut by: BTreeMap<u32, Census> = BTreeMap::new();
++        let size = block();
++        for b in &self.blocks {
++            let c = by.entry(b.ty).or_default();
++            let free = b.free.values().sum::<u64>();
++            let empty = b.free.len() == 1 && b.free.get(&0) == Some(&size);
++            c.adopted_blocks += 1;
++            c.capacity_bytes += size;
++            c.free_bytes += free;
++            c.largest_free_bytes = c.largest_free_bytes.max(b.largest());
++            if empty {
++                c.whole_empty_bytes += size;
++            } else {
++                c.partial_slack_bytes += free;
++            }
++        }
++        for &ty in &self.pending {
++            by.entry(ty).or_default().pending_requests += 1;
++        }
++        by
++    }
+ }
+ 
+ /// Where an image's memory came from: (block, offset, length).
+@@ -531,6 +572,60 @@ impl crate::VulkanBackend {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn census_separates_types_adopted_capacity_and_pending_requests() {
++        let mut a = Arena::default();
++        let size = block();
++        // Dummy handles: push_block/take_counted/free/census are CPU-only bookkeeping.
++        a.push_block(vk::DeviceMemory::null(), 3, 4);
++        a.push_block(vk::DeviceMemory::null(), 3, 9);
++        a.push_block(vk::DeviceMemory::null(), 5, 4);
++        let b = &mut a.blocks[0];
++        let off = take_counted(&mut b.free, &mut Some(&mut b.sizes), 17, 1).unwrap();
++        let b = &mut a.blocks[2];
++        take_counted(&mut b.free, &mut Some(&mut b.sizes), size, 1).unwrap();
++        // Include a request-only type. Requests must never turn into adopted capacity.
++        a.pending = vec![3, 7];
++        let before = a.census();
++        assert_eq!(before.keys().copied().collect::<Vec<_>>(), vec![3, 5, 7]);
++        assert_eq!(before[&3], Census {
++            adopted_blocks: 2, capacity_bytes: size * 2, free_bytes: size * 2 - 17,
++            whole_empty_bytes: size, partial_slack_bytes: size - 17, largest_free_bytes: size,
++            pending_requests: 1,
++        });
++        assert_eq!(before[&5], Census { adopted_blocks: 1, capacity_bytes: size, ..Default::default() });
++        assert_eq!(before[&7], Census { pending_requests: 1, ..Default::default() });
++        assert_eq!(before.values().map(|c| c.adopted_blocks).sum::<usize>(), a.usage().0);
++        assert_eq!(before.values().map(|c| c.free_bytes).sum::<u64>(), a.usage().1);
++        assert_eq!(a.census(), before); // No adoption, drain, or state change.
++        a.free((0, off, 17));
++        let after = a.census();
++        assert_eq!(after[&3], Census {
++            adopted_blocks: 2, capacity_bytes: size * 2, free_bytes: size * 2,
++            whole_empty_bytes: size * 2, largest_free_bytes: size, pending_requests: 1,
++            ..Default::default()
++        });
++        assert_eq!(a.pending, vec![3, 7]);
++    }
++
++    #[test]
++    fn census_keeps_fragmented_free_ranges_as_partial_slack() {
++        let mut a = Arena::default();
++        let size = block();
++        a.push_block(vk::DeviceMemory::null(), 2, 0);
++        let b = &mut a.blocks[0];
++        take_counted(&mut b.free, &mut Some(&mut b.sizes), 17, 1).unwrap();
++        let off = take_counted(&mut b.free, &mut Some(&mut b.sizes), 23, 64).unwrap();
++        assert_eq!(off, 64);
++        let c = a.census();
++        assert_eq!(c[&2], Census {
++            adopted_blocks: 1, capacity_bytes: size, free_bytes: size - 40,
++            partial_slack_bytes: size - 40, largest_free_bytes: size - 87,
++            ..Default::default()
++        });
++        assert!(Arena::default().census().is_empty());
++    }
++
+     #[test]
+     fn first_fit_with_alignment_and_joining() {
+         let mut f = BTreeMap::new();
+diff --git a/greenfield/vkback/src/residency.rs b/greenfield/vkback/src/residency.rs
+index 1d9fb21..449588c 100644
+--- a/greenfield/vkback/src/residency.rs
++++ b/greenfield/vkback/src/residency.rs
+@@ -199,6 +199,13 @@ impl VulkanBackend {
+         let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
+         let (blocks, free) = self.arena.usage();
+         let (empty, largest) = self.arena.empty_and_largest();
++        let arena_types: Vec<String> = self.arena.census().iter().map(|(&ty, c)| {
++            let t = self.d.mem.memory_types[ty as usize];
++            format!("type={ty} heap={} flags={:#x} ({:?}) adopted_blocks={} capacity_bytes={} free_bytes={} whole_empty_bytes={} partial_slack_bytes={} largest_free_bytes={} pending_requests={}", t.heap_index, t.property_flags.as_raw(), t.property_flags, c.adopted_blocks, c.capacity_bytes, c.free_bytes, c.whole_empty_bytes, c.partial_slack_bytes, c.largest_free_bytes, c.pending_requests)
++        }).collect();
++        // This partitions adopted arena allocations already covered by heap usage, not extra usage.
++        // pending counts requests only: successful allocations still owned by the maker are unknown.
++        let arena_census = format!("; arena by type (bytes, adopted only; whole_empty includes fresh/not-yet-ready, not reclaimable bytes; pending_requests not allocation bytes; maker successful-unadopted bytes unknown; not additive to heap usage): [{}]", arena_types.join("; "));
+         let heaps = self.tm.as_ref().map(|t| {
+             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
+             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
+@@ -222,7 +229,7 @@ impl VulkanBackend {
+             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
+             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
+         };
+-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
++        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){arena_census}{heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+     }
+ 
+     /// Gives the command pool's free list back once a second (`retire`).

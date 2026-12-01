@@ -1,117 +1,25 @@
-# Architecture
+# Boxon architecture
 
-Boxon now adopts the VKtory native Vulkan architecture below. See [active cutover](goals/2026-11-30-native-vulkan.md) and [RAM/VRAM residency](memory-residency.md). Remaining inherited D3D12-era code is reference/deletion material, not a second renderer target.
+Linux/RADV native Vulkan on Navi22. The title still speaks D3D12.X; no host D3D12 backend is used. See [checkpoint](checkpoint.md) for what has actually been qualified and [native-run](native-run.md) for configuration.
 
-
-```
- maintainer's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
-                                         (victory-formats, victory-shader)
-                                                    │
-                                                    ▼
-                                         cache_dir: converted data
-                                                    │
- game executable ─► victory-loader ────► title code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         victory-hle ── host Windows (shared APIs, Wine)
-                                            │ D3D12.X            │ XMem*, memory types
-                                            ▼                    ▼
-                                         victory-gpu          umem (title memory = GPU memory,
-                                         (records the title's  dma-buf BOs at the title's CPU
-                                          D3D12.X calls)       address, sparse window on the GPU)
-                                            │ unix calls (Wine unix lib)
-                                            ▼
-                                         vkback-unix / vkback ─► Vulkan (RADV)
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         victory-shader (Xbox ISA → DXIL) → dxil-spirv → SPIR-V
-                                            ◄─► shader store (SQLite, shader-store/db)
+```text
+title code (native x86-64) under Wine/Proton
+  PE loader and imports → victory-hle (memory, files, storage, input, audio)
+  guest GPU commands → victory-gpu recording → Wine unixlib → vkback
+  Xbox shader container → victory-shader → DXIL → dxil-spirv → SPIR-V → RADV
+  title VA mappings ↔ umem BOs / DMA-BUF CPU mappings / Vulkan sparse GPU windows
 ```
 
-Since 2026-11-26 the renderer is the greenfield path: victory-gpu no longer
-drives host D3D12; it hands the title's command stream to vkback (greenfield/,
-own Cargo workspace, not in the root workspace), which renders with Vulkan
-directly. The old host-D3D12 path is gone (f24af8d79). Codebase rules for this
-path: VIctory-learnings docs/AGENTS.md; memory model:
-greenfield/README.md.
+| Area | Source and boundary |
+|---|---|
+| Bootstrap | `apps/victory`, `crates/victory-{loader,pe,core}`: map the executable, bind HLE/allowed host exports, install title hooks and configure the private data root. |
+| Console APIs | `crates/victory-hle/src/modules`: console imports, virtual drives and consumers of title memory. A synchronous read invalidates after writing; pending I/O has a separate unresolved ownership problem. |
+| Guest GPU stream | `crates/victory-gpu`: D3D12.X objects, recorded lists and PE dispatch. `greenfield/wine/vkback-unix` owns the native receiver and fence-watcher handoff. |
+| Shared backing | `greenfield/umem`: CPU mappings and capture/replay sparse GPU addresses, chunk classification and admission, bind order, separate bind and reader retirement. Stable addresses do not imply immutable backing or physical locality. |
+| Renderer | `greenfield/vkback`: Live receives lists/slot updates; `ListRec` records roots and passes; `tape.rs` carries commands to submission. Descriptor jobs prepare views; startup can retire staging after the direct BAR handoff. Images can have separate backing, authority and lifetime from the address they represent. |
+| Shader path | `crates/victory-shader`: guest ISA, lane semantics, resource/root provenance and lowering. `vkback` uses pinned `dxil-spirv` via `dxil-probe`; store warm-up is optional, not part of game loading semantics. |
+| Presentation and observation | vkback uses Vulkan WSI with Wine/X11 (XWayland works). `greenfield/frame`, `greenfield/vicrec` and `greenfield/tools` decode project-owned traces. Presentation attempts, confirmed shown frames and GPU spans are different metrics. |
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+Root Cargo builds the PE and platform crates; `greenfield/Cargo.toml` builds native components and tests; `greenfield/wine/Cargo.toml` builds the Unix bridge. Use `tools/build.sh` to produce a matching artifact bundle. The separate [legacy backend](https://github.com/0FL01/Boxon/tree/legacy-d3d12) and [upstream](https://github.com/vktory6/VKtory) are reference material.
 
-## Crates
-
-| Crate | Role |
-|-------|------|
-| `victory-core` | config, asset-policy guard, logging |
-| `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind and start the title image |
-| `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects and command lists, recorded and passed to vkback |
-| `greenfield/vkback`, `vkback-unix` | the renderer: Vulkan (RADV) from the recorded command stream |
-| `greenfield/umem` | title memory as GPU memory (dma-buf BOs, sparse window) |
-| `victory-shader` | Xbox shader containers → DXIL (then dxil-spirv → SPIR-V in vkback) |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
-| `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
-| `apps/victory` | command-line front end |
-| `xtask` | asset-policy check, git hooks |
-| `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
-
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
-
-## Import resolution
-
-For every `dll!function` the title imports, in order:
-
-1. our implementation in `victory-hle::modules` (always wins);
-2. the host's own function, if `HostPolicy` allows that DLL;
-3. an export of a DLL the title ships beside its executable, mapped like
-   the executable (only DLLs neither of the above serves);
-4. a generated stub that names the import when called (`--unimplemented
-   trap` breaks into the debugger and aborts; `zero` logs once and returns 0).
-
-`LoadLibrary*` of a console-only DLL we implement (e.g. `xgameruntime.dll`)
-returns a pseudo handle; `GetProcAddress` on it finds our functions.
-`LoadLibrary*` of a title DLL returns its mapped image, mapping it first if
-nothing imports it. By name, as by import, a title gets only host DLLs
-`HostPolicy` passes through, and `GetProcAddress` on one returns our
-override where import binding would.
-`QueryApiImpl` hands out our runtime objects by provider and interface id
-(`victory-hle::modules::xgameruntime` lists the areas); online areas answer
-as an offline console. Game saves are files under `VICTORY_DATA_DIR`.
-
-Title storage is a drive on the console, and titles build paths on that.
-`victory-hle::modules::files` binds every path-taking title import
-(kernel32 and the C/C++ runtime) and rewrites paths on a virtual drive to
-the host folder behind it; persistent local storage is one such drive over
-a folder under `VICTORY_DATA_DIR`. Other paths reach the host unchanged.
-
-An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
-another slot, so the loader redirects those loads (`victory-loader::tls`).
-`victory run --execute` installs a crash reporter that names faults as
-`module+rva` and unwinds the faulting thread's stack
-(`victory-loader::crash`).
-
-`victory census` shows this classification without running anything (it
-does not map title DLLs; `victory run` without `--execute` does).
-
-## Shaders
-
-`victory_shader::ir::build` turns a native program into SSA, one
-instruction per machine instruction. `victory_shader::structure` then
-removes EXEC: lane masks become per-lane booleans, wave-wide mask tests
-become per-lane branches, and vector instructions keep a guard only where
-a lane can reach them with its EXEC bit clear. `victory_shader::resource`
-traces each descriptor and scalar memory address to the root parameter it
-comes from (table, heap, root descriptor or constant). A descriptor a
-waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a mask's
-`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
-the lanes take, from structurisation), and accessed with a non-uniform heap
-index in one pass. `victory translate`
-runs every shader it finds (containers, SGD5 files) through these and
-lists what they cannot handle yet.
+The outstanding boundaries are [memory coherence and placement](memory-residency.md), [lighting outputs](goals/2026-12-31-native-lighting-rt-free.md) and [descriptor scaling](ROADMAP.md#cpu-and-descriptors). The [exposure regression](learnings/exposure-pair.md) is in a raster producer, not an instruction to tune global exposure.

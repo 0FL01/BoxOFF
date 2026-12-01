@@ -1,0 +1,7 @@
+ceebc4b53846aed1f9ce9946d604affd505c54811e15caa4df590e5b4f0c0113  VERSION
+bafc61b7b0ffa14bf623a84630330260f8042b07ea4090dabaf6c0f461daa40a  src/amd/common/ac_spm.c
+6b60ccc0d1913029c5fcb48b6bc85f8b6c9f3ab1c4fcfb9df0765c539ed95b6e  src/amd/common/ac_spm.h
+1ede7895ea3e28f17f8f0116818f2f65ab811921ffcfd58e107740c64d9dbaac  src/amd/common/ac_rgp.c
+d6a6f71b21db007972c81f13a8491b88c38c56e6eeb4f49c63138355223d5085  src/amd/common/ac_rgp.h
+65500d90fc155cffac78b0f86655bde0f802d384c3ef71c99badfb30681e61df  src/amd/vulkan/tools/radv_spm.c
+af83d308f791633ad3276be4f12b053e3fc64e5ae26d8c32b1a81fc7b40c46ab  src/amd/vulkan/tools/radv_spm.h

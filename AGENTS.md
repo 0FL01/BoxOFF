@@ -1,11 +1,11 @@
-# AGENTS.md
+# Boxon
 
-- [Active native Vulkan goal](docs/goals/2026-11-30-native-vulkan.md) — current checkpoint and direction.
-- [RAM/VRAM residency and coherence](docs/memory-residency.md) — fundamental open architecture problem.
-- [Architecture](docs/architecture.md), [donor roadmap](docs/ROADMAP.md), [learnings](docs/learnings/README.md) — source map and measured donor evidence.
-- [Legacy D3D12 closeout](docs/goals/2026-11-30-gpu-memory-architecture.md) and [Linux/RDNA2 history](docs/goals/2026-11-29-linux-rdna2-bringup.md) — historical, not a second backend.
-- [Asset policy](docs/asset-policy.md).
+Native Vulkan only. Target: Linux/RADV, RX 6700 XT / Navi22, Ryzen 5700X, 32 GiB RAM. D3D12.X is the guest API; do not revive the old host D3D12 backend.
 
-Target RX 6700 XT / Navi22 / 12 GB, Ryzen 5700X, 32 GiB RAM, Linux/RADV. Native Vulkan only; retire obsolete D3D12 paths instead of developing compatibility between the two. Wine, RADV, AMDGPU/kernel and shader compiler changes are available design surfaces.
+- [Checkpoint](docs/checkpoint.md) — qualified binary, comparable measurements and current pause. **No new R&D until the maintainer selects a direction.**
+- [Native build/run](docs/native-run.md) · [architecture](docs/architecture.md) · [open directions](docs/ROADMAP.md).
+- [Engineering rules](docs/AGENTS.md) · [asset policy](docs/asset-policy.md) · [Phoenix vs donor evidence](docs/learnings/README.md).
 
-The plan is GPS, not rails; the goal document is clay. Use independent `@general` agents throughout R&D. Profile → prototype → implement → build → run → measure → review → commit/push → reprofile. Fix root causes. Keep evidence and useful failures; clean temporary research outputs. Distinguish component results, donor measurements and real rendered FPS. Use the current launch/config procedure.
+Keep title data, privately derived artifacts and configs outside Git; treat the dump as read-only. Preserve unrelated worktree changes. Use the existing locks and private audio route, leave kernel limits unchanged, build/translate with `-j6` at low priority, and capture only the game window. During quiet measurements, no builds, captures, traces or verbose logging.
+
+Use the tape for new renderer `vkCmd*` calls. Keep placement, content visibility and both sparse retirement dependencies distinct. Verify actual submitted work and rendered output; donor/fixture results and timed GPU marks are not gameplay FPS. At most two active `@general` sessions when R&D resumes.

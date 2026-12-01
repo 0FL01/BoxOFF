@@ -1,0 +1,533 @@
+diff --git a/src/amd/common/ac_spm.c b/src/amd/common/ac_spm.c
+index 2154551..0bb7233 100644
+--- a/src/amd/common/ac_spm.c
++++ b/src/amd/common/ac_spm.c
+@@ -9,6 +9,8 @@
+ #include "ac_spm.h"
+ #include "ac_spm_config.h"
+ 
++#include <string.h>
++
+ #include "util/bitscan.h"
+ #include "util/compiler.h"
+ #include "util/u_memory.h"
+@@ -916,6 +918,107 @@ bool ac_spm_get_trace(const struct ac_spm *spm, struct ac_spm_trace *trace)
+    return ac_spm_get_num_samples(spm, &trace->num_samples);
+ }
+ 
++uint32_t
++ac_spm_private_route_ring_size(const struct radeon_info *info, const struct ac_spm *spm)
++{
++   const struct ac_spm_user_config *config = spm->user_config;
++   const uint32_t instances = info->num_tcc_blocks;
++   const uint32_t stride = ac_spm_get_sample_size(spm);
++   const uint32_t header_bytes = sizeof(struct ac_spm_muxsel_line);
++   const char *names[] = {"io_32B_units", "local_32B_units"};
++   const unsigned events[] = {0x39, 0x37};
++
++   if (info->family != CHIP_NAVI22 || info->gfx_level != GFX10_3 || !info->has_dedicated_vram ||
++       spm->ptr_granularity != 1 || spm->sample_interval != 4096 ||
++       !instances || instances > 32 || !config || config->num_groups != 1 ||
++       strcmp(config->groups[0].name, "Routes") || config->num_counters != ARRAY_SIZE(events) ||
++       config->num_create_infos != ARRAY_SIZE(events) * instances ||
++       spm->num_counters != config->num_create_infos || stride < 2 * header_bytes ||
++       stride != header_bytes * spm->num_muxsel_lines[AC_SPM_SEGMENT_TYPE_GLOBAL])
++      return 0;
++
++   for (unsigned route = 0; route < ARRAY_SIZE(events); route++) {
++      const struct ac_spm_user_counter *user = &config->counters[route];
++      if (strcmp(user->name, names[route]) || user->op != AC_SPM_RAW_COUNTER_OP_SUM ||
++          user->first_create_info != route * instances || user->num_create_infos != instances)
++         return 0;
++
++      for (uint32_t instance = 0; instance < instances; instance++) {
++         const struct ac_spm_counter_info *counter = &spm->counters[user->first_create_info + instance];
++         if (counter->id != AC_SPM_RAW_COUNTER_ID_USER_BASE + route ||
++             counter->gpu_block != GCEA || counter->event_id != events[route] ||
++             counter->instance != instance || counter->segment_type != AC_SPM_SEGMENT_TYPE_GLOBAL ||
++             counter->offset < AC_SPM_GLOBAL_TIMESTAMP_COUNTERS ||
++             counter->offset >= stride / sizeof(uint16_t))
++            return 0;
++      }
++   }
++
++   const uint32_t capacity = (AC_SPM_PRIVATE_ROUTE_BO_SIZE - header_bytes) / stride;
++   return capacity > 2 ? header_bytes + capacity * stride : 0;
++}
++
++enum ac_spm_private_route_result
++ac_spm_get_private_route_trace(const struct radeon_info *info, const struct ac_spm *spm,
++                              uint32_t mapped_bytes, uint64_t begin_tick, uint64_t end_tick,
++                              uint64_t max_gap_ticks, struct ac_spm_trace *trace)
++{
++   const uint32_t ring_bytes = ac_spm_private_route_ring_size(info, spm);
++   const uint32_t header_bytes = sizeof(struct ac_spm_muxsel_line);
++   const uint32_t stride = ac_spm_get_sample_size(spm);
++   *trace = (struct ac_spm_trace){0};
++
++   if (!ring_bytes || spm->buffer_size != ring_bytes || mapped_bytes < ring_bytes || !spm->ptr)
++      return AC_SPM_PRIVATE_ROUTE_BAD_LAYOUT;
++
++   const uint8_t *ring = spm->ptr;
++   uint64_t last_slot_tick;
++   memcpy(&last_slot_tick, ring + ring_bytes - stride, sizeof(last_slot_tick));
++   if (last_slot_tick)
++      return AC_SPM_PRIVATE_ROUTE_FULL;
++
++   uint32_t bytes_written;
++   memcpy(&bytes_written, ring, sizeof(bytes_written));
++   if (bytes_written >= ring_bytes - header_bytes || bytes_written % stride)
++      return AC_SPM_PRIVATE_ROUTE_BAD_LENGTH;
++   if (bytes_written / stride < 2 || !max_gap_ticks || begin_tick >= end_tick)
++      return AC_SPM_PRIVATE_ROUTE_INCOMPLETE;
++
++   uint64_t first_tick = 0;
++   uint64_t previous_tick = begin_tick;
++   for (uint32_t offset = 0; offset < bytes_written; offset += stride) {
++      const uint8_t *sample = ring + header_bytes + offset;
++      uint64_t tick;
++      memcpy(&tick, sample, sizeof(tick));
++      if (tick <= previous_tick || tick > end_tick)
++         return AC_SPM_PRIVATE_ROUTE_BAD_TIMESTAMP;
++      if (tick - previous_tick > max_gap_ticks)
++         return AC_SPM_PRIVATE_ROUTE_INCOMPLETE;
++
++      for (unsigned i = 0; i < spm->num_counters; i++) {
++         uint16_t value;
++         memcpy(&value, sample + spm->counters[i].offset * sizeof(value), sizeof(value));
++         if (value == UINT16_MAX)
++            return AC_SPM_PRIVATE_ROUTE_CLAMPED;
++      }
++
++      if (!offset)
++         first_tick = tick;
++      previous_tick = tick;
++   }
++
++   const uint64_t tail_gap = end_tick - previous_tick;
++   const uint64_t edge_gaps = (first_tick - begin_tick) + tail_gap;
++   if (tail_gap > max_gap_ticks || edge_gaps > (end_tick - begin_tick) / 10)
++      return AC_SPM_PRIVATE_ROUTE_INCOMPLETE;
++
++   if (!ac_spm_get_trace(spm, trace) || trace->num_samples != bytes_written / stride) {
++      *trace = (struct ac_spm_trace){0};
++      return AC_SPM_PRIVATE_ROUTE_BAD_LENGTH;
++   }
++   return AC_SPM_PRIVATE_ROUTE_OK;
++}
++
+ /* SPM components. */
+ /* Instruction cache components. */
+ static struct ac_spm_derived_component_descr gfx10_inst_cache_request_count_comp = {
+@@ -1531,12 +1634,16 @@ ac_spm_build_user_derived_trace(const struct ac_spm_trace *spm_trace)
+     * buffer).
+     */
+    const uint32_t ns = spm_trace->num_samples;
++   t->num_counters = cfg->num_counters;
+    for (uint32_t c = 0; c < cfg->num_counters; c++) {
+       const struct ac_spm_user_counter *uc = &cfg->counters[c];
+       struct ac_spm_derived_counter *dc = &t->counters[c];
+ 
+       dc->descr = &uc->derived_descr;
+       util_dynarray_init(&dc->values, NULL);
++      double *values = ns ? util_dynarray_resize(&dc->values, double, ns) : NULL;
++      if (ns && !values)
++         goto fail;
+ 
+       for (uint32_t s = 0; s < ns; s++) {
+          uint64_t acc = 0;
+@@ -1556,16 +1663,14 @@ ac_spm_build_user_derived_trace(const struct ac_spm_trace *spm_trace)
+          if (uc->op == AC_SPM_RAW_COUNTER_OP_AVG &&
+              uc->num_create_infos > 1)
+             out /= (double)uc->num_create_infos;
+-         util_dynarray_append(&dc->values, out);
++         values[s] = out;
+       }
+    }
+-   t->num_counters = cfg->num_counters;
+ 
+    return t;
+ 
+ fail:
+-   free(t->timestamps);
+-   free(t);
++   ac_spm_destroy_derived_trace(t);
+    return NULL;
+ }
+ 
+@@ -1912,6 +2017,7 @@ ac_spm_destroy_derived_trace(struct ac_spm_derived_trace *spm_derived_trace)
+       util_dynarray_fini(&counter->values);
+    }
+ 
++   free(spm_derived_trace->timestamps);
+    free(spm_derived_trace);
+ }
+ 
+@@ -2113,6 +2219,19 @@ ac_emit_spm_setup(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
+    ac_emit_spm_counters(cs, gfx_level, ip_type, spm);
+ }
+ 
++void
++ac_emit_spm_private_route_setup(struct ac_cmdbuf *cs, const struct ac_spm *spm, uint64_t va)
++{
++   const uint32_t stride = ac_spm_get_sample_size(spm);
++   const uint32_t zero[2] = {0};
++
++   assert(stride && spm->buffer_size > stride);
++   ac_emit_cp_write_data(cs, V_371_MICRO_ENGINE, V_371_MEM_GRBM, va, 1, zero, false);
++   ac_emit_cp_write_data(cs, V_371_MICRO_ENGINE, V_371_MEM_GRBM,
++                         va + spm->buffer_size - stride, 2, zero, false);
++   ac_emit_spm_setup(cs, GFX10_3, AMD_IP_GFX, spm, va);
++}
++
+ void
+ ac_emit_spm_start(struct ac_cmdbuf *cs, enum amd_ip_type ip_type,
+                   const struct radeon_info *info)
+diff --git a/src/amd/common/ac_spm.h b/src/amd/common/ac_spm.h
+index 0cd0526..e659642 100644
+--- a/src/amd/common/ac_spm.h
++++ b/src/amd/common/ac_spm.h
+@@ -412,6 +412,27 @@ void ac_destroy_spm(struct ac_spm *spm);
+ 
+ bool ac_spm_get_trace(const struct ac_spm *spm, struct ac_spm_trace *trace);
+ 
++#define AC_SPM_PRIVATE_ROUTE_BO_SIZE (8u * 1024 * 1024)
++
++enum ac_spm_private_route_result {
++   AC_SPM_PRIVATE_ROUTE_OK,
++   AC_SPM_PRIVATE_ROUTE_BAD_LAYOUT,
++   AC_SPM_PRIVATE_ROUTE_FULL,
++   AC_SPM_PRIVATE_ROUTE_BAD_LENGTH,
++   AC_SPM_PRIVATE_ROUTE_BAD_TIMESTAMP,
++   AC_SPM_PRIVATE_ROUTE_INCOMPLETE,
++   AC_SPM_PRIVATE_ROUTE_CLAMPED,
++};
++
++uint32_t ac_spm_private_route_ring_size(const struct radeon_info *info, const struct ac_spm *spm);
++
++void ac_emit_spm_private_route_setup(struct ac_cmdbuf *cs, const struct ac_spm *spm, uint64_t va);
++
++enum ac_spm_private_route_result
++ac_spm_get_private_route_trace(const struct radeon_info *info, const struct ac_spm *spm,
++                              uint32_t mapped_bytes, uint64_t begin_tick, uint64_t end_tick,
++                              uint64_t max_gap_ticks, struct ac_spm_trace *trace);
++
+ struct ac_spm_derived_trace *
+ ac_spm_get_derived_trace(const struct radeon_info *info,
+                          const struct ac_spm_trace *spm_trace);
+diff --git a/src/amd/common/ac_rgp.c b/src/amd/common/ac_rgp.c
+index 5e6feee..99289f5 100644
+--- a/src/amd/common/ac_rgp.c
++++ b/src/amd/common/ac_rgp.c
+@@ -1063,14 +1063,15 @@ static void ac_sqtt_fill_derived_spm_db(const struct ac_spm_derived_trace *spm_d
+    chunk->sampling_interval = spm_derived_trace->sample_interval;
+ }
+ 
+-static void ac_sqtt_dump_derived_spm(const struct ac_spm_derived_trace *spm_derived_trace,
++static bool ac_sqtt_dump_derived_spm(const struct ac_spm_derived_trace *spm_derived_trace,
+                                      size_t file_offset,
+                                      FILE *output)
+ {
+    struct sqtt_file_chunk_derived_spm_db derived_spm_db;
+    size_t file_derived_spm_db_offset = file_offset;
+ 
+-   fseek(output, sizeof(struct sqtt_file_chunk_derived_spm_db), SEEK_CUR);
++   if (fseek(output, sizeof(struct sqtt_file_chunk_derived_spm_db), SEEK_CUR) != 0)
++      return false;
+    file_offset += sizeof(struct sqtt_file_chunk_derived_spm_db);
+ 
+    /* Dump timestamps. */
+@@ -1185,29 +1186,23 @@ static void ac_sqtt_dump_derived_spm(const struct ac_spm_derived_trace *spm_deri
+    ac_sqtt_fill_derived_spm_db(spm_derived_trace, &derived_spm_db,
+                                file_derived_spm_db_offset,
+                                file_offset - file_derived_spm_db_offset);
+-   fseek(output, file_derived_spm_db_offset, SEEK_SET);
+-   fwrite(&derived_spm_db, sizeof(struct sqtt_file_chunk_derived_spm_db), 1, output);
+-   fseek(output, file_offset, SEEK_SET);
++   return !ferror(output) && fseek(output, file_derived_spm_db_offset, SEEK_SET) == 0 &&
++          fwrite(&derived_spm_db, sizeof(derived_spm_db), 1, output) == 1 &&
++          fseek(output, file_offset, SEEK_SET) == 0;
+ }
+ 
+ #if defined(USE_LIBELF)
+-static void
++static bool
+ ac_sqtt_dump_data(const struct radeon_info *rad_info, struct ac_sqtt_trace *sqtt_trace,
+                   const struct ac_spm_trace *spm_trace,
+                   const struct ac_spm_derived_trace *spm_derived_trace,
+-                  FILE *output)
++                  uint32_t shader_clock_mhz, uint32_t memory_clock_mhz, FILE *output)
+ {
+    struct sqtt_file_chunk_asic_info asic_info = {0};
+    struct sqtt_file_chunk_cpu_info cpu_info = {0};
+    struct sqtt_file_chunk_api_info api_info = {0};
+    struct sqtt_file_header header = {0};
+    size_t file_offset = 0;
+-   const struct rgp_code_object *rgp_code_object = sqtt_trace->rgp_code_object;
+-   const struct rgp_loader_events *rgp_loader_events = sqtt_trace->rgp_loader_events;
+-   const struct rgp_pso_correlation *rgp_pso_correlation = sqtt_trace->rgp_pso_correlation;
+-   const struct rgp_queue_info *rgp_queue_info = sqtt_trace->rgp_queue_info;
+-   const struct rgp_queue_event *rgp_queue_event = sqtt_trace->rgp_queue_event;
+-   const struct rgp_clock_calibration *rgp_clock_calibration = sqtt_trace->rgp_clock_calibration;
+ 
+    /* SQTT header file. */
+    ac_sqtt_fill_header(&header);
+@@ -1220,16 +1215,25 @@ ac_sqtt_dump_data(const struct radeon_info *rad_info, struct ac_sqtt_trace *sqtt
+    fwrite(&cpu_info, sizeof(cpu_info), 1, output);
+ 
+    /* SQTT asic chunk. */
+-   ac_sqtt_fill_asic_info(rad_info, sqtt_trace->trace_shader_core_clock,
+-                          sqtt_trace->trace_memory_clock, &asic_info);
++   ac_sqtt_fill_asic_info(rad_info, shader_clock_mhz, memory_clock_mhz, &asic_info);
+    file_offset += sizeof(asic_info);
+    fwrite(&asic_info, sizeof(asic_info), 1, output);
+ 
+    /* SQTT api chunk. */
+-   ac_sqtt_fill_api_info(&api_info, sqtt_trace->instruction_timing_se_mask);
++   ac_sqtt_fill_api_info(&api_info, sqtt_trace ? sqtt_trace->instruction_timing_se_mask : 0);
+    file_offset += sizeof(api_info);
+    fwrite(&api_info, sizeof(api_info), 1, output);
+ 
++   if (!sqtt_trace)
++      return spm_derived_trace && ac_sqtt_dump_derived_spm(spm_derived_trace, file_offset, output);
++
++   const struct rgp_code_object *rgp_code_object = sqtt_trace->rgp_code_object;
++   const struct rgp_loader_events *rgp_loader_events = sqtt_trace->rgp_loader_events;
++   const struct rgp_pso_correlation *rgp_pso_correlation = sqtt_trace->rgp_pso_correlation;
++   const struct rgp_queue_info *rgp_queue_info = sqtt_trace->rgp_queue_info;
++   const struct rgp_queue_event *rgp_queue_event = sqtt_trace->rgp_queue_event;
++   const struct rgp_clock_calibration *rgp_clock_calibration = sqtt_trace->rgp_clock_calibration;
++
+     /* SQTT code object database chunk. */
+    if (rgp_code_object->record_count) {
+       size_t file_code_object_offset = file_offset;
+@@ -1394,11 +1398,11 @@ ac_sqtt_dump_data(const struct radeon_info *rad_info, struct ac_sqtt_trace *sqtt
+       }
+    }
+ 
+-   if (spm_derived_trace) {
+-      ac_sqtt_dump_derived_spm(spm_derived_trace, file_offset, output);
+-   } else if (spm_trace) {
++   if (spm_derived_trace)
++      return ac_sqtt_dump_derived_spm(spm_derived_trace, file_offset, output);
++   if (spm_trace)
+       ac_sqtt_dump_spm(spm_trace, file_offset, output);
+-   }
++   return !ferror(output);
+ }
+ #endif
+ 
+@@ -1448,7 +1452,8 @@ ac_dump_rgp_capture(const struct radeon_info *info, struct ac_sqtt_trace *sqtt_t
+    struct ac_spm_derived_trace *spm_derived_trace =
+       ac_use_derived_spm_trace(info, spm_trace) ? ac_spm_get_derived_trace(info, spm_trace) : NULL;
+ 
+-   ac_sqtt_dump_data(info, sqtt_trace, spm_trace, spm_derived_trace, f);
++   ac_sqtt_dump_data(info, sqtt_trace, spm_trace, spm_derived_trace,
++                     sqtt_trace->trace_shader_core_clock, sqtt_trace->trace_memory_clock, f);
+ 
+    if (spm_derived_trace)
+       ac_spm_destroy_derived_trace(spm_derived_trace);
+@@ -1460,6 +1465,27 @@ ac_dump_rgp_capture(const struct radeon_info *info, struct ac_sqtt_trace *sqtt_t
+ #endif
+ }
+ 
++bool
++ac_dump_private_spm_capture(const struct radeon_info *info, const struct ac_spm_trace *spm_trace,
++                            uint32_t shader_clock_mhz, uint32_t memory_clock_mhz, FILE *output)
++{
++#if defined(USE_LIBELF)
++   if (!spm_trace->user_config || !spm_trace->num_samples ||
++       !shader_clock_mhz || !memory_clock_mhz || info->clock_crystal_freq <= 1)
++      return false;
++
++   struct ac_spm_derived_trace *derived = ac_spm_get_derived_trace(info, spm_trace);
++   if (!derived)
++      return false;
++
++   const bool ok = ac_sqtt_dump_data(info, NULL, NULL, derived, shader_clock_mhz, memory_clock_mhz, output);
++   ac_spm_destroy_derived_trace(derived);
++   return ok && fflush(output) == 0;
++#else
++   return false;
++#endif
++}
++
+ void
+ ac_rgp_flush_bits_to_barrier_marker(enum ac_rgp_flush_bits flush_bits,
+                                     struct rgp_sqtt_marker_barrier_end *marker)
+diff --git a/src/amd/common/ac_rgp.h b/src/amd/common/ac_rgp.h
+index 2de372c..e6f54b5 100644
+--- a/src/amd/common/ac_rgp.h
++++ b/src/amd/common/ac_rgp.h
+@@ -234,6 +234,8 @@ int ac_dump_rgp_capture(const struct radeon_info *info, struct ac_sqtt_trace *sq
+                         const struct ac_spm_trace *spm_trace,
+                         const struct ac_rgp_capture_info *capture_info);
+ 
++bool ac_dump_private_spm_capture(const struct radeon_info *info, const struct ac_spm_trace *spm_trace,
++                                uint32_t shader_clock_mhz, uint32_t memory_clock_mhz, FILE *output);
+ 
+ enum elf_gfxip_level ac_gfx_level_to_elf_gfxip_level(enum amd_gfx_level gfx_level);
+ 
+diff --git a/src/amd/vulkan/tools/radv_spm.c b/src/amd/vulkan/tools/radv_spm.c
+index 8d9628f..2956d53 100644
+--- a/src/amd/vulkan/tools/radv_spm.c
++++ b/src/amd/vulkan/tools/radv_spm.c
+@@ -18,29 +18,29 @@
+ #include "vk_common_entrypoints.h"
+ 
+ static bool
+-radv_spm_init_bo(struct radv_device *device)
++radv_spm_init_bo(struct radv_device *device, uint32_t allocation_size, bool use_staging)
+ {
+    VkResult result;
+ 
+    /* Allocate the SPM buffer (it must be in VRAM). */
+    result = radv_backed_buffer_init(
+-      device, &device->spm_buffer, device->spm.buffer_size,
+-      device->rgp_use_staging_buffer ? radv_memory_type_invisible_vram : radv_memory_type_visible_vram,
+-      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, !device->rgp_use_staging_buffer);
++       device, &device->spm_buffer, allocation_size,
++       use_staging ? radv_memory_type_invisible_vram : radv_memory_type_visible_vram,
++       VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, !use_staging);
+    if (result != VK_SUCCESS)
+       return false;
+ 
+    /* Allocate a staging buffer in GTT. */
+-   if (device->rgp_use_staging_buffer) {
++   if (use_staging) {
+       result =
+-         radv_backed_buffer_init(device, &device->spm_staging_buffer, device->spm.buffer_size, radv_memory_type_gtt,
++         radv_backed_buffer_init(device, &device->spm_staging_buffer, allocation_size, radv_memory_type_gtt,
+                                  VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, true);
+       if (result != VK_SUCCESS)
+          return false;
+    }
+ 
+    device->spm.bo = &device->spm_buffer.buffer;
+-   device->spm.ptr = device->rgp_use_staging_buffer ? device->spm_staging_buffer.map : device->spm_buffer.map;
++   device->spm.ptr = use_staging ? device->spm_staging_buffer.map : device->spm_buffer.map;
+ 
+    return true;
+ }
+@@ -67,7 +67,7 @@ radv_spm_resize_bo(struct radv_device *device)
+            device->spm.buffer_size / 1024);
+ 
+    /* Re-create the SPM bo. */
+-   return radv_spm_init_bo(device);
++   return radv_spm_init_bo(device, device->spm.buffer_size, device->rgp_use_staging_buffer);
+ }
+ 
+ void
+@@ -81,8 +81,8 @@ radv_emit_spm_setup(struct radv_device *device, struct radv_cmd_stream *cs)
+                      radv_backed_buffer_get_va(device, &device->spm_buffer));
+ }
+ 
+-bool
+-radv_spm_init(struct radv_device *device)
++static bool
++radv_spm_init_counters(struct radv_device *device, const char *config_path)
+ {
+    struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radeon_info *gpu_info = &pdev->info;
+@@ -94,24 +94,81 @@ radv_spm_init(struct radv_device *device)
+       return false;
+    }
+ 
+-   /* Optional user config: RADV_SPM_COUNTERS_CONFIG=/path/to/file. */
+-   const char *config_path = getenv("RADV_SPM_COUNTERS_CONFIG");
+    if (config_path && config_path[0]) {
+       if (!ac_spm_user_config_load(config_path, pc, &device->spm_user_config))
+          return false;
+       device->spm.user_config = device->spm_user_config;
+    }
+ 
+-   if (!ac_init_spm(gpu_info, pc, &device->spm))
++   return ac_init_spm(gpu_info, pc, &device->spm);
++}
++
++bool
++radv_spm_init(struct radv_device *device)
++{
++   if (!radv_spm_init_counters(device, getenv("RADV_SPM_COUNTERS_CONFIG")))
+       return false;
+ 
+    /* Default buffer size to 32MB. */
+    device->spm.buffer_size = (uint32_t)debug_get_num_option("RADV_CACHE_COUNTERS_BUFFER_SIZE", 32 * 1024 * 1024);
+ 
+-   if (!radv_spm_init_bo(device))
++   return radv_spm_init_bo(device, device->spm.buffer_size, device->rgp_use_staging_buffer);
++}
++
++static bool
++radv_spm_private_memory_type_available(const struct radv_device *device, VkMemoryPropertyFlags flags,
++                                       enum radeon_bo_domain domain)
++{
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   for (uint32_t i = 0; i < pdev->memory_properties.memoryTypeCount; i++) {
++      if (pdev->memory_properties.memoryTypes[i].propertyFlags == flags)
++         return (device->memory_types_allowed & ~pdev->memory_types_32bit & BITFIELD_BIT(i)) &&
++                pdev->memory_domains[i] == domain;
++   }
++   return false;
++}
++
++bool
++radv_spm_init_private_routes(struct radv_device *device, const char *config_path)
++{
++   const struct radeon_info *info = &radv_device_physical(device)->info;
++   assert(!device->spm.bo && !device->spm_user_config);
++   if (!config_path || !config_path[0] || info->family != CHIP_NAVI22 || info->gfx_level != GFX10_3 ||
++       !info->has_dedicated_vram ||
++       !radv_spm_private_memory_type_available(device, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, RADEON_DOMAIN_VRAM) ||
++       !radv_spm_private_memory_type_available(device, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++                                               RADEON_DOMAIN_GTT))
+       return false;
+ 
+-   return true;
++   if (radv_spm_init_counters(device, config_path)) {
++      device->spm.buffer_size = ac_spm_private_route_ring_size(info, &device->spm);
++      if (device->spm.buffer_size && radv_spm_init_bo(device, AC_SPM_PRIVATE_ROUTE_BO_SIZE, true)) {
++         const size_t stride = sizeof(struct ac_spm_muxsel_line) *
++                               device->spm.num_muxsel_lines[AC_SPM_SEGMENT_TYPE_GLOBAL];
++         fprintf(stderr, "radv: private Navi22 route SPM: %u-byte ring, %zu-byte stride, "
++                         "%u bytes per tracing BO, %u GCEA instances\n",
++                 device->spm.buffer_size, stride, AC_SPM_PRIVATE_ROUTE_BO_SIZE, info->num_tcc_blocks);
++         return true;
++      }
++   }
++
++   radv_spm_finish(device);
++   device->spm = (struct ac_spm){0};
++   return false;
++}
++
++void
++radv_emit_spm_private_route_setup(struct radv_device *device, struct radv_cmd_stream *cs)
++{
++   assert(cs->hw_ip == AMD_IP_GFX && device->spm.bo);
++   const struct radv_buffer *ring = radv_buffer_from_handle(device->spm_buffer.buffer);
++
++   radv_cs_add_buffer(device->ws, cs->b, ring->bo);
++   radeon_check_space(device->ws, cs->b, 8192 + 5 + 6);
++   ac_emit_spm_private_route_setup(cs->b, &device->spm,
++                                   radv_backed_buffer_get_va(device, &device->spm_buffer));
+ }
+ 
+ void
+diff --git a/src/amd/vulkan/tools/radv_spm.h b/src/amd/vulkan/tools/radv_spm.h
+index b95957e..ae2d5ce 100644
+--- a/src/amd/vulkan/tools/radv_spm.h
++++ b/src/amd/vulkan/tools/radv_spm.h
+@@ -18,6 +18,10 @@ void radv_emit_spm_setup(struct radv_device *device, struct radv_cmd_stream *cs)
+ 
+ bool radv_spm_init(struct radv_device *device);
+ 
++bool radv_spm_init_private_routes(struct radv_device *device, const char *config_path);
++
++void radv_emit_spm_private_route_setup(struct radv_device *device, struct radv_cmd_stream *cs);
++
+ void radv_spm_finish(struct radv_device *device);
+ 
+ bool radv_get_spm_trace(struct radv_queue *queue, struct ac_spm_trace *spm_trace);

@@ -1,90 +1,25 @@
 # Boxon — native Vulkan
 
-Boxon now uses the **direct Vulkan backend** from [VKtory](https://github.com/vktory6/VKtory/tree/8a3cb80a510cbf5c05b75c741db83943dcff98b2) under Linux/Wine/Proton. The prior Boxon D3D12 implementation is archived at [legacy-d3d12](https://github.com/0FL01/Boxon/tree/legacy-d3d12). This is a forward-only architecture replacement. Donor authorship and GPL notices are preserved in [CREDITS.md](CREDITS.md).
-
-This is a port of the title's platform layer, not an emulator. The title's own x64 code runs
-natively. VKtory supplies what the console would: a loader, high-level implementations of the
-console's system libraries, and a renderer that executes the title's GPU work on a PC GPU.
+Boxon runs a console title's x86-64 code on Linux through Wine/Proton. It supplies the platform
+loader and system APIs, translates shaders, and records the title's GPU commands into Vulkan.
+The native renderer comes from [VKtory](https://github.com/vktory6/VKtory/tree/8a3cb80a510cbf5c05b75c741db83943dcff98b2).
+The [old D3D12 backend](https://github.com/0FL01/Boxon/tree/legacy-d3d12) is historical, not an alternative runtime.
 
 **Nothing from the title is included.** You need your own, legally obtained copy of the title. The
 repository holds no game files, shaders, captures, saves or data tables (see
 [docs/asset-policy.md](docs/asset-policy.md)).
 
-## ⚠️ Expectations: read this first
+## Status
 
-**Boxon native Vulkan is an unqualified development baseline for Navi22.** Donor measurements below describe VKtory on its reference system, not measured Boxon results. See [cutover status](docs/goals/2026-11-30-native-vulkan.md) and [RAM/VRAM residency](docs/memory-residency.md).
+**Development baseline, not a playable release.** The Phoenix target is RX 6700 XT (Navi22,
+12 GB), Ryzen 7 5700X, 32 GiB RAM and Fedora Linux/RADV. Runtime `fbf8a5e5` runs the intro and
+room with the title's original RT. The latest comparable warm game window on its immediate
+predecessor measured **49.5 ms/frame (20.19 FPS), p99 75.3 ms**. Neither stable 30 FPS, broad
+visual parity nor an RT-free renderer has been qualified. There are no distributed builds.
 
-- **Not 30 fps yet.** The title targets 30 fps. On the reference system (RX 9070 XT) the reference scenes run at
-  roughly 22-23 fps, with long stalls and hitches while the world streams in. See
-  [docs/ROADMAP.md](docs/ROADMAP.md) for the current numbers.
-- **Not at console parity yet.** Lighting, ray tracing, LOD transitions and other effects still differ from the
-  console in places, some things are missing (e.g. headlights cast no light), and there are known visual bugs.
-  The list of known issues is in the roadmap.
-- **No builds are published.** There are no releases, binaries or installers, and there won't be until it is
-  ready. You build it yourself, and you need your own copy of the title.
-- **Expect crashes, black screens and breaking changes.** Interfaces, formats and scripts change without notice.
-- **Boxon targets Linux + AMD Navi22 with RADV.** Hardware qualification is open; donor results are from a different GPU.
-
-If you want to help get it there, start with [CONTRIBUTING](#contributing) and
-[PHILOSOPHY.md](PHILOSOPHY.md). If you want to play the game, this is not for you yet.
-
-## How it works
-
-| Part | Where | What it does |
-|---|---|---|
-| Loader | `crates/victory-loader`, `crates/victory-pe` | Maps the title's executable and DLLs, resolves imports, patches the few sites that need it |
-| HLE | `crates/victory-hle` | The console system libraries (memory, files, DirectStorage, input, audio, saves, timers, ...) |
-| umem | `greenfield/umem`, `greenfield/wine/umem-*` | Title memory *is* GPU memory, at the console's addresses: the GPU reads title memory where the title wrote it, with no per-frame copies |
-| vkback | `greenfield/vkback`, `greenfield/wine/vkback-unix` | The renderer: records the title's command lists straight into Vulkan, runs on the Unix side of Wine (a unixlib) |
-| Shader translator | `crates/victory-shader` | Console RDNA ISA to DXIL; `dxil-spirv` then makes SPIR-V |
-| Frame tools | `greenfield/frame`, `greenfield/vicrec` | Decoding, replay and statistics for recorded frames |
-
-`crates/victory-gpu` and parts of `crates/victory-hle` still carry pieces of the original D3D12
-path. They are being slimmed down (see the roadmap).
-
-## Status (2026-11-30)
-
-Measured on the reference system: AMD RX 9070 XT (RDNA4, 16 GB), 31 GB RAM, Mesa/RADV 26.3, Linux
-7.x, KWin/Wayland (the title runs through Xwayland), Proton 11.
-
-**Works:**
-
-- The title boots, plays its intro and runs its world. All rendering goes through vkback.
-- The prison cell scene renders with the title's own ray-traced indirect light (its BVH builder and
-  walkers, translated, at the console's wave sizes).
-- The boat scene and its cutscenes render correctly: shore and sea, the boat floats, faces animate,
-  hair and glass look right.
-- Free roam after the boat mission is reachable. Audio plays, autosaves are written and load.
-- Shaders that are not translated yet make the draw wait (a small overlay shows the progress)
-  instead of being dropped. Translations are kept in a shader store across runs.
-- No crash in a 45-minute play session.
-
-**Performance** (goal: a stable 30 fps, every frame at or under 33.3 ms):
-
-| Scene | fps | Frame time |
-|---|---|---|
-| Boat scene, world start with cutscenes, every frame counted | 23.1 | mean 43.5 ms, p99 164 ms |
-| Prison cell, steady state | 22-23 | mean 42.7-45.1 ms, p90 58-61 ms |
-
-For comparison, the D3D12 path this started from ran the same world at 62-68 ms a frame. In the
-prison cell both the GPU (~35 ms a frame, mostly ray-tracing and GI compute) and the renderer thread
-(~33 ms of CPU) are over budget. In the boat scene the worst frames come from streaming.
-
-**Known issues:**
-
-- Frame-time spikes while the world streams in; occasional multi-second stalls.
-- Car headlights cast no light.
-- After 30+ minutes, parts of the static world can turn black (reloading a save fixes it).
-- The player character's voice is silent in phone calls.
-- LOD cross-fades draw both levels.
-- No vsync yet: frame-time variation reaches the screen directly.
-- The first start after a translator change is slow while shaders are translated again.
-
-The full list of open work, with what is known and where to start: [docs/ROADMAP.md](docs/ROADMAP.md).
-
-## Target system
-
-**RX 6700 XT (Navi22, 12 GB), Ryzen 7 5700X, 32 GiB RAM, Fedora Linux, RADV, Wine/Proton 11.** The donor's RX 9070 XT data remains useful comparative evidence. Boxon targets the actual RDNA2 system and may change the full software stack. There is one renderer direction: native Vulkan.
+- [Checkpoint and measured bottlenecks](docs/checkpoint.md) — start here to resume work.
+- [Architecture](docs/architecture.md) · [Native build and launch](docs/native-run.md) · [Tools](docs/tools.md).
+- [Open directions](docs/ROADMAP.md) · [Phoenix evidence and separate donor history](docs/learnings/README.md).
 
 ## Building
 
@@ -135,37 +70,9 @@ switch (`VKB_*`, `UMEM_*`, `VICTORY_*`) is documented where it is read, and list
 
 ## Contributing
 
-**Don't ask for permission first: fork, build it, and show it working.** Pick an item from
-[docs/ROADMAP.md](docs/ROADMAP.md) or anything else you want to work on, including NVIDIA, Intel or Windows
-support, and do it in your own fork. Once you have something that works and is measured, open a pull request
-and we talk about merging it. Issues are for bugs you can show and findings you measured, not for asking
-whether something would be accepted.
-
-**Expect slow answers.** This is a one-person project. Issues and pull requests can sit without a reply for
-days; that is not a rejection.
-
-**Keep the game out of issues, pull requests and comments.** No screenshots, videos, game files, shader dumps
-or captures, and no story, characters, places or other game content. Describe problems technically: the scene
-("the boat start", "the prison cell"), what renders wrong, frame times, logs with our own messages. Technical
-identifiers our tools print (shader hashes, pass and shader names) are fine. Posts that break this get edited or
-removed.
-
-What keeps a fork mergeable:
-
-1. Read [docs/AGENTS.md](docs/AGENTS.md). It holds the codebase rules (for people and coding agents
-   alike), each with the incident behind it, and the learnings index in
-   [docs/learnings/](docs/learnings/README.md).
-2. **One topic per pull request.** Two unrelated fixes are two pull requests.
-3. **Performance claims need measurements:** the standard scene, before and after, interleaved runs
-   (A B B A), frame-time statistics from the latency trace (`VKB_LAT`, read with
-   `greenfield/tools/frec/frames.py`), and the machine you measured on. Changes that touch what is
-   drawn need before/after screenshots at fixed points.
-4. **The console is the reference.** A fix names the console behaviour it reproduces. A change whose
-   only evidence is "it looks better" is not a fix.
-5. Never commit anything from the title: no game files, shaders, captures, dumps or saves. `cargo
-   xtask policy` checks the tree.
-
-Boxon issues and pull requests: https://github.com/0FL01/Boxon. Upstream VKtory: https://github.com/vktory6/VKtory.
+Read [AGENTS.md](AGENTS.md) and the [engineering notes](docs/AGENTS.md). Report scoped findings
+with the hardware, workload and evidence boundary. Keep game files, shader dumps, screenshots,
+saves and captures out of Git, issues and pull requests; see the [asset policy](docs/asset-policy.md).
 
 ## License
 

@@ -1,0 +1,666 @@
+diff --git a/greenfield/umem/src/mapping.rs b/greenfield/umem/src/mapping.rs
+index 11efeb7..fc66fc1 100644
+--- a/greenfield/umem/src/mapping.rs
++++ b/greenfield/umem/src/mapping.rs
+@@ -70,6 +70,19 @@ impl State {
+ }
+ 
+ impl Memory {
++    /// Stable block and chunk IDs for a diagnostic slice whose current lookup already names
++    /// `memory` and `offset`. Refuse an in-progress mapping or busy lock; this never reads bytes.
++    pub fn diagnostic_backing_ids(&self, cpu: usize, len: u64, memory: u64, offset: u64) -> Option<(u64, u32)> {
++        let end = cpu.checked_add(usize::try_from(len).ok()?)?;
++        let st = self.state.try_lock().ok()?;
++        let (&start, m) = st.maps.range(..=cpu).next_back()?;
++        let delta = (cpu - start) as u64;
++        let c = st.chunks.get(&m.chunk)?;
++        (len != 0 && delta.checked_add(len)? <= m.len && st.range_free(cpu, end)
++            && m.chunk_off.checked_add(delta)? == offset && ash::vk::Handle::as_raw(c.memory) == memory)
++            .then_some((m.block, m.chunk))
++    }
++
+     #[track_caller]
+     pub(crate) fn lock_state(&self) -> Guard<'_> {
+         lockwait::lock(&self.state).unwrap()
+diff --git a/greenfield/vkback/src/descstage.rs b/greenfield/vkback/src/descstage.rs
+index 8c10b64..868e842 100644
+--- a/greenfield/vkback/src/descstage.rs
++++ b/greenfield/vkback/src/descstage.rs
+@@ -25,7 +25,8 @@ impl VulkanBackend {
+             return;
+         }
+         let made = (|| -> Result<(Buf, Buf, Buf), String> {
+-            let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
++            let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST
++                | crate::gpuprof::rt_bins::transfer_src();
+             let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
+             let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+             let st = self.strides.as_ref().ok_or("no stride table")?;
+diff --git a/greenfield/vkback/src/gpuprof.rs b/greenfield/vkback/src/gpuprof.rs
+index 76c963b..d00df6b 100644
+--- a/greenfield/vkback/src/gpuprof.rs
++++ b/greenfield/vkback/src/gpuprof.rs
+@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
+ use crate::{VulkanBackend, MK_CAP, SCRATCH_SLOTS};
+ use ash::vk;
+ 
++pub(crate) mod rt_bins;
++
+ /// The profiled frame's list and pass numbering. A pass is a render pass instance, or a run of
+ /// compute or copy ops of one kind between them. `lists[n - 1]` is list n's title id, `passes[n]`
+ /// pass n's description (targets with format and size, or the op kind).
+@@ -55,6 +57,7 @@ const ACTIVITY_HASHES: [&str; 2] = [
+ pub(crate) struct DispatchActivity {
+     pool: vk::QueryPool,
+     samples: [Option<DispatchSample>; ACTIVITY_HASHES.len()],
++    bins: Option<Result<rt_bins::Capture, String>>,
+ }
+ 
+ struct DispatchSample {
+@@ -81,22 +84,29 @@ impl VulkanBackend {
+             .pipeline_statistics(vk::QueryPipelineStatisticFlags::COMPUTE_SHADER_INVOCATIONS);
+         let pool = unsafe { self.d.dev.create_query_pool(&info, None) }
+             .map_err(|e| format!("query pool creation failed: {e}"))?;
+-        Ok(DispatchActivity { pool, samples: Default::default() })
++        let bins = rt_bins::enabled().then(|| rt_bins::Capture::new(self));
++        Ok(DispatchActivity { pool, samples: Default::default(), bins })
+     }
+ 
+-    fn select_dispatch_activity(&mut self, buffer: vk::Buffer, offset: u64) -> Option<(vk::QueryPool, u32)> {
+-        let activity = self.prof_activity.as_mut()?.as_mut().ok()?;
+-        // Restrict the witness to normal batch mode and an op with a timestamp mark to join.
+-        if !self.marks_on || !self.batch || self.marks.len() >= MK_CAP as usize || self.scratch.as_ref()?.buf != buffer {
+-            return None;
+-        }
++    fn dispatch_activity_index(&self) -> Option<usize> {
+         let pipe = self.rec.cur_pipeline;
+         let [(stage, shader)] = self.pipelines.get(&pipe)?.shaders.as_slice() else { return None };
+         if stage != "compute" {
+             return None;
+         }
+         let hash = self.cfg.shaders.get(*shader as usize)?.1.as_str();
+-        let query = ACTIVITY_HASHES.iter().position(|&selected| hash == selected)?;
++        ACTIVITY_HASHES.iter().position(|&selected| hash == selected)
++    }
++
++    fn select_dispatch_activity(&mut self, buffer: vk::Buffer, offset: u64) -> Option<(vk::QueryPool, u32)> {
++        self.prof_activity.as_ref()?.as_ref().ok()?;
++        // Restrict the witness to normal batch mode and an op with a timestamp mark to join.
++        if !self.marks_on || !self.batch || self.marks.len() >= MK_CAP as usize || self.scratch.as_ref()?.buf != buffer {
++            return None;
++        }
++        let pipe = self.rec.cur_pipeline;
++        let query = self.dispatch_activity_index()?;
++        let activity = self.prof_activity.as_mut()?.as_mut().ok()?;
+         let slot = &mut activity.samples[query];
+         if slot.is_some() {
+             return None;
+@@ -109,8 +119,11 @@ impl VulkanBackend {
+     }
+ 
+     /// Brackets the real indirect dispatch, after pre_op and bindings, on the very same tape.
+-    pub(super) fn prof_dispatch_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64) {
++    pub(super) fn prof_dispatch_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, push: &[u32]) {
+         let selected = self.select_dispatch_activity(buffer, offset);
++        if let Some((_, q)) = selected {
++            self.rt_bins_before(cb, q as usize, buffer, offset, push);
++        }
+         unsafe {
+             if let Some((pool, q)) = selected {
+                 self.vk.cmd_reset_query_pool(cb, pool, q, 1);
+@@ -132,6 +145,9 @@ impl VulkanBackend {
+                 self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&bars));
+             }
+         }
++        if let Some((_, 0)) = selected {
++            self.rt_bins_producer_after(cb);
++        }
+     }
+ 
+     /// A failed submission may leave a serial unsignaled. Check it before waiting; never use a
+@@ -183,8 +199,13 @@ impl VulkanBackend {
+     fn finish_dispatch_activity(&mut self) -> Vec<String> {
+         match self.prof_activity.take() {
+             Some(Ok(activity)) => {
+-                let out = self.dispatch_activity_report(&activity);
+-                unsafe { self.d.dev.destroy_query_pool(activity.pool, None) };
++                let mut out = self.dispatch_activity_report(&activity);
++                match &activity.bins {
++                    Some(Ok(bins)) => bins.report(&activity.samples, &mut out),
++                    Some(Err(e)) => out.push(format!("gpuprof rt-bins: unavailable ({e})")),
++                    None => {}
++                }
++                self.free_dispatch_activity(activity);
+                 out
+             }
+             Some(Err(e)) => vec![format!("gpuprof activity: {e}")],
+@@ -192,6 +213,13 @@ impl VulkanBackend {
+         }
+     }
+ 
++    fn free_dispatch_activity(&self, activity: DispatchActivity) {
++        if let Some(Ok(bins)) = activity.bins {
++            self.d.free_buf(bins.readback);
++        }
++        unsafe { self.d.dev.destroy_query_pool(activity.pool, None) };
++    }
++
+     /// Teardown can still own a request that did not make it to the report present.
+     pub(super) fn prof_activity_shutdown(&mut self, idle: Result<(), vk::Result>) -> bool {
+         if let Some(Ok(activity)) = self.prof_activity.take() {
+@@ -202,7 +230,7 @@ impl VulkanBackend {
+                 std::mem::forget(self.tm.take());
+                 return false;
+             }
+-            unsafe { self.d.dev.destroy_query_pool(activity.pool, None) };
++            self.free_dispatch_activity(activity);
+         }
+         true
+     }
+@@ -296,9 +324,9 @@ impl VulkanBackend {
+             return;
+         }
+         if let Some(Ok(old)) = self.prof_activity.take() {
+-            unsafe { self.d.dev.destroy_query_pool(old.pool, None) };
++            self.free_dispatch_activity(old);
+         }
+-        if one_shot && crate::envc!("VKB_STATS").is_ok_and(|v| v == "p1") {
++        if one_shot && crate::envc!("VKB_STATS").is_ok_and(|v| v == "p1" || rt_bins::enabled()) {
+             self.prof_activity = Some(self.new_dispatch_activity());
+         }
+         unsafe { self.d.dev.reset_query_pool(self.mk_pool, 0, MK_CAP) };
+diff --git a/greenfield/vkback/src/gpuprof/rt_bins.rs b/greenfield/vkback/src/gpuprof/rt_bins.rs
+new file mode 100644
+index 0000000..8987fb7
+--- /dev/null
++++ b/greenfield/vkback/src/gpuprof/rt_bins.rs
+@@ -0,0 +1,432 @@
++//! One P1 capture: bounded GPU copies of the screen-probe bin handoff and indirect triples.
++//! Resolve candidates from the existing live cache, then check their actual set-0 descriptors
++//! by copying the opaque descriptor bytes at the sample point as well. Never read title data on CPU.
++
++use super::{ACTIVITY_HASHES, DispatchSample};
++use crate::{Blob, Buf, DESC_MAX, RAW_TWIN, VulkanBackend, descjob, fmt, layout, viewdesc};
++use ash::vk;
++use ash::vk::Handle;
++use frame::{backend::Stage, views::View};
++
++const ELEMENTS: u64 = 32;
++const VIEW_BYTES: u64 = DESC_MAX as u64 + ELEMENTS * 4;
++const PHASE_BYTES: u64 = 16 + 3 * VIEW_BYTES;
++
++#[derive(Clone, Copy)]
++struct Coord {
++    dword: u32,
++    binding: u32,
++    alias: u32,
++    name: &'static str,
++}
++
++// The consumer's +64 is a selector; the actual count fetch is +48, indexed by that selector.
++const PRODUCER: &[Coord] =
++    &[Coord { dword: 64, binding: 5, alias: RAW_TWIN, name: "counter" }, Coord { dword: 80, binding: 3, alias: 0, name: "payload" }];
++const CONSUMER: &[Coord] = &[
++    Coord { dword: 64, binding: 2, alias: 0, name: "selector" },
++    Coord { dword: 48, binding: 2, alias: 0, name: "count" },
++    Coord { dword: 80, binding: 2, alias: 0, name: "payload" },
++];
++const COORDS: [&[Coord]; 2] = [PRODUCER, CONSUMER];
++// Actual SPIR-V push offsets, including the consumer's t255 physical pointer at bytes 0..8.
++const TABLE_WORD: [usize; 2] = [5, 7];
++
++pub(crate) fn enabled() -> bool {
++    crate::envc!("VKB_STATS").is_ok_and(|v| v == "p1-bins" || v.starts_with("p1-bins:"))
++}
++
++pub(crate) fn transfer_src() -> vk::BufferUsageFlags {
++    if enabled() { vk::BufferUsageFlags::TRANSFER_SRC } else { vk::BufferUsageFlags::empty() }
++}
++
++pub(super) struct Capture {
++    pub(super) readback: Buf,
++    first: u32,
++    pending: Option<Prepared>,
++    records: [Option<Prepared>; 2],
++}
++
++struct Prepared {
++    seq: u64,
++    role: usize,
++    table: u64,
++    heap: u64,
++    push_table: Option<u32>,
++    views: Vec<Result<CheckedView, &'static str>>,
++}
++
++struct CheckedView {
++    title: u64,
++    slot_addr: u64,
++    slot_words: [u32; 3],
++    slot: u32,
++    owner: String,
++    buffer: vk::Buffer,
++    view_offset: u64,
++    device_address: u64,
++    range: u64,
++    format: vk::Format,
++    dxgi: u32,
++    element: u64,
++    sample_offset: u64,
++    size: u64,
++    allocation: (u64, u32),
++    memory: u64,
++    memory_offset: u64,
++    backing: u64,
++    desc_offset: u64,
++    expected: Blob,
++}
++
++impl Capture {
++    pub(super) fn new(be: &VulkanBackend) -> Result<Self, String> {
++        if !(be.live && be.batch && be.direct) {
++            return Err("requires batched live direct descriptors".into());
++        }
++        let value = crate::envc!("VKB_STATS").unwrap_or("p1-bins");
++        let first = value
++            .split_once(':')
++            .map_or(Ok(0), |(_, n)| n.parse::<u32>())
++            .map_err(|_| "expected VKB_STATS=p1-bins[:decimal first element]")?;
++        let readback = be.d.buffer_readback(3 * PHASE_BYTES, vk::BufferUsageFlags::TRANSFER_DST)?;
++        // The entire buffer is backend-owned; initialize any bytes no copy covers.
++        unsafe { std::ptr::write_bytes(readback.ptr, 0, readback.size as usize) };
++        Ok(Self { readback, first, pending: None, records: Default::default() })
++    }
++
++    fn copy_phase(&self, be: &VulkanBackend, cb: vk::CommandBuffer, phase: u64, record: &Prepared, scratch: Option<(vk::Buffer, u64)>) {
++        let base = phase * PHASE_BYTES;
++        let copy = |buffer, src_offset, dst_offset, size| unsafe {
++            be.vk.cmd_copy_buffer(cb, buffer, self.readback.buf, &[vk::BufferCopy { src_offset, dst_offset, size }]);
++        };
++        let before = [vk::MemoryBarrier2::default()
++            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
++            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
++            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
++            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
++        unsafe { be.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before)) };
++        if let Some((buffer, offset)) = scratch {
++            copy(buffer, offset, base, 12);
++        }
++        for (i, view) in record.views.iter().enumerate() {
++            let Ok(view) = view else { continue };
++            let dst = base + 16 + i as u64 * VIEW_BYTES;
++            copy(be.dbuf0.buf, view.desc_offset, dst, view.expected.len() as u64);
++            copy(view.buffer, view.sample_offset, dst + DESC_MAX as u64, view.size);
++        }
++        // Execution order prevents a following writer or the indirect dispatch from overtaking
++        // the sample. The only writes above are to the private readback, published to the host.
++        let after = [vk::MemoryBarrier2::default()
++            .src_stage_mask(vk::PipelineStageFlags2::COPY)
++            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
++            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST)
++            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
++        unsafe { be.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after)) };
++    }
++
++    // Called only after gpuprof's successful submit/timeline wait, on backend-owned coherent RAM.
++    fn bytes(&self, offset: u64, size: usize) -> &[u8] {
++        unsafe { std::slice::from_raw_parts(self.readback.ptr.add(offset as usize), size) }
++    }
++
++    fn checked(&self, phase: u64, i: usize, view: &CheckedView) -> bool {
++        let dst = phase * PHASE_BYTES + 16 + i as u64 * VIEW_BYTES;
++        self.bytes(dst, view.expected.len()) == &*view.expected
++    }
++
++    pub(super) fn report(&self, samples: &[Option<DispatchSample>; 2], out: &mut Vec<String>) {
++        out.push(format!("gpuprof rt-bins: scope=first_marked_indirect_per_hash first_element={} max_elements={ELEMENTS}; windows may miss every active bin", self.first));
++        for (phase, name, role) in [(0, "producer-before", 0), (1, "producer-after", 0), (2, "consumer-before-read", 1)] {
++            let hash = ACTIVITY_HASHES[role];
++            let (Some(s), Some(r)) = (&samples[role], &self.records[role]) else {
++                out.push(format!("gpuprof rt-bins {hash} phase={name}: no matching marked dispatch"));
++                continue;
++            };
++            let tag = format!(
++                "present={} list={} title_list={:#x} op={} cb_gen={} pso={:#x} seq={} root=1 table={:#x} heap={:#x} table_bytes={:?}",
++                s.present, s.list, s.title_list, s.op, s.cb_gen, s.pipe, r.seq, r.table, r.heap, r.push_table
++            );
++            if phase != 1 {
++                let bits = self.bytes(phase * PHASE_BYTES, 12);
++                let args: [u32; 3] = std::array::from_fn(|i| u32::from_le_bytes(bits[i * 4..i * 4 + 4].try_into().unwrap()));
++                out.push(format!(
++                    "gpuprof rt-bins {hash} phase={name} {tag} scratch_gen={} scratch_offset={:#x} scratch_args_near={args:?}",
++                    s.scratch_gen, s.offset
++                ));
++            }
++            for (i, (coord, view)) in COORDS[role].iter().zip(&r.views).enumerate() {
++                let label =
++                    format!("gpuprof rt-bins {hash} phase={name} {tag} +{} {} set=0 binding={}", coord.dword, coord.name, coord.binding);
++                let view = match view {
++                    Ok(view) => view,
++                    Err(reason) => {
++                        out.push(format!("{label} unavailable={reason}"));
++                        continue;
++                    }
++                };
++                let identity = format!(
++                    "slot={} binding_index={} slot_addr={:#x} slot_words={:08x?} {} title={:#x} buffer={:#x} view_off={:#x} range={:#x} bda={:#x} DXGI={} format={:?} element_bytes={} sample_off={:#x} sample_size={:#x} block={} chunk={} memory={:#x} memory_off={:#x} backing={:#x}",
++                    view.slot,
++                    view.slot + coord.alias,
++                    view.slot_addr,
++                    view.slot_words,
++                    view.owner,
++                    view.title,
++                    view.buffer.as_raw(),
++                    view.view_offset,
++                    view.range,
++                    view.device_address,
++                    view.dxgi,
++                    view.format,
++                    view.element,
++                    view.sample_offset,
++                    view.size,
++                    view.allocation.0,
++                    view.allocation.1,
++                    view.memory,
++                    view.memory_offset,
++                    view.backing
++                );
++                if !self.checked(phase, i, view) {
++                    out.push(format!("{label} descriptor_mismatch candidate: {identity}"));
++                    continue;
++                }
++                let dst = phase * PHASE_BYTES + 16 + i as u64 * VIEW_BYTES + DESC_MAX as u64;
++                let values: Vec<u32> = self
++                    .bytes(dst, view.size as usize)
++                    .chunks_exact(view.element as usize)
++                    .map(|elem| {
++                        let mut bits = [0; 4];
++                        bits[..elem.len()].copy_from_slice(elem);
++                        u32::from_le_bytes(bits)
++                    })
++                    .collect();
++                let end = u64::from(self.first) + values.len() as u64;
++                out.push(format!("{label} descriptor=matched {identity} elements[{}..{end}]={values:08x?}", self.first));
++            }
++        }
++        if let [Some(a), Some(b)] = samples
++            && a.present == b.present
++            && a.op < b.op
++        {
++            for (output, input, what) in [(0, 1, "counter->count"), (0, 0, "counter->selector"), (1, 2, "payload->payload")] {
++                let verified = |role: usize, phase: u64, i: usize| {
++                    let view = self.records[role].as_ref()?.views.get(i)?.as_ref().ok()?;
++                    self.checked(phase, i, view).then_some(view)
++                };
++                let relation = match (verified(0, 1, output), verified(1, 2, input)) {
++                    (Some(a), Some(b)) if (a.allocation, a.memory_offset, a.size) == (b.allocation, b.memory_offset, b.size) => {
++                        "same_sampled_backing_bytes"
++                    }
++                    (Some(_), Some(_)) => "sampled_backing_not_identical",
++                    _ => "unverified",
++                };
++                out.push(format!("gpuprof rt-bins join present={} producer_op={} consumer_op={} {what}={relation}", a.present, a.op, b.op));
++            }
++        }
++    }
++}
++
++fn buffer_view(be: &VulkanBackend, view: View, created: Option<u64>) -> Option<(bool, u64, u64, [u32; 10], String)> {
++    match view {
++        View::Shader { resource, desc: Some(d) } | View::Unordered { resource, desc: Some(d), .. } if d[1] == 1 => {
++            let &(base, len) = be.buffers.get(&resource)?;
++            let srv = matches!(view, View::Shader { .. });
++            Some((srv, base, len, d, format!("resource={resource:#x} created_seq={} base={base:#x} size={len:#x}", created?)))
++        }
++        View::Placed { unordered, resource, desc } if resource[0] == 1 && desc[1] == 1 => {
++            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
++            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
++            Some((!unordered, base, len, desc[..10].try_into().ok()?, format!("resource=placed base={base:#x} size={len:#x}")))
++        }
++        _ => None,
++    }
++}
++
++impl VulkanBackend {
++    pub(crate) fn rt_bins_prepare(&mut self, seq: u64, mut cached: impl FnMut(u64) -> Option<([u32; 3], View, Option<u64>)>) {
++        let Some(Ok(activity)) = &mut self.prof_activity else {
++            return;
++        };
++        let Some(Ok(bins)) = &mut activity.bins else {
++            return;
++        };
++        // Live calls this once immediately before every ExecuteIndirect. A call that drops
++        // before dispatch must not leave its candidate available to the following call.
++        bins.pending = None;
++        let first = bins.first;
++        let already_sampled = activity.samples.each_ref().map(Option::is_some);
++        let Some(role) = self.dispatch_activity_index() else {
++            return;
++        };
++        if already_sampled[role] {
++            return;
++        }
++        let table = self.rec.root_table(Stage::Compute, 1);
++        let heap = self.rec.cbv_heap_start;
++        let push_table = table.checked_sub(heap).and_then(|byte| u32::try_from(byte).ok()).filter(|_| heap != 0 && table != 0);
++        let views = COORDS[role]
++            .iter()
++            .map(|&coord| {
++                let table_bytes = push_table.ok_or("unrepresentable root table")?;
++                let byte = table_bytes.checked_add(coord.dword * 4).ok_or("descriptor offset overflow")?;
++                let slot_addr = heap.checked_add(u64::from(byte)).ok_or("descriptor address overflow")?;
++                let slot = (byte >> 5).min(RAW_TWIN - 1);
++                if byte % 32 != 0 || slot >= self.cfg.heap_slots || self.slot_index(slot_addr) != Some(slot) {
++                    return Err("descriptor slot outside expected live heap");
++                }
++                let (words, view, created) = cached(slot_addr).ok_or("no current cached live view")?;
++                self.rt_bins_view(coord, slot_addr, slot, words, view, created, first)
++            })
++            .collect();
++        if let Some(Ok(activity)) = &mut self.prof_activity
++            && let Some(Ok(bins)) = &mut activity.bins
++        {
++            bins.pending = Some(Prepared { seq, role, table, heap, push_table, views });
++        }
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn rt_bins_view(
++        &self,
++        coord: Coord,
++        slot_addr: u64,
++        slot: u32,
++        slot_words: [u32; 3],
++        view: View,
++        created: Option<u64>,
++        first: u32,
++    ) -> Result<CheckedView, &'static str> {
++        let placed = matches!(view, View::Placed { .. });
++        let (srv, base, len, desc, owner) = buffer_view(self, view, created).ok_or("not a supported buffer view")?;
++        let (first_view, elements, stride, raw_flag) = viewdesc::buffer(srv, &desc);
++        let dxgi = desc[0];
++        let raw = raw_flag || (placed && dxgi == 39);
++        let structured = !raw && stride != 0 && dxgi == 0;
++        let typed = !(raw || structured);
++        let format = typed.then(|| fmt::dxgi(dxgi, false)).flatten();
++        let view_element = if raw {
++            4
++        } else if structured {
++            u64::from(stride)
++        } else {
++            u64::from(format.ok_or("unknown texel format")?.1)
++        };
++        let view_start = first_view.checked_mul(view_element).ok_or("view start overflow")?;
++        let len = elements.checked_mul(view_element).ok_or("view length overflow")?.min(len.saturating_sub(view_start));
++        let title = base.checked_add(view_start).filter(|a| *a != 0).ok_or("invalid view address")?;
++        if title % self.view_align() != 0 || (typed && title % self.texel_align() != 0) {
++            return Err("unaligned or shadowed view");
++        }
++        let limits = &self.d.limits;
++        let (format, element, limit) = match coord.binding {
++            5 if !srv => (vk::Format::UNDEFINED, 4, u64::from(limits.max_storage_buffer_range)),
++            2 | 3 if srv == (coord.binding == 2) => {
++                let (vk_format, element) = format.ok_or("expected typed view")?;
++                (vk_format, u64::from(element), u64::from(limits.max_texel_buffer_elements) * u64::from(element))
++            }
++            _ => return Err("descriptor access class differs"),
++        };
++        if !matches!(element, 1 | 2 | 4) {
++            return Err("only 1-, 2- or 4-byte elements are sampled");
++        }
++        let tm = self.tm.as_ref().ok_or("title mapping unavailable")?;
++        let loc = tm.locate_span(title, len).ok_or("view start is not committed")?;
++        // Mirror descjob::Ctx::view_range for ordinary (not exact/shadow) views. The normal
++        // buffer job also requires a storage range before it can publish its texel descriptor.
++        let available = len.min(loc.remaining);
++        if available < 4 || limits.max_storage_buffer_range < 4 {
++            return Err("no publishable storage range");
++        }
++        let range = available.min(limit - limit % element);
++        let first_byte = u64::from(first) * element;
++        let size = (range.saturating_sub(first_byte).min(ELEMENTS * element)) & !3;
++        let sample_title = title.checked_add(first_byte).ok_or("sample address overflow")?;
++        let sample_offset = loc.offset.checked_add(first_byte).ok_or("sample offset overflow")?;
++        if size == 0 || sample_offset % 4 != 0 {
++            return Err("sample absent or not aligned to 4 bytes");
++        }
++        // One lookup record must contain the entire sampled slice. Use the physical allocation
++        // for its identity; sparse window addresses alone cannot distinguish remapped backing.
++        let mapping = tm.m.lookup_table().get(sample_title).ok_or("sample mapping unavailable")?;
++        let delta = sample_title - mapping.start;
++        if size > mapping.len - delta
++            || mapping.buffer != loc.buffer.as_raw()
++            || mapping.buffer_offset + delta != sample_offset
++            || mapping.device_base + mapping.buffer_offset + delta != loc.device_address + first_byte
++        {
++            return Err("sample crosses a mapping or resolves differently");
++        }
++        let memory_offset = mapping.memory_off + delta;
++        let allocation =
++            tm.m.diagnostic_backing_ids(sample_title as usize, size, mapping.memory, memory_offset)
++                .ok_or("backing generation changed or unavailable")?;
++        let index = slot + coord.alias;
++        if index >= layout::DESC_COUNTS[coord.binding as usize] {
++            return Err("descriptor index outside Vulkan binding");
++        }
++        let desc_offset = self.desc_off(coord.binding, index);
++        let expected = descjob::buf_blob(&self.dbx, &self.dsz, coord.binding, loc.device_address, range, format);
++        if desc_offset % 4 != 0 || expected.is_empty() || expected.len() % 4 != 0 || desc_offset + expected.len() as u64 > self.dbuf0.size {
++            return Err("descriptor byte range unavailable");
++        }
++        Ok(CheckedView {
++            title,
++            slot_addr,
++            slot_words,
++            slot,
++            owner,
++            buffer: loc.buffer,
++            view_offset: loc.offset,
++            device_address: loc.device_address,
++            range,
++            format,
++            dxgi,
++            element,
++            sample_offset,
++            size,
++            allocation,
++            memory: mapping.memory,
++            memory_offset,
++            backing: mapping.backing + delta,
++            desc_offset,
++            expected,
++        })
++    }
++
++    pub(super) fn rt_bins_before(&mut self, cb: vk::CommandBuffer, role: usize, buffer: vk::Buffer, offset: u64, push: &[u32]) {
++        let Some(Ok(activity)) = &mut self.prof_activity else {
++            return;
++        };
++        let Some(Ok(bins)) = &mut activity.bins else {
++            return;
++        };
++        let mut prepared = bins.pending.take().filter(|r| r.role == role).unwrap_or_else(|| Prepared {
++            seq: self.cur_seq,
++            role,
++            table: 0,
++            heap: 0,
++            push_table: None,
++            views: COORDS[role].iter().map(|_| Err("no live preparation for this dispatch")).collect(),
++        });
++        if prepared.push_table.is_some() && prepared.push_table != push.get(TABLE_WORD[role]).copied() {
++            prepared.views.iter_mut().for_each(|v| *v = Err("root table differs from actual push word"));
++        }
++        bins.records[role] = Some(prepared);
++        self.rt_bins_copy(cb, if role == 0 { 0 } else { 2 }, role, Some((buffer, offset)));
++    }
++
++    pub(super) fn rt_bins_producer_after(&self, cb: vk::CommandBuffer) {
++        self.rt_bins_copy(cb, 1, 0, None);
++    }
++
++    fn rt_bins_copy(&self, cb: vk::CommandBuffer, phase: u64, role: usize, scratch: Option<(vk::Buffer, u64)>) {
++        if let Some(Ok(activity)) = &self.prof_activity
++            && let Some(Ok(bins)) = &activity.bins
++            && let Some(r) = &bins.records[role]
++        {
++            bins.copy_phase(self, cb, phase, r, scratch);
++        }
++    }
++}
+diff --git a/greenfield/vkback/src/lib.rs b/greenfield/vkback/src/lib.rs
+index 17ea4ae..352662f 100644
+--- a/greenfield/vkback/src/lib.rs
++++ b/greenfield/vkback/src/lib.rs
+@@ -850,7 +850,7 @@ impl VulkanBackend {
+                 lost: false,
+                 submits: 0,
+                 qpool: vk::QueryPool::null(),
+-                qstats: crate::envc!("VKB_STATS").is_ok_and(|v| v != "p1"),
++                qstats: crate::envc!("VKB_STATS").is_ok_and(|v| v != "p1" && !gpuprof::rt_bins::enabled()),
+                 snap: None,
+                 written: Default::default(),
+                 texback: Default::default(),
+@@ -985,7 +985,8 @@ impl VulkanBackend {
+         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
+         let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
+-        let scratch = self.d.buffer(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true)?;
++        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
++        let scratch = self.d.buffer(SCRATCH_SLOTS * 32, usage | gpuprof::rt_bins::transfer_src(), true)?;
+         self.scratch = Some(scratch);
+         unsafe {
+             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+@@ -2919,7 +2920,7 @@ impl VulkanBackend {
+             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
+             match (direct, indirect) {
+                 (Some((x, y, z)), _) => self.vk.cmd_dispatch(cb, x, y, z),
+-                (_, Some((b, o))) => self.prof_dispatch_indirect(cb, b, o),
++                (_, Some((b, o))) => self.prof_dispatch_indirect(cb, b, o, words),
+                 _ => {}
+             }
+         }
+diff --git a/greenfield/vkback/src/live.rs b/greenfield/vkback/src/live.rs
+index abe7d69..d6a6de5 100644
+--- a/greenfield/vkback/src/live.rs
++++ b/greenfield/vkback/src/live.rs
+@@ -1167,6 +1167,20 @@ impl Live {
+                     self.obj(signature, seq);
+                     self.obj(args, seq);
+                     self.obj(count, seq);
++                    let cache = &mut self.slot_cache;
++                    let table = &self.table;
++                    let objects = &self.objects;
++                    self.be.rt_bins_prepare(seq, |addr| {
++                        let words = cache.get(addr);
++                        let Resolved::View(view) = table.resolve(words) else { return None };
++                        let created = match &view {
++                            frame::views::View::Shader { resource, .. } | frame::views::View::Unordered { resource, .. } => {
++                                Some(objects.get(*resource, seq)?.created)
++                            }
++                            _ => None,
++                        };
++                        Some((words, view, created))
++                    });
+                     self.be.execute_indirect(signature, max, args, offset, count, count_offset)
+                 }
+                 Call::CopyMemory { dst, src, len, flags } => be.copy_memory(dst, src, len, flags),

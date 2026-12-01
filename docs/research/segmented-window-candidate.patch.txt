@@ -1,0 +1,484 @@
+diff --git a/greenfield/umem/src/binds.rs b/greenfield/umem/src/binds.rs
+index 2d9768f..6f368d8 100644
+--- a/greenfield/umem/src/binds.rs
++++ b/greenfield/umem/src/binds.rs
+@@ -38,7 +38,7 @@
+ //! only under the state lock with nothing pending, so a reader never takes a number without the
+ //! lock while a batch it must wait for is unsent (umem-binds.md, "Flushes outside the state lock").
+ 
+-use crate::{bindlog, Memory, Result, State, WIN_SHIFT};
++use crate::{bindlog, lookup::ADDR_LIMIT, Memory, Result, State, WIN_SHIFT};
+ use ash::vk;
+ use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+@@ -47,6 +47,53 @@ use std::sync::Mutex;
+ /// Binds queued before a flush is forced (one vkQueueBindSparse carries them all).
+ const MAX_PENDING: usize = 1024;
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct WindowPart {
++    pub(crate) index: u64,
++    pub(crate) start: u64,
++    pub(crate) offset: u64,
++    pub(crate) len: u64,
++}
++
++impl WindowPart {
++    fn bind(self, start: u64, memory: vk::DeviceMemory, moff: u64) -> vk::SparseMemoryBind {
++        vk::SparseMemoryBind {
++            resource_offset: self.offset,
++            size: self.len,
++            memory,
++            memory_offset: if memory == vk::DeviceMemory::null() { 0 } else { moff + (self.start - start) },
++            flags: vk::SparseMemoryBindFlags::empty(),
++        }
++    }
++}
++
++/// Intersect the guest range with slices of `1 << shift`, each with up to `guard` bytes of
++/// right-hand overlap. A nonzero guard may make the previous slice a target as well. `limit`
++/// bounds the family, not the primary address space of the guest range.
++fn window_parts(start: u64, end: u64, shift: u32, guard: u64, limit: u64) -> impl Iterator<Item = WindowPart> + Clone {
++    let slice = 1u64 << shift;
++    let end = end.min(limit);
++    let first = start.saturating_sub(guard) >> shift;
++    (first..end.div_ceil(slice)).filter_map(move |index| {
++        let base = index << shift;
++        let lo = start.max(base);
++        let hi = end.min(base + slice + guard);
++        (lo < hi).then(|| WindowPart { index, start: lo, offset: lo - base, len: hi - lo })
++    })
++}
++
++pub(crate) fn primary_parts(start: u64, end: u64) -> impl Iterator<Item = WindowPart> + Clone {
++    window_parts(start, end, WIN_SHIFT, 0, ADDR_LIMIT)
++}
++
++/// A pending batch has no overlapping guest ranges, and each target maps guest bytes injectively.
++/// The old pieces of an exact replacement therefore have the same buffer, offset and size.
++fn drop_matching_pending(pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>, parts: impl Iterator<Item = (vk::Buffer, WindowPart)>) {
++    for (buffer, part) in parts {
++        pending.retain(|(b, bind)| !(*b == buffer && bind.resource_offset == part.offset && bind.size == part.len));
++    }
++}
++
+ /// `UMEM_BIND_COALESCE` (ab, default on; `0` = off). Owner: streaming-3. Reason: the title unviews an
+ /// address and views it again before the next flush, and "a range changed twice in one batch" then
+ /// forced a flush of its own: one vkQueueBindSparse per ~75 binds, under the state lock, 744 ms per
+@@ -382,10 +429,18 @@ impl Memory {
+ 
+     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
+     pub(crate) fn queue_bind(&self, st: &mut State, start: usize, len: u64, memory: vk::DeviceMemory, moff: u64) -> Result<()> {
++        let (s, e) = (start as u64, start as u64 + len);
++        let parts = primary_parts(s, e);
++        // Resolve every target before changing pending binds or stale ownership. Even an exact
++        // coalescing replacement must leave its predecessor queued if window creation fails.
++        let mut count = 0;
++        for part in parts.clone() {
++            self.window(st, part.index)?;
++            count += 1;
++        }
+         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {
+             drop_stale(st, start, start + len as usize);
+         }
+-        let (mut s, e) = (start as u64, start as u64 + len);
+         // A range bound twice in one batch is undefined (VUID-VkBindSparseInfo-pBufferBinds): the
+         // earlier binds go first, in a flush of their own. Except (`coalesce`) when the earlier one
+         // is exactly this range: it is replaced (pending ranges never overlap each other, so the
+@@ -394,20 +449,15 @@ impl Memory {
+         if overlap == Some((s, e)) && COALESCE.on() {
+             self.drop_pending(st, s, e);
+             bindlog::coalesced(s, e - s);
+-        } else if overlap.is_some() || st.pending.len() >= MAX_PENDING {
++        } else if overlap.is_some() || (!st.pending.is_empty() && st.pending.len() + count > MAX_PENDING) {
+             let _t = if overlap.is_some() { crate::span!("bind flush: range changed twice") } else { crate::span!("bind flush: batch full") };
+             self.flush_binds(st);
+         }
+         st.pending_ranges.insert(s, e);
+-        while s < e {
+-            let idx = s >> WIN_SHIFT;
+-            let hi = e.min((idx + 1) << WIN_SHIFT);
+-            let w = self.window(st, idx)?;
+-            bindlog::bind(s, hi - s, memory != vk::DeviceMemory::null());
+-            st.pending.push((w.buffer, vk::SparseMemoryBind { resource_offset: s - (idx << WIN_SHIFT), size: hi - s,
+-                memory, memory_offset: if memory == vk::DeviceMemory::null() { 0 } else { moff + (s - start as u64) },
+-                flags: vk::SparseMemoryBindFlags::empty() }));
+-            s = hi;
++        for part in parts {
++            let w = st.windows[&part.index];
++            bindlog::bind(part.start, part.len, memory != vk::DeviceMemory::null());
++            st.pending.push((w.buffer, part.bind(s, memory, moff)));
+         }
+         self.order().mark_dirty();
+         Ok(())
+@@ -416,14 +466,9 @@ impl Memory {
+     /// Removes the queued binds of exactly `[s, e)` (`queue_bind` replaces them).
+     fn drop_pending(&self, st: &mut State, s: u64, e: u64) {
+         st.pending_ranges.remove(&s);
+-        let mut idx = s >> WIN_SHIFT;
+-        while idx << WIN_SHIFT < e {
+-            if let Some(w) = st.windows.get(&idx).map(|w| w.buffer) {
+-                let (lo, hi) = (s.max(idx << WIN_SHIFT) - (idx << WIN_SHIFT), e.min((idx + 1) << WIN_SHIFT) - (idx << WIN_SHIFT));
+-                st.pending.retain(|(b, bind)| !(*b == w && bind.resource_offset >= lo && bind.resource_offset + bind.size <= hi));
+-            }
+-            idx += 1;
+-        }
++        let windows = &st.windows;
++        let parts = primary_parts(s, e).map(|part| (windows[&part.index].buffer, part));
++        drop_matching_pending(&mut st.pending, parts);
+     }
+ 
+     /// Prepares a flush of the queued binds (`prepare`); `send` hands it to the sparse queue.
+@@ -596,6 +641,50 @@ mod tests {
+             flags: vk::SparseMemoryBindFlags::empty() }
+     }
+ 
++    #[test]
++    fn segmented_seam_projects_and_replaces_the_whole_alias_fanout() {
++        const SHIFT: u32 = 31;
++        const W: u64 = 1 << SHIFT;
++        const GUARD: u64 = 1 << 16;
++        const TITLE: u64 = 1 << crate::TITLE_ADDRESS_BITS;
++        let project = |start, end| {
++            let primary = window_parts(start, end, SHIFT, 0, ADDR_LIMIT)
++                .map(|part| (vk::Buffer::from_raw(part.index + 1), part));
++            let flat = window_parts(start, end, SHIFT, GUARD, TITLE)
++                .map(|part| (vk::Buffer::from_raw(part.index + 0x100000), part));
++            primary.chain(flat)
++        };
++        let start = W - GUARD;
++        let end = W + 2 * GUARD;
++        let old = vk::DeviceMemory::from_raw(1);
++        let mut pending = project(start, end).map(|(buf, part)| (buf, part.bind(start, old, GUARD))).collect::<Vec<_>>();
++        let ranges = pending.iter().map(|(buf, bind)| (buf.as_raw(), bind.resource_offset, bind.size, bind.memory_offset)).collect::<Vec<_>>();
++        assert_eq!(ranges, vec![
++            (1, W - GUARD, GUARD, GUARD),
++            (2, 0, 2 * GUARD, 2 * GUARD),
++            (0x100000, W - GUARD, 2 * GUARD, GUARD),
++            (0x100001, 0, 2 * GUARD, 2 * GUARD),
++        ]);
++
++        // A bind starting on the right still appears in the previous flat buffer's guard.
++        let right = project(W, W + GUARD).map(|(buf, part)| (buf.as_raw(), part.offset)).collect::<Vec<_>>();
++        assert_eq!(right, vec![(2, 0), (0x100000, W), (0x100001, 0)]);
++        let other_start = end;
++        let adjacent = project(other_start, other_start + GUARD).map(|(buf, part)| (buf, part.bind(other_start, old, 4 * GUARD)));
++        pending.extend(adjacent);
++        drop_matching_pending(&mut pending, project(start, end));
++        assert_eq!(pending.len(), 2, "exact replacement keeps both adjacent targets");
++        pending.extend(project(start, end).map(|(buf, part)| (buf, part.bind(start, vk::DeviceMemory::null(), GUARD))));
++        assert_eq!(pending.len(), 6);
++        assert!(pending[2..].iter().all(|(_, bind)| bind.memory.is_null() && bind.memory_offset == 0));
++
++        let high = 1u64 << 41;
++        let host = project(high - GUARD, high + GUARD).map(|(buf, part)| (buf.as_raw(), part.offset)).collect::<Vec<_>>();
++        assert_eq!(host, vec![(high / W, W - GUARD), (high / W + 1, 0)]);
++        let tail = project(TITLE - GUARD, TITLE + GUARD).map(|(buf, part)| (buf.as_raw(), part.offset, part.len)).collect::<Vec<_>>();
++        assert_eq!(tail, vec![(64, W - GUARD, GUARD), (65, 0, GUARD), (0x10003f, W - GUARD, GUARD)]);
++    }
++
+     fn order() -> Order {
+         Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+     }
+diff --git a/greenfield/umem/src/lib.rs b/greenfield/umem/src/lib.rs
+index 961a7a6..bcd2417 100644
+--- a/greenfield/umem/src/lib.rs
++++ b/greenfield/umem/src/lib.rs
+@@ -155,7 +155,7 @@ pub struct Extent {
+     pub memory: vk::DeviceMemory,
+     pub memory_offset: u64,
+     pub buffer: vk::Buffer,
+-    /// Same as `memory_offset` (the buffer is bound at 0 of its memory).
++    /// Offset in this primary sparse buffer, independent of the offset in the backing memory.
+     pub buffer_offset: u64,
+     pub device_address: u64,
+ }
+@@ -187,7 +187,7 @@ pub struct GpuLocation {
+     pub buffer: vk::Buffer,
+     pub offset: u64,
+     pub device_address: u64,
+-    /// Bytes from the address to the end of the mapping it hit.
++    /// Bytes remaining in this buffer (`locate` to the record's end, `locate_span` may extend it).
+     pub remaining: u64,
+ }
+ 
+@@ -282,13 +282,17 @@ struct BlockState {
+ 
+ struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: Vec<Option<(u32, Kind)>> }
+ 
+-/// `run`: bytes from the mapping's start that stay one GPU range (it and the mappings that follow at
+-/// the following CPU addresses and chunk offsets); the lookup record holds a copy (`RecordData::run`).
++/// `run`: bytes from the mapping's start that stay consecutive in guest addresses and within one
++/// backing chunk. Every lookup record holds the remainder from its own start (`RecordData::run`).
+ /// `cpu`: the range is mapped for the CPU too (`map_fd` at its title address); false: a GPU-only view
+ /// ([`Memory::pool_view_gpu_only`]), bound on the GPU with nothing mapped for the CPU (the caller's
+ /// reservation stays as it was).
+ struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool }
+ 
++fn record_run(mapping_start: u64, mapping_run: u64, record_start: u64) -> u64 {
++    mapping_run - (record_start - mapping_start)
++}
++
+ /// `UMEM_LAZY_UNBIND`: a title range unviewed but still bound on the GPU (`State::stale`, by start).
+ #[derive(Clone)]
+ pub(crate) struct Stale {
+@@ -994,13 +998,28 @@ impl Memory {
+         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+         // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
+         let bias = da.wrapping_sub(idx << WIN_SHIFT);
+-        let old = self.device_bias.swap(bias, std::sync::atomic::Ordering::Relaxed);
+-        if old != 0 && old != bias { return Err(Error::Setup("sparse windows got inconsistent device biases".into())); }
++        // Window creation is serialized by state. A failed reservation must not change the bias
++        // previously published for live addresses.
++        let old = self.device_bias.load(Relaxed);
++        if da == 0 || (old != 0 && old != bias) {
++            unsafe { self.device.destroy_buffer(buffer, None) };
++            return Err(Error::Setup(format!("sparse window {idx:#x} at {da:#x} has invalid/inconsistent bias {bias:#x} (previous {old:#x})")));
++        }
++        if old == 0 { self.device_bias.store(bias, Relaxed); }
+         let w = Window { buffer, da };
+         st.windows.insert(idx, w);
+         Ok(w)
+     }
+ 
++    /// Reserve every primary before the caller edits CPU mappings or publishes bind/lookup state.
++    /// Successfully reserved windows remain empty on failure and can be reused by a retry.
++    fn reserve_primary_range(&self, st: &mut State, start: usize, len: u64) -> Result<()> {
++        for part in binds::primary_parts(start as u64, start as u64 + len) {
++            self.window(st, part.index)?;
++        }
++        Ok(())
++    }
++
+     /// Enter a mapping into the lookup (and queue its bind).
+     fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool) -> Result<()> {
+         let _t = crate::span!("book insert_mapping");
+@@ -1008,21 +1027,22 @@ impl Memory {
+         // The run goes on into the mapping that follows if it is the chunk's next bytes (a run is always committed
+         // memory in one chunk: `memory_of`; `locate_span` looks further only for a view longer than it).
+         let run = len + st.maps.get(&(start + len as usize)).filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len).map_or(0, |n| n.run);
+-        let (mut s, e) = (start as u64, start as u64 + len);
+-        while s < e {
+-            let idx = s >> WIN_SHIFT;
+-            let hi = e.min((idx + 1) << WIN_SHIFT);
+-            let w = self.window(st, idx)?;
+-            // (A mapping across a window boundary gives its second record the mapping's run, an
+-            // overestimate by the first record's length; `locate_span` cuts at the window's end.)
++        for part in binds::primary_parts(start as u64, start as u64 + len) {
++            let w = st.windows[&part.index];
+             let c = &st.chunks[&chunk];
+-            let off = chunk_off + (s - start as u64);
++            let delta = part.start - start as u64;
++            let off = chunk_off + delta;
+             let _l = crate::span!("book lookup insert");
+-            let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
+-                buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: c.device_address + off,
+-                memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
+-            recs.push((rec, s, hi - s));
+-            s = hi;
++            let rec = self.lookup.insert(RecordData { start: part.start, len: part.len, buffer: vk::Handle::as_raw(w.buffer),
++                buffer_offset: part.offset, device_base: w.da, run: record_run(start as u64, run, part.start), backing: c.device_address + off,
++                memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 });
++            match rec {
++                Ok(rec) => recs.push((rec, part.start, part.len)),
++                Err(e) => {
++                    for (rec, s, len) in recs { self.lookup.remove(rec, s, len); }
++                    return Err(Error::Invalid(e));
++                }
++            }
+         }
+         crate::timeline::mapped(start as u64, len);
+         if bind {
+@@ -1106,8 +1126,8 @@ impl Memory {
+             }
+             let m = st.maps.get_mut(&ms).unwrap();
+             m.run = run;
+-            for &(r, _, _) in &m.recs {
+-                self.lookup.set_run(r, run);
++            for &(r, rs, _) in &m.recs {
++                self.lookup.set_run(r, record_run(ms as u64, run, rs));
+             }
+             next = Some((m.chunk, m.chunk_off, run));
+             st.stats.run_updates += 1;
+@@ -1117,7 +1137,7 @@ impl Memory {
+ 
+     fn check_range(addr: usize, len: u64) -> Result<()> {
+         if addr as u64 % PAGE != 0 || len % PAGE != 0 || len == 0 { return Err(Error::Invalid("address and length must be 4 KiB aligned, length > 0")); }
+-        if addr as u64 + len > ADDR_LIMIT { return Err(Error::Invalid("address above 2^48")); }
++        if (addr as u64).checked_add(len).is_none_or(|end| end > ADDR_LIMIT) { return Err(Error::Invalid("address above 2^48")); }
+         Ok(())
+     }
+ 
+@@ -1213,28 +1233,30 @@ impl Memory {
+         !slow
+     }
+ 
+-    /// Bytes from `cpu` on that are one GPU range over committed memory in `locate`'s buffer: the mappings that follow
+-    /// in the same buffer object at the following offsets (the record's `run`, kept by `set_runs_before`). Sparse
+-    /// mode can reach further (`locate_span` with a length). `locate`'s `remaining` ends at the first
++    /// Bytes from `cpu` on that are consecutive in both the backing chunk and `locate`'s buffer.
++    /// `locate_span` can reach more backing chunks within the same buffer. `locate`'s `remaining` ends at the first
+     /// mapping's end (pool views are 64 KiB mappings). Lock-free: it ran per buffer view write on the renderer
+     /// thread, and through the state lock and the mapping tree it cost 8.5 % of that thread (perf-2 p16).
+     #[inline]
+     pub fn span_of(&self, cpu: usize) -> Option<u64> {
+         let d = self.lookup.get(cpu as u64)?;
+-        Some(d.run - (cpu as u64 - d.start))
++        let delta = cpu as u64 - d.start;
++        Some((d.run - delta).min(WIN_SIZE - (d.buffer_offset + delta)))
+     }
+ 
+-    /// `locate`, with `remaining` reaching as far as `span_of` when `len` goes past the first mapping:
+-    /// one lookup for both.
++    /// `locate`, extending `remaining` over consecutive mappings as needed for `len`, within one
++    /// real buffer. A hole or the buffer end may leave less than `len`. Not a numeric BDA range proof.
+     #[inline]
+     pub fn locate_span(&self, cpu: usize, len: u64) -> Option<GpuLocation> {
+         let d = self.lookup.get(cpu as u64)?;
+         let delta = cpu as u64 - d.start;
+         let offset = d.buffer_offset + delta;
++        let buffer_remaining = WIN_SIZE - offset;
+         let mut remaining = d.len - delta;
+-        if len > remaining {
+-            let run = d.run - delta;
+-            remaining = remaining.max(if len > run { self.committed_from(cpu, len) } else { run });
++        let want = len.min(buffer_remaining);
++        if want > remaining {
++            let run = (d.run - delta).min(buffer_remaining);
++            remaining = if want > run { Self::committed_from(&self.lookup, d, cpu as u64, want, buffer_remaining) } else { run };
+         }
+         Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset, device_address: d.device_base + offset, remaining })
+     }
+@@ -1249,19 +1271,15 @@ impl Memory {
+     /// under the state lock before: 5.4 % of the renderer thread in the world (perf5 f1, whole-buffer views over
+     /// pools), and the lock is the one title threads map under. A record read while its mapping is replaced reads as
+     /// a hole, as `locate` and `span_of` do.
+-    fn committed_from(&self, cpu: usize, len: u64) -> u64 {
+-        let cpu = cpu as u64;
+-        let win = WIN_SIZE - (cpu & (WIN_SIZE - 1));
+-        let want = len.min(win);
+-        let Some(d) = self.lookup.get(cpu) else { return 0 };
+-        let mut end = d.start + d.run;
++    fn committed_from(lookup: &Lookup, first: RecordData, cpu: u64, want: u64, buffer_remaining: u64) -> u64 {
++        let mut end = first.start + first.run;
+         while end - cpu < want {
+-            match self.lookup.get(end) {
+-                Some(n) if n.start == end => end = n.start + n.run,
++            match lookup.get(end) {
++                Some(n) if n.start == end && n.buffer == first.buffer => end = n.start + n.run,
+                 _ => break,
+             }
+         }
+-        (end - cpu).min(win)
++        (end - cpu).min(buffer_remaining)
+     }
+ 
+     /// Where the bytes at `cpu` live: (backing address, bytes left in the mapping). The backing address is the
+@@ -1337,3 +1355,31 @@ mod host_range_tests {
+         assert!(!st.in_host(w, 0x30001) && !st.in_host(w - 0x1000, 0x2000));
+     }
+ }
++
++#[cfg(test)]
++mod segmented_run_tests {
++    use super::*;
++
++    #[test]
++    fn split_record_run_cannot_jump_over_a_committed_hole() {
++        const W: u64 = 1 << 31;
++        let lookup = Lookup::new();
++        let mapping_start = W - 2 * PAGE;
++        let run = 4 * PAGE;
++        let rec = |start, len, buffer, buffer_offset, run, memory, memory_off| RecordData {
++            start, len, buffer, buffer_offset, device_base: 0, run, backing: 0,
++            memory, memory_off, memory_size: 16 * PAGE, kind: 0,
++        };
++        let left = rec(mapping_start, 2 * PAGE, 1, W - 2 * PAGE, run, 1, 0);
++        let right = rec(W, 2 * PAGE, 2, 0, record_run(mapping_start, run, W), 1, 2 * PAGE);
++        let after_hole = rec(W + 4 * PAGE, PAGE, 2, 4 * PAGE, PAGE, 2, 0);
++        lookup.insert(left).unwrap();
++        lookup.insert(right).unwrap();
++        lookup.insert(after_hole).unwrap();
++        let first = lookup.get(W).unwrap();
++        assert_eq!(Memory::committed_from(&lookup, first, W, 5 * PAGE, W), 2 * PAGE);
++        // The same lookup/geometry demonstrates the failure when every record stores the whole run.
++        assert_eq!(Memory::committed_from(&lookup, RecordData { run, ..first }, W, 5 * PAGE, W), 5 * PAGE);
++        assert_eq!(Memory::committed_from(&lookup, left, mapping_start, 2 * PAGE, 2 * PAGE), 2 * PAGE);
++    }
++}
+diff --git a/greenfield/umem/src/lookup.rs b/greenfield/umem/src/lookup.rs
+index 834ab9a..3709bbf 100644
+--- a/greenfield/umem/src/lookup.rs
++++ b/greenfield/umem/src/lookup.rs
+@@ -36,9 +36,9 @@ pub struct RecordData {
+     pub buffer_offset: u64,
+     /// Device address of the buffer's first byte.
+     pub device_base: u64,
+-    /// Bytes from `start` that stay one GPU range in `buffer`: this mapping and the ones that
+-    /// follow it at the following CPU addresses and buffer offsets (`Memory::span_of`), so at
+-    /// least `len`. Kept by the writer (`set_run`) as neighbours come and go.
++    /// Bytes from this record's `start` that continue at adjacent guest addresses and contiguous
++    /// offsets of the same backing chunk. At least `len`; may cross a sparse buffer boundary.
++    /// Kept by the writer (`set_run`) as neighbours come and go.
+     pub run: u64,
+     /// Backing address of `start`: the device address of these bytes in their buffer object (chunk),
+     /// the same for every view of the same pages (`Memory::backing_of`).
+diff --git a/greenfield/umem/src/mapping.rs b/greenfield/umem/src/mapping.rs
+index 11efeb7..1480056 100644
+--- a/greenfield/umem/src/mapping.rs
++++ b/greenfield/umem/src/mapping.rs
+@@ -30,7 +30,6 @@
+ use crate::lockwait;
+ use crate::lookup::PAGE;
+ use crate::{map_fd, map_none, os_err, Block, BlockState, Error, Extent, Kind, Memory, Pool, PoolState, Prot, Result, State};
+-use crate::{WIN_SHIFT, WIN_SIZE};
+ use std::collections::BTreeSet;
+ use std::sync::atomic::Ordering::Relaxed;
+ use std::sync::MutexGuard;
+@@ -138,6 +137,7 @@ impl Memory {
+         if st.maps.range(..end).next_back().map(|(&s, m)| s + m.len as usize > addr).unwrap_or(false) {
+             return Err(Error::Overlap);
+         }
++        self.reserve_primary_range(&mut st, addr, len)?;
+         let (kind_got, extents) = unsafe {
+             match self.alloc_extents(&mut st, kind, len) {
+                 Ok(e) => (kind, e),
+@@ -185,13 +185,15 @@ impl Memory {
+         st.blocks.insert(id, BlockState { kind: kind_got, extents: Vec::new(), mappings: BTreeSet::new() });
+         let mut out = Vec::new();
+         for x in &extents {
+-            self.insert_mapping(&mut st, addr + x.block_off as usize, x.len, id, x.chunk, x.chunk_off, true, true)?;
+-            let c = &st.chunks[&x.chunk];
+-            let (memory, memory_offset) = (c.memory, x.chunk_off);
+-            let t = (addr + x.block_off as usize) as u64;
+-            let w = st.windows[&(t >> WIN_SHIFT)];
+-            let (buffer, buffer_offset, device_address) = (w.buffer, t & (WIN_SIZE - 1), w.da + (t & (WIN_SIZE - 1)));
+-            out.push(Extent { block_offset: x.block_off, len: x.len, memory, memory_offset, buffer, buffer_offset, device_address });
++            let start = addr as u64 + x.block_off;
++            self.insert_mapping(&mut st, start as usize, x.len, id, x.chunk, x.chunk_off, true, true)?;
++            let memory = st.chunks[&x.chunk].memory;
++            for part in crate::binds::primary_parts(start, start + x.len) {
++                let delta = part.start - start;
++                let w = st.windows[&part.index];
++                out.push(Extent { block_offset: x.block_off + delta, len: part.len, memory, memory_offset: x.chunk_off + delta,
++                    buffer: w.buffer, buffer_offset: part.offset, device_address: w.da + part.offset });
++            }
+         }
+         st.blocks.get_mut(&id).unwrap().extents = extents;
+         Ok(Block { id, kind: kind_got, requested, addr, len, extents: out })
+@@ -247,6 +249,7 @@ impl Memory {
+             }
+             pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), st.chunks[&x.chunk].fd));
+         }
++        self.reserve_primary_range(&mut st, at, len)?;
+         let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
+         drop(held);
+         drop(st);
+@@ -433,6 +436,7 @@ impl Memory {
+             if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
+                 break Err(Error::Invalid("pool view outside pool / unaligned offset"));
+             }
++            if let Err(e) = self.reserve_primary_range(&mut st, at, len) { break Err(e); }
+             let (first, last) = ((offset / cs) as usize, ((offset + len - 1) / cs) as usize);
+             let missing: Vec<usize> = (first..=last)
+                 .filter(|&i| st.pools[&pool.0].backing[i].is_none() && !made.iter().any(|m| m.0 == i))

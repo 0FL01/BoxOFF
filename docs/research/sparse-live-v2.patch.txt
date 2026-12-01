@@ -1,0 +1,850 @@
+diff --git a/greenfield/umem/src/binds.rs b/greenfield/umem/src/binds.rs
+index 2d9768f0a7af68dce0069a65072fd8d96e02fd88..56d1a3f6eccf81b7a75ca465ad55cf12442485b6 100644
+--- a/greenfield/umem/src/binds.rs
++++ b/greenfield/umem/src/binds.rs
+@@ -37,11 +37,13 @@
+ //! before it returns a number. `dirty` stays set until every prepared batch is sent, and is cleared
+ //! only under the state lock with nothing pending, so a reader never takes a number without the
+ //! lock while a batch it must wait for is unsent (umem-binds.md, "Flushes outside the state lock").
++//! A failed call ends this order: its serial is never published and the graveyard stays charged.
++//! Readers get the original error unless the owner configured process termination at the sender.
+ 
+ use crate::{bindlog, Memory, Result, State, WIN_SHIFT};
+-use ash::vk;
++use ash::{prelude::VkResult, vk};
+ use std::collections::VecDeque;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ /// Binds queued before a flush is forced (one vkQueueBindSparse carries them all).
+@@ -102,8 +104,10 @@ pub(crate) fn merge_adjacent(binds: &mut Vec<vk::SparseMemoryBind>) {
+ pub(crate) struct Order {
+     /// Signalled by each flush with its number.
+     tl: vk::Semaphore,
+-    /// Number of the last flush handed to the sparse queue (its vkQueueBindSparse returned).
++    /// Number of the last flush accepted by the sparse queue (vkQueueBindSparse returned success).
+     queued: AtomicU64,
++    /// First vkQueueBindSparse error (raw VkResult, zero while healthy). Written under `sending`.
++    failure: AtomicI32,
+     /// Number of the last flush prepared (`prepare`, under the state lock); `queued <= taken`,
+     /// the ones between wait in `outbox`.
+     taken: AtomicU64,
+@@ -152,8 +156,10 @@ impl Drop for SendAfter<'_> {
+             // The sender thread sends it (it was woken when the flush was prepared): the title's
+             // mapping thread does not wait in vkQueueBindSparse.
+             if o.sender.get().is_some() { return; }
+-            if o.queued.load(Ordering::Acquire) != o.taken.load(Ordering::Acquire) {
+-                self.0.send(false);
++            if o.queued.load(Ordering::Acquire) != o.taken.load(Ordering::Acquire) && o.check().is_ok() {
++                // A destructor cannot change the mapping result. `send` logs and latches the
++                // failure for subsequent readers even when this is the only sender.
++                let _ = self.0.send(false);
+             }
+         }
+     }
+@@ -178,7 +184,7 @@ impl Order {
+     pub(crate) fn new(device: &ash::Device) -> Result<Order> {
+         let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+         let tl = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None)? };
+-        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
++        Ok(Order { tl, queued: 0.into(), failure: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
+     }
+ 
+     pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
+@@ -190,19 +196,44 @@ impl Order {
+         if let Some(t) = self.sender.get() { t.unpark(); }
+     }
+ 
+-    /// The flush number a reader may wait for without the state lock, or None: binds are queued or
+-    /// a flush is prepared and not sent, so the reader prepares and sends (`bind_wait`).
++    pub(crate) fn check(&self) -> VkResult<()> {
++        match vk::Result::from_raw(self.failure.load(Ordering::Acquire)) {
++            vk::Result::SUCCESS => Ok(()),
++            e => Err(e),
++        }
++    }
++
++    /// A clean order has no failure: a failed serial leaves `queued < taken` and `dirty` set.
++    /// A dirty reader must enter `send`, which serializes with the sender's failure handling.
+     fn published(&self) -> Option<u64> {
+-        (!self.dirty.load(Ordering::Acquire)).then(|| self.queued.load(Ordering::Acquire))
++        if !self.dirty.load(Ordering::Acquire) {
++            return Some(self.queued.load(Ordering::Acquire));
++        }
++        None
+     }
+ 
+-    /// Flush `n` was handed to the queue and nothing else is pending (under the state lock): its
+-    /// number first, then the flag, so a reader that sees the flag clear finds the number
+-    /// (`published`). The other order let a reader on another thread take the previous number
+-    /// during the 2-7 ms call and submit work the flush's unbinds did not wait for (streaming.md,
+-    /// hand-off 4). The caller checked that every prepared flush is sent (`queued == taken`).
+-    fn publish(&self, n: u64) {
++    /// The sender holds `sending` and has checked the order. The first failure leaves a gap,
++    /// so neither this batch nor a later one can advance `queued`.
++    fn record_batch_result(&self, n: u64, result: VkResult<()>) -> VkResult<()> {
++        if let Err(e) = result {
++            self.failure.store(e.as_raw(), Ordering::Release);
++            return Err(e);
++        }
+         self.queued.store(n, Ordering::Release);
++        Ok(())
++    }
++
++    /// Snapshot the accepted prefix before looking at the driver counter. If a call is in
++    /// flight or fails during a reap, its value cannot establish retirement even if observed.
++    fn reap_limit(&self) -> Option<u64> {
++        self.check().ok()?;
++        Some(self.queued.load(Ordering::Acquire))
++    }
++
++    /// The caller holds state, found nothing pending, and read `queued == taken` with acquire
++    /// ordering. Clear the flag after that read, so a reader that sees it clear sees the accepted
++    /// number too (`published`). Clearing before the call returned let readers skip unbinds.
++    fn mark_clean(&self) {
+         self.dirty.store(false, Ordering::Release);
+     }
+ }
+@@ -275,14 +306,16 @@ impl Memory {
+     /// mapping operation prepares. Holds the memory weakly: the thread ends with it.
+     pub fn start_bind_sender(self: &std::sync::Arc<Self>) {
+         let o = self.order();
+-        if o.sender.get().is_some() { return; }
++        if o.sender.get().is_some() || o.check().is_err() { return; }
+         let weak = std::sync::Arc::downgrade(self);
+         let t = std::thread::Builder::new().name("umem-binds".into()).spawn(move || loop {
+             {
+                 let Some(m) = weak.upgrade() else { return };
+                 let o = m.order();
++                if o.check().is_err() { return; }
+                 if lazy_unbind_on() {
+                     let mut st = crate::lockwait::lock(&m.state).unwrap();
++                    if o.check().is_err() { return; }
+                     m.expire_stale(&mut st);
+                 }
+                 if o.published().is_none() {
+@@ -290,7 +323,7 @@ impl Memory {
+                         let mut st = crate::lockwait::lock(&m.state).unwrap();
+                         m.flush_binds(&mut st);
+                     }
+-                    m.send(true);
++                    if m.send(true).is_err() { return; }
+                     continue; // what was queued during the call goes in the next one, without a park
+                 }
+             }
+@@ -323,7 +356,8 @@ impl Memory {
+ 
+     /// What a submission that touches title memory waits for (stage ALL_COMMANDS): umem's bind
+     /// timeline at the last flush, after flushing what is queued. None: nothing to wait for.
+-    pub fn bind_wait(&self) -> Option<(vk::Semaphore, u64)> {
++    /// Returns the original sparse-bind error once the order has failed, if not configured fatal.
++    pub fn bind_wait(&self) -> VkResult<Option<(vk::Semaphore, u64)>> {
+         let o = self.order();
+         let n = match o.published() {
+             Some(n) => n,
+@@ -335,19 +369,19 @@ impl Memory {
+                     let mut st = crate::lockwait::lock(&self.state).unwrap();
+                     self.flush_binds(&mut st);
+                 }
+-                self.send(true);
++                self.send(true)?;
+                 o.queued.load(Ordering::Acquire)
+             }
+         };
+-        (n > 0).then_some((o.tl, n))
++        Ok((n > 0).then_some((o.tl, n)))
+     }
+ 
+     /// vkQueueSubmit of `cbs` after the binds queued so far (`bind_wait`, stage ALL_COMMANDS),
+     /// signalling `signal` (a timeline value); a value of the reader's timeline is published
+-    /// (`reader_submitted`) once the call returned. The single path for every submission that
++    /// (`reader_submitted`) only after vkQueueSubmit succeeds. The single path for submissions that
+     /// touches title memory; the caller holds its queue's lock.
+-    pub fn queue_submit(&self, queue: vk::Queue, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
+-        let w = self.bind_wait();
++    pub fn queue_submit(&self, queue: vk::Queue, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> VkResult<()> {
++        let w = self.bind_wait()?;
+         let (ws, wv) = match w { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
+         let st = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+         let (ss, sv) = match signal { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
+@@ -361,11 +395,12 @@ impl Memory {
+         Ok(())
+     }
+ 
+-    /// Waits on the CPU until every queued bind ran (tests, teardown). False on timeout.
+-    pub fn wait_binds(&self, timeout_ns: u64) -> bool {
+-        let Some((tl, n)) = self.bind_wait() else { return true };
++    /// Waits on the CPU until every queued bind ran. Returns a sparse-bind or wait error,
++    /// including `VK_TIMEOUT` if the accepted frontier has not completed in time.
++    pub fn wait_binds(&self, timeout_ns: u64) -> VkResult<()> {
++        let Some((tl, n)) = self.bind_wait()? else { return Ok(()) };
+         let (s, v) = ([tl], [n]);
+-        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }.is_ok()
++        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }
+     }
+ 
+     /// Waits for submitted device work while excluding the sparse sender's queue calls.
+@@ -382,6 +417,9 @@ impl Memory {
+ 
+     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
+     pub(crate) fn queue_bind(&self, st: &mut State, start: usize, len: u64, memory: vk::DeviceMemory, moff: u64) -> Result<()> {
++        // A CPU mapping operation admitted before failure can still finish its bookkeeping;
++        // removals can still unmap on the CPU. Reader submit/wait reports the failed GPU order.
++        if self.order().check().is_err() { return Ok(()); }
+         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {
+             drop_stale(st, start, start + len as usize);
+         }
+@@ -438,16 +476,16 @@ impl Memory {
+     /// threads' waits at pool_view's lock 0.3-3.4 s). `send` makes the calls, without the lock.
+     fn prepare(&self, st: &mut State, force: bool) {
+         let o = self.order();
++        if o.check().is_err() { return; }
+         {
+             let _t = crate::span!("bind flush: reap");
+             self.reap(st);
+         }
+         if st.pending.is_empty() && !force {
+-            // Nothing queued: the flag may go once every prepared flush was sent (each publish
+-            // runs under this lock, after the check).
++            // Nothing queued: the flag may go once every prepared flush was accepted.
+             let taken = o.taken.load(Ordering::Acquire);
+             if o.queued.load(Ordering::Acquire) == taken {
+-                o.publish(taken);
++                o.mark_clean();
+             }
+             return;
+         }
+@@ -481,14 +519,15 @@ impl Memory {
+     /// `bind_wait`); else return at once if another thread is sending (the mapping operations, whose
+     /// flushes then go out with that thread's or the next reader's). Then, under the state lock,
+     /// the flag is cleared if nothing is pending and everything prepared is sent.
+-    pub(crate) fn send(&self, wait: bool) {
++    fn send(&self, wait: bool) -> VkResult<()> {
+         let o = self.order();
+         {
+             let _s = if wait {
+                 crate::lockwait::lock(&o.sending).unwrap()
+             } else {
+-                match o.sending.try_lock() { Ok(g) => g, Err(_) => return }
++                match o.sending.try_lock() { Ok(g) => g, Err(_) => return o.check() }
+             };
++            o.check()?;
+             loop {
+                 let Some(b) = crate::lockwait::lock(&o.outbox).unwrap().pop_front() else { break };
+                 let infos: Vec<_> = b.groups.iter().map(|(buf, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*buf).binds(v)).collect();
+@@ -499,28 +538,27 @@ impl Memory {
+                     let _t = crate::span!("bind flush: vkQueueBindSparse");
+                     unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
+                 };
+-                if let Err(e) = r {
+-                    // The later flushes wait for this number: it is signalled without the binds, so
+-                    // the chain goes on; the binds are lost, logged with their count (rule 5). A failing call
+-                    // here is a lost device in practice.
+-                    self.log(&format!("sparse flush {} failed ({e}): {} binds dropped, its number signalled without them", b.n, b.sent));
+-                    let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
+-                    let bare = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).signal_semaphores(&sig).push_next(&mut tsi)];
+-                    if let Err(e) = unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bare, vk::Fence::null()) } {
+-                        self.log(&format!("sparse flush {}: the bare signal failed too ({e})", b.n));
++                if let Err(e) = o.record_batch_result(b.n, r) {
++                    // Keep the sparse queue lock. A reader needing this flush must not return to
++                    // vkback's device-loss cleanup with a rejection on a potentially live GPU.
++                    if self.cfg.fail_stop_on_sparse_bind_error {
++                        crate::loud::VulkanFailure::SparseBind.terminate(e);
+                     }
++                    drop(_s);
++                    self.log(&format!("sparse flush {} failed ({e}, {} binds); sparse order stopped", b.n, b.sent));
++                    return Err(e);
+                 }
+-                o.queued.store(b.n, Ordering::Release);
+                 bindlog::flushed(infos.len(), b.n, b.after, b.queued, b.sent);
+             }
+         }
+-        if o.published().is_none() {
++        if o.dirty.load(Ordering::Acquire) {
+             let st = crate::lockwait::lock(&self.state).unwrap();
+             let taken = o.taken.load(Ordering::Acquire);
+             if st.pending.is_empty() && o.queued.load(Ordering::Acquire) == taken {
+-                o.publish(taken);
++                o.mark_clean();
+             }
+         }
++        o.check()
+     }
+ 
+     /// For the mapping operations: sends what they prepared once they return (`send(false)`), after
+@@ -547,7 +585,8 @@ impl Memory {
+     pub(crate) fn reap(&self, st: &mut State) {
+         let o = self.order();
+         if st.graveyard.is_empty() { return; }
+-        let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
++        let Some(accepted) = o.reap_limit() else { return };
++        let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0).min(accepted);
+         // No reader registered: nothing records against umem's memory (tests, teardown).
+         let reader = o.reader.load(Ordering::Acquire);
+         let read = if reader == 0 { u64::MAX } else {
+@@ -559,30 +598,34 @@ impl Memory {
+         while i < st.graveyard.len() {
+             let d = &st.graveyard[i];
+             if !d.ready(done, read) { i += 1; continue; }
+-            let d = st.graveyard.swap_remove(i);
+-            self.free_dead(d);
++            let Dead { charge, fd, buffer, memory, .. } = st.graveyard.swap_remove(i);
++            self.free_backing(charge, fd, buffer, memory);
+         }
+     }
+ 
+     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
+     pub fn buried(&self) -> usize { crate::lockwait::lock(&self.state).unwrap().graveyard.len() }
+ 
+-    /// Teardown: everything buried is freed (the device is idle).
+-    pub(crate) unsafe fn reap_all(&self, st: &mut State) {
+-        for d in st.graveyard.drain(..) {
+-            self.free_dead(d);
++    /// Teardown after device-idle or device loss, and after destroying the sparse windows.
++    pub(crate) unsafe fn free_all_backing(&self, st: &mut State) {
++        for Dead { charge, fd, buffer, memory, .. } in st.graveyard.drain(..) {
++            self.free_backing(charge, fd, buffer, memory);
++        }
++        for (_, mut c) in st.chunks.drain() {
++            self.lock_lifecycle().retire(&mut c.charge);
++            self.free_backing(c.charge, c.fd, c.buffer, c.memory);
+         }
+     }
+ 
+     /// Called with state held, after both timeline guards (or device-idle teardown). No new backing
+     /// or GPU wait is needed to free. Driver sampling cannot race this umem destruction.
+-    fn free_dead(&self, d: Dead) {
+-        self.lock_lifecycle().release_after(d.charge, || unsafe {
+-            libc::close(d.fd);
+-            self.device.destroy_buffer(d.buffer, None);
+-            self.device.free_memory(d.memory, None);
++    fn free_backing(&self, charge: crate::lifecycle::Charge, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory) {
++        self.lock_lifecycle().release_after(charge, || unsafe {
++            libc::close(fd);
++            self.device.destroy_buffer(buffer, None);
++            self.device.free_memory(memory, None);
+         });
+-        bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
++        bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(memory)));
+     }
+ }
+ 
+@@ -597,7 +640,26 @@ mod tests {
+     }
+ 
+     fn order() -> Order {
+-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
++        Order { tl: vk::Semaphore::null(), queued: 0.into(), failure: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
++    }
++
++    #[test]
++    fn rejected_batch_leaves_no_reader_or_retirement_frontier() {
++        let o = order();
++        // Model the sender's attempts at 1 and 2, with a third batch prepared behind them.
++        let _sending = o.sending.lock().unwrap();
++        o.taken.store(3, Ordering::Release);
++        o.mark_dirty();
++        assert_eq!(o.record_batch_result(1, Ok(())), Ok(()));
++        assert_eq!(o.published(), None, "reader must take the flush path");
++        assert_eq!(o.reap_limit(), Some(1), "a higher counter would not authorize retirement");
++
++        let failure = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
++        assert_eq!(o.record_batch_result(2, Err(failure)), Err(failure));
++        assert_eq!(o.queued.load(Ordering::Acquire), 1);
++        assert_eq!(o.check(), Err(failure), "next sender cannot attempt batch 3");
++        assert_eq!(o.published(), None, "reader must take the same checked sending path");
++        assert_eq!(o.reap_limit(), None, "no runtime retirement after the failure");
+     }
+ 
+     #[test]
+@@ -620,16 +682,17 @@ mod tests {
+ 
+     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
+     /// reader's `bind_wait` on another: while the call runs, the reader must not get a number without
+-    /// the lock, and after the publish it must get the flush's own.
++    /// the lock, and after publishing it must get the flush's own.
+     #[test]
+     fn a_reader_never_skips_a_flush_in_its_call() {
+         let o = order();
+         assert_eq!(o.published(), Some(0));
+         o.mark_dirty(); // queue_bind
+         assert_eq!(o.published(), None, "binds queued: the reader flushes them under the lock");
+-        // flush: pending taken, vkQueueBindSparse running (the state lock held) ...
++        // flush: pending taken, vkQueueBindSparse running (the sending lock held) ...
+         assert_eq!(o.published(), None, "during the call the reader waits for the lock, not for flush 0");
+-        o.publish(1);
++        o.record_batch_result(1, Ok(())).unwrap();
++        o.mark_clean();
+         assert_eq!(o.published(), Some(1));
+         // Readers on other threads: whenever the flag reads clear, the number is the published one.
+         let o = std::sync::Arc::new(order());
+@@ -637,7 +700,8 @@ mod tests {
+         let writer = std::thread::spawn(move || {
+             for n in 1..=20_000u64 {
+                 w.mark_dirty();
+-                w.publish(n);
++                w.record_batch_result(n, Ok(())).unwrap();
++                w.mark_clean();
+             }
+         });
+         let mut last = 0;
+diff --git a/greenfield/umem/src/lib.rs b/greenfield/umem/src/lib.rs
+index 660729f2826b1aac930a079b45af13b3ed8a9d0c..06b4d6506a1d12b5edf70ea341b2bbf1abefe4a1 100644
+--- a/greenfield/umem/src/lib.rs
++++ b/greenfield/umem/src/lib.rs
+@@ -123,6 +123,9 @@ pub struct Config {
+     pub device_index: Option<usize>,
+     /// Enable every Vulkan 1.0-1.3 feature the device offers (a renderer shares this device).
+     pub full_features: bool,
++    /// Terminate without running Vulkan destructors if vkQueueBindSparse fails. Set by
++    /// renderer owners that cannot safely drain or recover from a broken mapping order.
++    pub fail_stop_on_sparse_bind_error: bool,
+     /// Place EVERY commit in this kind whatever was asked (`UMEM_PLACE=gtt|gttwc|vram` set it until the
+     /// merge of test-1129b; placement by attribute is the default since, victory-hle umem.rs
+     /// `TITLE_VRAM_MAX`). For callers that still read the memory with the CPU (VRAM reads: 0.01 GB/s).
+@@ -140,6 +143,7 @@ impl Default for Config {
+             vram_limit: None,
+             device_index: None,
+             full_features: false,
++            fail_stop_on_sparse_bind_error: false,
+             force_kind: None,
+             log: Arc::new(|s| eprintln!("umem: {s}")),
+         }
+@@ -224,10 +228,10 @@ pub struct Stats {
+     /// (`set_runs_before`): what the lock-free `span_of` costs the writers.
+     pub maps_entered: u64,
+     pub run_updates: u64,
+-    /// vkQueueBindSparse calls (one per flush of queued binds, `binds`).
++    /// Prepared sparse flushes, including a flush that fails or is never sent.
+     pub bind_flushes: u64,
+-    /// Binds and unbinds queued, and the SparseMemoryBinds the flushes sent for them after merging
+-    /// adjacent ones (`binds::merge`).
++    /// Binds and unbinds taken into prepared flushes, and the number of entries after merging
++    /// adjacent ranges (`binds::merge`). Neither counter implies Vulkan accepted a flush.
+     pub binds_queued: u64,
+     pub binds_sent: u64,
+     /// Lock-free lookups that answered "not mapped" for a mapping caught in a change
+@@ -929,6 +933,8 @@ impl Memory {
+ 
+     /// One piece (<= max_bo): suballocate from a chunk, or a dedicated BO if big.
+     unsafe fn alloc_piece(&self, st: &mut State, kind: Kind, len: u64) -> Result<(u32, u64)> {
++        // Free lists are CPU bookkeeping and can already contain ranges whose unbind failed.
++        self.order.check()?;
+         let align = if len >= 64 * KIB { 64 * KIB } else { PAGE };
+         let chunk_size = self.cfg.chunk_size.min(self.max_bo);
+         if len <= chunk_size / 2 {
+@@ -1300,14 +1306,26 @@ impl Drop for Memory {
+         unsafe {
+             let mut st = crate::lockwait::lock(&self.state).unwrap();
+             for (&s, m) in st.maps.iter() { map_none(s, m.len); }
+-            // Queued binds name the windows and chunks: they run (or are dropped) before those go.
+-            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
+-            self.device.device_wait_idle().ok();
+-            let ids: Vec<u32> = st.chunks.keys().copied().collect();
+-            for id in ids { self.destroy_chunk(&mut st, id); }
+-            self.device.device_wait_idle().ok();
+-            self.reap_all(&mut st);
++            // The sender holds a strong Arc during a pass, so it cannot make queue calls during
++            // final Drop. Discard unsent references; wait for Vulkan work actually submitted.
++            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent();
++            match self.device.device_wait_idle() {
++                Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {},
++                Err(e) => {
++                    // This error establishes neither idle nor loss. Close our exported fds,
++                    // retain the Vulkan handles and their loader reference until process exit.
++                    self.log(&format!("device idle failed during umem teardown ({e}); retaining Vulkan resources"));
++                    for fd in st.chunks.values().map(|c| c.fd).chain(st.graveyard.iter().map(|d| d.fd)) {
++                        libc::close(fd);
++                    }
++                    std::mem::forget(self._entry.clone());
++                    return;
++                }
++            }
++            // The failed batch may have left sparse aliases in place. Drop the windows before
++            // freeing backing, without preparing new unbinds or claiming timeline completion.
+             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
++            self.free_all_backing(&mut st);
+             self.order.destroy(&self.device);
+             drop(st);
+             self.device.destroy_device(None);
+diff --git a/greenfield/umem/src/loud.rs b/greenfield/umem/src/loud.rs
+index d2a10165e08c77180dce666d24eaf0a10add3c93..42baa26a7efd2251542bb731dd81b1812e601f15 100644
+--- a/greenfield/umem/src/loud.rs
++++ b/greenfield/umem/src/loud.rs
+@@ -19,6 +19,34 @@
+ use std::panic::Location;
+ use std::sync::Mutex;
+ 
++/// Vulkan failures for which this process cannot safely continue. The parent can distinguish
++/// the source and common driver results using the exit status even when stderr is unusable.
++pub enum VulkanFailure {
++    SparseBind,
++    FenceWait,
++}
++
++impl VulkanFailure {
++    pub fn terminate(self, error: ash::vk::Result) -> ! {
++        use ash::vk::Result;
++
++        let base = match self {
++            Self::SparseBind => 70,
++            Self::FenceWait => 80,
++        };
++        let reason = match error {
++            Result::ERROR_OUT_OF_HOST_MEMORY => 1,
++            Result::ERROR_OUT_OF_DEVICE_MEMORY => 2,
++            Result::ERROR_DEVICE_LOST => 3,
++            Result::ERROR_UNKNOWN => 4,
++            _ => 0,
++        };
++        // Linux libc uses exit_group: no Wine signal handler, exit hooks, Rust unwinding,
++        // or Vulkan teardown. Avoid all logging, including a write to inherited stderr.
++        unsafe { libc::_exit(base + reason) }
++    }
++}
++
+ /// Hits per kind logged in full; later ones are counted only.
+ pub const FULL: u64 = 16;
+ 
+diff --git a/greenfield/umem/src/mapping.rs b/greenfield/umem/src/mapping.rs
+index 11efeb7f034699e1816a3a72eda4b637d4bab546..2e4bc771512b1e1c1d1c21b6dd0e8a298c791261 100644
+--- a/greenfield/umem/src/mapping.rs
++++ b/greenfield/umem/src/mapping.rs
+@@ -237,6 +237,7 @@ impl Memory {
+         let st = self.lock_state();
+         let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
+         let held = crate::span!("held view");
++        self.order.check()?;
+         let Some(bs) = st.blocks.get(&block.id) else { return Err(Error::UnknownBlock) };
+         let mut pieces = vec![];
+         for x in &bs.extents {
+@@ -428,6 +429,7 @@ impl Memory {
+             let st = self.lock_state();
+             let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
+             let held = crate::span!("held pool_view");
++            if let Err(e) = self.order.check() { break Err(e.into()); }
+             let Some(p) = st.pools.get(&pool.0) else { break Err(Error::UnknownBlock) };
+             let (size, cs, block, kind) = (p.size, p.chunk_size, p.block, want.unwrap_or(p.kind));
+             if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
+diff --git a/greenfield/umem/tests/common/mod.rs b/greenfield/umem/tests/common/mod.rs
+index 43bb365e7340b7fdfe77f8a03ed7acd5dc798257..8e9cd5d729a073b2769fc9741e66022d49b7dce5 100644
+--- a/greenfield/umem/tests/common/mod.rs
++++ b/greenfield/umem/tests/common/mod.rs
+@@ -47,12 +47,8 @@ impl Harness {
+                 vk::DependencyFlags::empty(), &[mb], &[], &[]);
+             d.end_command_buffer(cb).unwrap();
+             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+-            // As every reader of title memory: after the binds queued so far (`Memory::bind_wait`).
+-            let w = self.mem.bind_wait();
+-            let (ws, wv, st) = match w { Some((s, v)) => (vec![s], vec![v], vec![vk::PipelineStageFlags::ALL_COMMANDS]), None => (vec![], vec![], vec![]) };
+-            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv);
+-            let cbs = [cb];
+-            d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).push_next(&mut tsi)], fence).unwrap();
++            // As every reader of title memory: after the binds queued so far.
++            self.mem.queue_submit(self.queue, &[cb], None, fence).unwrap();
+             d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+             d.destroy_fence(fence, None);
+             d.free_command_buffers(self.pool, &[cb]);
+diff --git a/greenfield/umem/tests/gpu.rs b/greenfield/umem/tests/gpu.rs
+index fbdeb9c559095722dd99c586d6075b21d62e2e6b..6b3e42a22f2af20de2e201318628bddbb976e4a6 100644
+--- a/greenfield/umem/tests/gpu.rs
++++ b/greenfield/umem/tests/gpu.rs
+@@ -28,7 +28,7 @@ fn concurrent_pool_allocations_share_the_raw_cap() {
+     assert_eq!(s.active_bytes, vram as u64 * CHUNK);
+     assert!(s.charged_bytes <= CHUNK);
+     h.mem.destroy_pool(pool).unwrap();
+-    assert!(h.mem.wait_binds(5_000_000_000));
++    h.mem.wait_binds(5_000_000_000).unwrap();
+     unsafe { assert_eq!(libc::munmap(at as *mut _, N * CHUNK as usize), 0) };
+ }
+ 
+@@ -251,7 +251,7 @@ fn vram_full_spills_to_gtt_write_combined() {
+     h.mem.decommit(&blocks[0]).unwrap();
+     h.mem.decommit(&blocks[1]).unwrap();
+     // The cap returns credit after actual destruction, not merely active bookkeeping removal.
+-    assert!(h.mem.wait_binds(5_000_000_000));
++    h.mem.wait_binds(5_000_000_000).unwrap();
+     let again = h.mem.commit(Kind::Vram, w + 100 * MIB as usize, 4 * MIB).unwrap();
+     assert_eq!(again.kind, Kind::Vram);
+     println!("  budget: {:?}", h.mem.budget(Kind::Vram));
+@@ -353,7 +353,7 @@ fn pool_backed_on_demand_with_spill() {
+     h.mem.pool_release(pool, 0, 4 * MIB).unwrap();
+     assert!(!readable(v1) && !readable(v2));
+     assert_eq!(h.mem.pool_chunk_kind(pool, 0), None);
+-    assert!(h.mem.wait_binds(5_000_000_000));
++    h.mem.wait_binds(5_000_000_000).unwrap();
+     h.mem.pool_view(pool, 0, 64 * KIB, v2).unwrap();
+     assert_eq!(h.mem.pool_chunk_kind(pool, 0), Some(Kind::Vram));
+     h.mem.destroy_pool(pool).unwrap();
+diff --git a/greenfield/umem/tests/sparse_mode.rs b/greenfield/umem/tests/sparse_mode.rs
+index 2cd8e35a6f8b968476a5e789428c12ea2691d3a2..df4e034530f11b62b08cebd23b90dd112e7e6dda 100644
+--- a/greenfield/umem/tests/sparse_mode.rs
++++ b/greenfield/umem/tests/sparse_mode.rs
+@@ -217,7 +217,7 @@ fn an_unbind_waits_for_reads_in_flight() {
+         d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+         d.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: so, dst_offset: d_o, size: 64 }]);
+         d.end_command_buffer(cb).unwrap();
+-        let (bt, bv) = h.mem.bind_wait().unwrap();
++        let (bt, bv) = h.mem.bind_wait().unwrap().unwrap();
+         let (ws, wv, st) = ([gate, bt], [1u64, bv], [vk::PipelineStageFlags::ALL_COMMANDS; 2]);
+         let (ss, sv) = ([reader], [1u64]);
+         let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+@@ -229,11 +229,11 @@ fn an_unbind_waits_for_reads_in_flight() {
+         h.mem.decommit(&a).unwrap();
+         let b = h.mem.commit(Kind::Vram, w, 64 * KIB).unwrap();
+         for i in 0..16 { wr(w + i * 4, 0xBBBB_0000 + i as u32); }
+-        let (bt, bv) = h.mem.bind_wait().unwrap();
++        let (bt, bv) = h.mem.bind_wait().unwrap().unwrap();
+         std::thread::sleep(std::time::Duration::from_millis(50));
+         assert!(d.get_semaphore_counter_value(bt).unwrap() < bv, "the unbind waits for the copy in flight");
+         d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1)).unwrap();
+-        assert!(h.mem.wait_binds(5_000_000_000));
++        h.mem.wait_binds(5_000_000_000).unwrap();
+         d.queue_wait_idle(h.queue).unwrap();
+         assert_eq!(rd(w + MIB as usize + 8), 0xAAAA_0002, "the copy read the pages it was submitted against");
+         h.copy(w, w + MIB as usize, 64);
+@@ -272,7 +272,7 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
+     // serves the flushes below).
+     let next = h.mem.commit(Kind::GttCached, w + 50 * MIB as usize, 64 * KIB).unwrap();
+     assert_eq!(h.mem.buried(), 1);
+-    let flush = |at: usize| { let x = h.mem.commit(Kind::GttCached, at, 64 * KIB).unwrap(); h.mem.decommit(&x).unwrap(); assert!(h.mem.wait_binds(5_000_000_000)); };
++    let flush = |at: usize| { let x = h.mem.commit(Kind::GttCached, at, 64 * KIB).unwrap(); h.mem.decommit(&x).unwrap(); h.mem.wait_binds(5_000_000_000).unwrap(); };
+     flush(w + 40 * MIB as usize);
+     flush(w + 41 * MIB as usize);
+     assert_eq!(h.mem.buried(), 1, "the unbinding flush ran, but the recorded work did not");
+@@ -351,16 +351,16 @@ fn bind_wait_covers_flushes_sent_by_other_threads() {
+                     if x % 3 == 0 { mem.unview(at, 64 * KIB).unwrap() } else { mem.pool_view(pool, (x >> 8) % 1024 * 64 * KIB, 64 * KIB, at).unwrap() }
+                     if i % 4 == 0 {
+                         let prepared = mem.stats().bind_flushes;
+-                        let n = mem.bind_wait().map_or(0, |(_, n)| n);
++                        let n = mem.bind_wait().unwrap().map_or(0, |(_, n)| n);
+                         assert!(n >= prepared, "bind_wait returned flush {n}, {prepared} were prepared before it");
+                     }
+                 }
+             });
+         }
+     });
+-    assert!(h.mem.wait_binds(2_000_000_000), "the bind timeline did not reach the last flush");
++    h.mem.wait_binds(2_000_000_000).expect("the bind timeline did not reach the last flush");
+     let flushes = h.mem.stats().bind_flushes;
+-    assert_eq!(h.mem.bind_wait().map_or(0, |(_, n)| n), flushes, "every prepared flush sent");
++    assert_eq!(h.mem.bind_wait().unwrap().map_or(0, |(_, n)| n), flushes, "every prepared flush sent");
+     for i in 0..64usize {
+         let at = w + i * 64 * KIB as usize;
+         if h.mem.locate(at).is_none() { continue; }
+@@ -392,16 +392,16 @@ fn bind_wait_covers_flushes_with_the_sender_thread() {
+                     if x % 3 == 0 { mem.unview(at, 64 * KIB).unwrap() } else { mem.pool_view(pool, (x >> 8) % 1024 * 64 * KIB, 64 * KIB, at).unwrap() }
+                     if i % 4 == 0 {
+                         let prepared = mem.stats().bind_flushes;
+-                        let n = mem.bind_wait().map_or(0, |(_, n)| n);
++                        let n = mem.bind_wait().unwrap().map_or(0, |(_, n)| n);
+                         assert!(n >= prepared, "bind_wait returned flush {n}, {prepared} were prepared before it");
+                     }
+                 }
+             });
+         }
+     });
+-    assert!(h.mem.wait_binds(2_000_000_000), "the bind timeline did not reach the last flush");
++    h.mem.wait_binds(2_000_000_000).expect("the bind timeline did not reach the last flush");
+     let flushes = h.mem.stats().bind_flushes;
+-    assert_eq!(h.mem.bind_wait().map_or(0, |(_, n)| n), flushes, "every prepared flush sent");
++    assert_eq!(h.mem.bind_wait().unwrap().map_or(0, |(_, n)| n), flushes, "every prepared flush sent");
+     for i in 0..64usize {
+         let at = w + i * 64 * KIB as usize;
+         if h.mem.locate(at).is_none() { continue; }
+diff --git a/greenfield/vkback/src/bin/vk-replay.rs b/greenfield/vkback/src/bin/vk-replay.rs
+index 74c7ab068cfb87a18391376800fc7ecb0edf4389..ac0ee09d93e8b332060ab71eb8796145afc4992b 100644
+--- a/greenfield/vkback/src/bin/vk-replay.rs
++++ b/greenfield/vkback/src/bin/vk-replay.rs
+@@ -151,7 +151,12 @@ fn main() {
+         rep.only_lists = Some(lists);
+     }
+     eprintln!("[stage] second replayer ready");
+-    let m = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).unwrap());
++    let m = std::sync::Arc::new(umem::Memory::new(umem::Config {
++        full_features: true,
++        fail_stop_on_sparse_bind_error: true,
++        vram_headroom: 512 << 20,
++        ..Default::default()
++    }).unwrap());
+     let dev = vkback::dev::Dev::from_umem(m.clone()).unwrap();
+     eprintln!("[stage] umem + dev ready");
+     let mut tm = vkback::tmem::TitleMemory::new(m.clone());
+diff --git a/greenfield/vkback/src/dev.rs b/greenfield/vkback/src/dev.rs
+index 6d677a8860812298dabedc28eebeb378be3788d1..1e9c51e31cec86aa1c83b8e9de0967b22f662ad1 100644
+--- a/greenfield/vkback/src/dev.rs
++++ b/greenfield/vkback/src/dev.rs
+@@ -115,6 +115,8 @@ impl Dev {
+     }
+ 
+     /// Shares umem's instance and device (created with `full_features`).
++    /// Renderer owners that cannot safely drain after sparse-bind rejection must enable
++    /// `umem::Config::fail_stop_on_sparse_bind_error` when constructing the memory owner.
+     pub fn from_umem(m: std::sync::Arc<umem::Memory>) -> Result<Dev, String> {
+         let e = |x: vk::Result| format!("vulkan: {x}");
+         unsafe {
+diff --git a/greenfield/vkback/src/lib.rs b/greenfield/vkback/src/lib.rs
+index 9a66ae532402e42bb50afffd5d2f7f303b8e1e4d..8d26cd38c7aba6356aa80c5451710a2f225a293f 100644
+--- a/greenfield/vkback/src/lib.rs
++++ b/greenfield/vkback/src/lib.rs
+@@ -1636,7 +1636,8 @@ impl VulkanBackend {
+         self.built.len()
+     }
+ 
+-    /// Live standalone: the timeline serial of the last submit (what a queue signal waits for).
++    /// Live standalone: the timeline target for a queue signal. It can still be held or queued on
++    /// the submission worker; this value is not a receipt from Vulkan.
+     pub fn submitted_serial(&self) -> u64 {
+         self.serial
+     }
+diff --git a/greenfield/vkback/src/live.rs b/greenfield/vkback/src/live.rs
+index 74eb99ebc78e5dd2014a5399ecf1406e12f52ca5..fe00d524f24e7963204c2e6098af55f44274bac4 100644
+--- a/greenfield/vkback/src/live.rs
++++ b/greenfield/vkback/src/live.rs
+@@ -199,7 +199,7 @@ pub struct Live {
+     /// Standalone (`VICTORY_VKBACK=2`): called with (serial, fence, value) at each queue signal;
+     /// the fence is reached when the timeline passes `serial`.
+     pub on_signal: Option<Box<dyn FnMut(u64, u64, u64) + Send>>,
+-    /// Standalone: called with the serial of each submit.
++    /// Standalone: called with each new recorded timeline target for the watcher to wait on.
+     pub on_submit: Option<Box<dyn FnMut(u64) + Send>>,
+     /// Standalone: timestamps to write again once the timeline reaches the serial.
+     pub on_stamps: Option<Box<dyn FnMut(u64, Vec<(u64, u8, u32, u64)>) + Send>>,
+@@ -389,9 +389,8 @@ impl Live {
+         self.ev_counts[1] += d.counts[3];
+         self.be.pf_add("aside: list stage of the events (liststage.rs, on its own thread: not the renderer's time)", d.took);
+         if self.be.held_failed() {
+-            // The device is gone: nothing more is recorded or allocated. Queue signals are still
+-            // answered (the watcher's timeline wait fails and answers everything), so the title
+-            // runs on without a GPU and the run ends on its own terms.
++            // Stop recording. A new queue signal cannot be attached to a previously completed
++            // serial: that would answer it without executing the work it orders.
+             if !self.lost_handled {
+                 self.lost_handled = true;
+                 // Remaps are not waited for any more (the remapper maps what is left in order).
+@@ -399,7 +398,6 @@ impl Live {
+                 (self.log)(&format!("vkback live: DEVICE LOST at present {}; the renderer stops recording and frees its work (issues: {:?})", self.stats.presents, self.be.issues.iter().filter(|(k, _)| k.contains("lost") || k.contains("failed")).collect::<Vec<_>>()));
+                 self.be.release_after_loss();
+             }
+-            self.answer_signals(d);
+             self.busy_us += started.elapsed().as_micros() as u64;
+             return;
+         }
+@@ -423,26 +421,6 @@ impl Live {
+         self.busy_us += started.elapsed().as_micros() as u64;
+     }
+ 
+-    /// After a lost device: only the queue signals of a batch, handed to the watcher as reached.
+-    fn answer_signals(&mut self, d: &Decoded) {
+-        for i in &d.items {
+-            let Item::Event { kind, seq, at } = i else { continue };
+-            let e = Event { kind: *kind, seq: *seq, payload: &d.bytes[at.clone()] };
+-            if let Parsed::Call { entry, this, args } = e.parse() {
+-                if entry == Entry::Signal as u16 {
+-                    if let Ok(rec) = decode::decode_call(entry, this, args) {
+-                        if let Call::Signal { fence, value } = rec.call {
+-                            let serial = self.be.submitted_serial();
+-                            if let Some(f) = self.on_signal.as_mut() {
+-                                f(serial, fence, value);
+-                            }
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+     fn item(&mut self, bytes: &[u8], i: &Item) {
+         match i {
+             Item::Event { kind, seq, at } => self.event(Event { kind: *kind, seq: *seq, payload: &bytes[at.clone()] }),
+@@ -796,7 +774,7 @@ impl Live {
+     /// Runs what queues hold as far as it can (the renderer's idle tick: a remap may be done while no
+     /// event comes, e.g. the title waits for a fence behind it).
+     pub fn poll_held(&mut self) {
+-        if !self.held.is_empty() {
++        if !self.lost_handled && !self.held.is_empty() {
+             self.release(false);
+         }
+     }
+diff --git a/greenfield/vkback/src/submit.rs b/greenfield/vkback/src/submit.rs
+index 08a3e75e74e77260a82b0fe14a8c469dd72ac532..aa9a95d815532ab2225a9bd526f5ffae11c8688a 100644
+--- a/greenfield/vkback/src/submit.rs
++++ b/greenfield/vkback/src/submit.rs
+@@ -206,9 +206,10 @@ impl VulkanBackend {
+         crate::tape::resolve(&mut cbs, &tapes);
+         let r = self.d.submit(&cbs, Some((self.timeline, serial)), vk::Fence::null());
+         self.pf("rec: vkQueueSubmit", t0);
+-        lat::ev("submit", serial, n);
+-        umem::bindlog_line(format_args!("submitted {serial}"));
+-        if r.is_err() {
++        if r.is_ok() {
++            lat::ev("submit", serial, n);
++            umem::bindlog_line(format_args!("submitted {serial}"));
++        } else {
+             self.held_failed.set(true);
+         }
+     }
+@@ -254,10 +255,13 @@ impl VulkanBackend {
+                     let t0 = std::time::Instant::now();
+                     let r = dev::submit_on(&dev, queue, mem.as_deref(), cbs, Some((timeline, serial)), vk::Fence::null());
+                     add(0, t0);
+-                    lat::ev("submit", serial, cbs.len() as u64);
+-                    umem::bindlog_line(format_args!("submitted {serial}"));
+-                    failed |= r.is_err();
+-                    submits += 1;
++                    if r.is_ok() {
++                        lat::ev("submit", serial, cbs.len() as u64);
++                        umem::bindlog_line(format_args!("submitted {serial}"));
++                        submits += 1;
++                    } else {
++                        failed = true;
++                    }
+                     cbs.clear();
+                 };
+                 for j in jobs {
+diff --git a/greenfield/wine/vkback-unix/src/lib.rs b/greenfield/wine/vkback-unix/src/lib.rs
+index e90da74794b3828f1268ff6feef451752b870b9a..4754a39594cb702a124a8729b62fb56e3cd7d9ff 100644
+--- a/greenfield/wine/vkback-unix/src/lib.rs
++++ b/greenfield/wine/vkback-unix/src/lib.rs
+@@ -123,6 +123,7 @@ extern "C" fn init(args: *mut c_void) -> i32 {
+     let mut cfg = Config::default();
+     // vkback renders on this device: every feature, and the surface extensions.
+     cfg.full_features = true;
++    cfg.fail_stop_on_sparse_bind_error = true;
+     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
+     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
+     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));
+@@ -674,7 +675,7 @@ static GPU_BUSY_US: AtomicU64 = AtomicU64::new(0);
+ 
+ #[derive(Default)]
+ struct Fences {
+-    /// Submits not seen done yet: (serial, when).
++    /// Recorded targets not seen done yet: (serial, when). Enqueueing here does not prove a submit.
+     submits: std::collections::VecDeque<(u64, std::time::Instant)>,
+     /// Queue signals not reached yet: (serial, fence, value), in order.
+     signals: std::collections::VecDeque<(u64, u64, u64)>,
+@@ -690,7 +691,7 @@ fn fence_state() -> &'static (Mutex<Fences>, std::sync::Condvar) {
+     S.get_or_init(Default::default)
+ }
+ 
+-/// Waits for each submit's serial on the timeline; moves the signals it reaches to `ready`.
++/// Waits for each recorded target on the timeline; moves the signals it reaches to `ready`.
+ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
+     let (m, cv) = fence_state();
+     let mut last_done = std::time::Instant::now();
+@@ -731,11 +732,9 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
+             Ok(()) => {}
+             Err(vk::Result::TIMEOUT) => continue,
+             Err(e) => {
+-                log_line(&format!("vkback live: timeline wait failed ({e}); fences are answered at once from now on"));
+-                let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
+-                f.done = u64::MAX;
+-                f.submits.clear();
+-                continue;
++                // This policy is independent of sparse dispatch. A failed wait proves no
++                // completion, and returning would leave the guest polling a dead watcher.
++                umem::loud::VulkanFailure::FenceWait.terminate(e);
+             }
+         }
+         let now = std::time::Instant::now();

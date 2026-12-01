@@ -2,3 +2,5 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# Unified diff context lines have significant spaces, including blank lines.
+docs/research/*.patch.txt -whitespace

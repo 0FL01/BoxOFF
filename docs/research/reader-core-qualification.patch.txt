@@ -1,0 +1,734 @@
+diff --git a/greenfield/umem/src/binds.rs b/greenfield/umem/src/binds.rs
+index 2d9768f..ee916fa 100644
+--- a/greenfield/umem/src/binds.rs
++++ b/greenfield/umem/src/binds.rs
+@@ -44,6 +44,11 @@ use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
++#[path = "reader.rs"]
++mod reader;
++pub use reader::{ReaderDetach, ReaderDetachError, ReaderRetired};
++pub(crate) use reader::Drain;
++
+ /// Binds queued before a flush is forced (one vkQueueBindSparse carries them all).
+ const MAX_PENDING: usize = 1024;
+ 
+@@ -115,6 +120,9 @@ pub(crate) struct Order {
+     /// Held while a flush's vkQueueBindSparse runs: the sparse queue's external synchronisation,
+     /// and the number order of the calls.
+     sending: Mutex<()>,
++    /// First failed sparse call, including a call whose bare-signal fallback succeeded.
++    /// Detach must not mistake `queued` or fallback timeline progress for checked retirement.
++    failed: Mutex<Option<(u64, vk::Result)>>,
+     /// The reader's timeline semaphore (raw handle, 0 = none) and the last value it submitted.
+     reader: AtomicU64,
+     reader_submitted: AtomicU64,
+@@ -178,7 +186,7 @@ impl Order {
+     pub(crate) fn new(device: &ash::Device) -> Result<Order> {
+         let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+         let tl = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None)? };
+-        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
++        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), failed: Mutex::new(None), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
+     }
+ 
+     pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
+@@ -303,12 +311,22 @@ impl Memory {
+         }
+     }
+ 
+-    /// The renderer's timeline: binds wait for it (at `reader_submitted`) before they change pages.
+-    /// Null unregisters it; the reader does so before destroying the semaphore.
++    /// Legacy registration, retained until vkback's independent Wine watcher is closed/joined.
++    /// **A null store is NOT a destruction receipt:** prepared sparse batches can retain the handle.
++    /// New lifecycle users must use `register_reader_timeline` / `begin_reader_detach_quiescent`.
+     pub fn set_reader_timeline(&self, sem: vk::Semaphore) {
++        let mut st = crate::lockwait::lock(&self.state).unwrap();
++        assert!(st.reader_detach.is_none(), "legacy setter cannot bypass checked reader detach");
++        let old = self.order().reader.load(Ordering::Acquire);
++        if old != 0 && old != vk::Handle::as_raw(sem) { st.reader_legacy_clear = true; }
+         self.order().reader.store(vk::Handle::as_raw(sem), Ordering::Release);
+     }
+ 
++    /// Final exclusive Memory Drop already holds state; no live detach ticket can coexist with it.
++    pub(crate) fn clear_reader_at_teardown(&self) {
++        self.order().reader.store(0, Ordering::Release);
++    }
++
+     /// The reader submitted work signalling `value` on its timeline (call after vkQueueSubmit returned).
+     pub fn reader_submitted(&self, value: u64) {
+         self.order().reader_submitted.fetch_max(value, Ordering::AcqRel);
+@@ -482,6 +500,11 @@ impl Memory {
+     /// flushes then go out with that thread's or the next reader's). Then, under the state lock,
+     /// the flag is cleared if nothing is pending and everything prepared is sent.
+     pub(crate) fn send(&self, wait: bool) {
++        self.send_through(wait, u64::MAX);
++    }
++
++    /// Sends only the prefix needed by a detach ticket. Never called with state held.
++    fn send_through(&self, wait: bool, through: u64) {
+         let o = self.order();
+         {
+             let _s = if wait {
+@@ -490,7 +513,11 @@ impl Memory {
+                 match o.sending.try_lock() { Ok(g) => g, Err(_) => return }
+             };
+             loop {
+-                let Some(b) = crate::lockwait::lock(&o.outbox).unwrap().pop_front() else { break };
++                let b = {
++                    let mut out = crate::lockwait::lock(&o.outbox).unwrap();
++                    if !out.front().is_some_and(|b| b.n <= through) { break; }
++                    out.pop_front().unwrap()
++                };
+                 let infos: Vec<_> = b.groups.iter().map(|(buf, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*buf).binds(v)).collect();
+                 let (sig, svals) = ([o.tl], [b.n]);
+                 let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
+@@ -500,6 +527,7 @@ impl Memory {
+                     unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
+                 };
+                 if let Err(e) = r {
++                    o.failed.lock().unwrap().get_or_insert((b.n, e));
+                     // The later flushes wait for this number: it is signalled without the binds, so
+                     // the chain goes on; the binds are lost, logged with their count (rule 5). A failing call
+                     // here is a lost device in practice.
+@@ -546,6 +574,9 @@ impl Memory {
+     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
+     pub(crate) fn reap(&self, st: &mut State) {
+         let o = self.order();
++        // A pending/failed handoff is not the legacy "no reader => all reader work done" case.
++        // Freeze retirement until the checked frontier succeeds; preserve both old cutoffs/charges.
++        if st.reader_detach.is_some() { return; }
+         if st.graveyard.is_empty() { return; }
+         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
+         // No reader registered: nothing records against umem's memory (tests, teardown).
+@@ -596,8 +627,8 @@ mod tests {
+             flags: vk::SparseMemoryBindFlags::empty() }
+     }
+ 
+-    fn order() -> Order {
+-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
++    pub(super) fn order() -> Order {
++        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), failed: Mutex::new(None), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+     }
+ 
+     #[test]
+diff --git a/greenfield/umem/src/lib.rs b/greenfield/umem/src/lib.rs
+index 961a7a6..a62af7e 100644
+--- a/greenfield/umem/src/lib.rs
++++ b/greenfield/umem/src/lib.rs
+@@ -17,6 +17,7 @@ pub mod memreport;
+ pub mod lockwait;
+ use std::sync::atomic::Ordering::Relaxed;
+ mod binds;
++pub use binds::{ReaderDetach, ReaderDetachError, ReaderRetired};
+ pub mod switches;
+ mod mapping;
+ pub mod loud;
+@@ -329,6 +330,10 @@ struct State {
+     pending_ranges: BTreeMap<u64, u64>,
+     /// Chunks freed once their unbinding flush ran (`binds::bury`).
+     graveyard: Vec<binds::Dead>,
++    /// Capture is stopped, but old sparse references have not earned a destruction receipt.
++    reader_detach: Option<binds::Drain>,
++    /// An unchecked legacy clear/replacement cannot later masquerade as a checked handoff.
++    reader_legacy_clear: bool,
+     by_kind: [Vec<u32>; 3],
+     stats: Stats,
+     /// Title ranges (start -> end) and chunks (-> claims) of operations whose system calls run
+@@ -376,7 +381,7 @@ impl State {
+ 
+     fn new() -> State {
+         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
+-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
++            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(), reader_detach: None, reader_legacy_clear: false,
+             by_kind: Default::default(), stats: Stats::default(),
+             busy: BTreeMap::new(), busy_chunks: HashMap::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
+     }
+@@ -978,6 +983,11 @@ impl Memory {
+     /// Window (sparse buffer) covering a title address, created on first use.
+     fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
+         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
++        self.create_window(st, idx, WIN_SIZE)
++    }
++
++    /// Creates a missing window. The private hardware fixture uses a bounded window at index 0.
++    fn create_window(&self, st: &mut State, idx: u64, size: u64) -> Result<Window> {
+         let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
+         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
+         use vk::BufferUsageFlags as U;
+@@ -988,7 +998,7 @@ impl Memory {
+         // Shared exported backing needs the same external declaration on every sparse alias.
+         let mut ext = unsafe { external::buffer_info(&self.instance, self.pdev, flags, usage)? };
+         let buffer = unsafe {
+-            self.device.create_buffer(&vk::BufferCreateInfo::default().size(WIN_SIZE)
++            self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
+                 .flags(flags).usage(usage).push_next(&mut cap).push_next(&mut ext), None)?
+         };
+         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+@@ -1295,7 +1305,7 @@ impl Drop for Memory {
+             let mut st = crate::lockwait::lock(&self.state).unwrap();
+             for (&s, m) in st.maps.iter() { map_none(s, m.len); }
+             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
+-            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
++            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.clear_reader_at_teardown();
+             self.device.device_wait_idle().ok();
+             let ids: Vec<u32> = st.chunks.keys().copied().collect();
+             for id in ids { self.destroy_chunk(&mut st, id); }
+diff --git a/greenfield/umem/src/reader.rs b/greenfield/umem/src/reader.rs
+new file mode 100644
+index 0000000..1c9dafb
+--- /dev/null
++++ b/greenfield/umem/src/reader.rs
+@@ -0,0 +1,259 @@
++//! Checked, exclusive-reader handoff. No GPU migration or concurrent reader epochs.
++//! The caller closes old producers and completes old graphics work before beginning.
++//! The receipt covers numbered sparse captures of the old reader only. Independent host semaphore
++//! borrowers must also stop; unnumbered operations in `State.pending` need their own bind barrier.
++
++use super::{Memory, Order, State};
++use ash::vk::{self, Handle};
++use std::sync::{Arc, atomic::Ordering};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ReaderDetachError {
++    Busy,
++    WrongReader,
++    ReaderIncomplete,
++    UnsettledCutoffs,
++    UncheckedLegacyDetach,
++    FrontierIncomplete,
++    AlreadyFinished,
++    Vulkan(vk::Result),
++}
++
++/// State-locked capture barrier; numbers cover batches already popped by the sender too.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Drain { reader: u64, through: u64 }
++
++/// Keeps Memory alive across the queue/GPU wait. No automatic semaphore destruction.
++/// Dropping an unfinished ticket leaves the registry blocked and graveyard frozen: quarantine,
++/// not successful detach. Keep the old Vulkan semaphore alive until success or terminal teardown.
++#[must_use = "retain and finish the ticket before destroying the old reader semaphore"]
++pub struct ReaderDetach {
++    memory: Arc<Memory>,
++    drain: Drain,
++    finished: bool,
++}
++
++/// Old references captured by umem have retired. This does not certify unnumbered unbinds.
++/// The caller still owns the semaphore and must close independent host borrowers (Wine fence
++/// watcher, tape workers, embedding code) before destruction.
++#[must_use]
++pub struct ReaderRetired { memory: Arc<Memory>, semaphore: vk::Semaphore }
++
++impl ReaderRetired {
++    /// Destroys with the owning device retained until the call returns, not a naked raw-handle
++    /// handoff that could drop Memory first. Dropping the receipt does not destroy the semaphore.
++    ///
++    /// # Safety
++    /// Stop/join every independent host borrower before this call. No caller may submit, wait,
++    /// query, signal or separately destroy this semaphore again (including the Wine fence watcher).
++    pub unsafe fn destroy(self) {
++        unsafe { self.memory.device.destroy_semaphore(self.semaphore, None) };
++    }
++}
++
++impl Order {
++    // These helpers are the actual production transition seam; tests drive them without Vulkan.
++    fn register_reader_locked(&self, st: &State, reader: u64) -> Result<(), ReaderDetachError> {
++        if st.reader_detach.is_some() { return Err(ReaderDetachError::Busy); }
++        if st.reader_legacy_clear { return Err(ReaderDetachError::UncheckedLegacyDetach); }
++        if reader == 0 || self.reader.load(Ordering::Acquire) != 0 { return Err(ReaderDetachError::WrongReader); }
++        if st.graveyard.iter().any(|d| d.reader_after != 0) { return Err(ReaderDetachError::UnsettledCutoffs); }
++        self.reader_submitted.store(0, Ordering::Release);
++        self.reader_reserved.store(0, Ordering::Release);
++        self.reader.store(reader, Ordering::Release);
++        Ok(())
++    }
++
++    fn begin_reader_locked(&self, st: &mut State, reader: u64, completed: u64) -> Result<Drain, ReaderDetachError> {
++        if st.reader_detach.is_some() { return Err(ReaderDetachError::Busy); }
++        if st.reader_legacy_clear { return Err(ReaderDetachError::UncheckedLegacyDetach); }
++        if reader == 0 || self.reader.load(Ordering::Acquire) != reader { return Err(ReaderDetachError::WrongReader); }
++        if completed < self.reader_submitted.load(Ordering::Acquire) { return Err(ReaderDetachError::ReaderIncomplete); }
++        let drain = Drain { reader, through: self.taken.load(Ordering::Acquire) };
++        st.reader_detach = Some(drain);
++        self.reader.store(0, Ordering::Release);
++        // Do not clear old reservations/cutoffs here: pending/error must not mean successful retire.
++        Ok(drain)
++    }
++
++    fn finish_reader_locked(&self, st: &mut State, drain: Drain, bind_done: u64) -> Result<(), ReaderDetachError> {
++        if st.reader_detach != Some(drain) { return Err(ReaderDetachError::WrongReader); }
++        if bind_done < drain.through { return Err(ReaderDetachError::FrontierIncomplete); }
++        // The unsafe begin precondition closed/cancelled unsubmitted work as well as completing GPU
++        // work. It is now legitimate to settle reserved=S+1 even if that number was never submitted.
++        for d in &mut st.graveyard { d.reader_after = 0; }
++        self.reader_submitted.store(0, Ordering::Release);
++        self.reader_reserved.store(0, Ordering::Release);
++        st.reader_detach = None;
++        Ok(())
++    }
++
++    fn prefix_error(&self, through: u64) -> Result<(), ReaderDetachError> {
++        match *self.failed.lock().unwrap() {
++            Some((n, error)) if n <= through => Err(ReaderDetachError::Vulkan(error)),
++            _ => Ok(()),
++        }
++    }
++}
++
++impl Memory {
++    /// Checked attachment of one reader starting a fresh local timeline. Refuses active replacement,
++    /// pending detach and old unsettled cutoffs; never silently inherits another semaphore's values.
++    /// An error leaves the caller's semaphore unattached.
++    ///
++    /// # Safety
++    /// `semaphore` must be a live timeline semaphore created on this `Memory`'s Vulkan device,
++    /// with counter zero, no pending uses and a single destruction owner. Attach before starting
++    /// the reader's producers. Only publish values from real successful reader submissions;
++    /// do not use host signals to claim completion of reader work. Do not clear or replace this
++    /// attachment through the legacy setter. On success, keep the semaphore alive until receipt
++    /// destruction or terminal device teardown, including if detach fails or its ticket is dropped.
++    pub unsafe fn register_reader_timeline(&self, semaphore: vk::Semaphore) -> Result<(), ReaderDetachError> {
++        let st = self.lock_state();
++        self.order().register_reader_locked(&st, semaphore.as_raw())
++    }
++
++    /// Stop future old captures and retain the exact prepared sparse frontier, not merely `queued`.
++    /// This does not prepare unnumbered operations or certify their completion.
++    /// No GPU wait or sending lock is acquired under state. Counter query is serialized with reaping.
++    ///
++    /// # Safety
++    /// The expected reader's producers must be permanently closed for this attachment: no further
++    /// recording, reserve/publication callback, legacy setter or signal submission may occur.
++    /// Already admitted unsubmitted work must be submitted and completed or discarded with all
++    /// future use excluded. All old graphics GPU work must have completed (successful synchronized
++    /// idle after producer drain is sufficient). Keep the semaphore alive through the ticket and
++    /// close any independent host borrowers before eventual destruction. The counter check below
++    /// detects incomplete published work; it cannot prove the caller closed unsubmitted producers.
++    pub unsafe fn begin_reader_detach_quiescent(self: &Arc<Self>, expected: vk::Semaphore) -> Result<ReaderDetach, ReaderDetachError> {
++        let mut st = self.lock_state();
++        if st.reader_detach.is_some() { return Err(ReaderDetachError::Busy); }
++        if st.reader_legacy_clear { return Err(ReaderDetachError::UncheckedLegacyDetach); }
++        if expected == vk::Semaphore::null() || self.order().reader.load(Ordering::Acquire) != expected.as_raw() {
++            return Err(ReaderDetachError::WrongReader);
++        }
++        let completed = unsafe { self.device.get_semaphore_counter_value(expected) }.map_err(ReaderDetachError::Vulkan)?;
++        let drain = self.order().begin_reader_locked(&mut st, expected.as_raw(), completed)?;
++        Ok(ReaderDetach { memory: self.clone(), drain, finished: false })
++    }
++}
++
++impl ReaderDetach {
++    pub fn frontier(&self) -> u64 { self.drain.through }
++
++    /// Retryable timeout. While the ticket is unfinished, errors retain its registry and cutoffs.
++    /// The timeout bounds the GPU wait only, not mutex acquisition or the sparse queue call.
++    /// Do not hold graphics, state or sending locks when calling. DeviceLost is not a receipt:
++    /// retain/quarantine the semaphore until terminal device teardown after all host borrowers stop.
++    pub fn wait(&mut self, timeout_ns: u64) -> Result<ReaderRetired, ReaderDetachError> {
++        if self.finished { return Err(ReaderDetachError::AlreadyFinished); }
++        let m = &self.memory;
++        let o = m.order();
++        o.prefix_error(self.drain.through)?;
++        m.send_through(true, self.drain.through);
++        o.prefix_error(self.drain.through)?;
++        if self.drain.through != 0 {
++            let (sems, vals) = ([o.tl], [self.drain.through]);
++            unsafe { m.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), timeout_ns) }
++                .map_err(ReaderDetachError::Vulkan)?;
++        }
++        let mut st = m.lock_state();
++        o.finish_reader_locked(&mut st, self.drain, self.drain.through)?;
++        self.finished = true;
++        Ok(ReaderRetired { memory: m.clone(), semaphore: vk::Semaphore::from_raw(self.drain.reader) })
++    }
++}
++
++#[cfg(test)]
++#[path = "reader_hw.rs"]
++mod hardware;
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::binds::{Batch, Dead};
++
++    fn dead() -> Dead {
++        let mut ledger = crate::lifecycle::Ledger::default();
++        let mut charge = ledger.reserve(0, 64, Some(64)).unwrap();
++        ledger.allocated(&mut charge);
++        ledger.activate(&mut charge, 0, 64);
++        ledger.retire(&mut charge);
++        Dead { charge, after: 7, reader_after: 101, fd: -1, buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null() }
++    }
++
++    #[test]
++    fn unsent_capture_requires_frontier_and_fresh_reader_values() {
++        let mut o = crate::binds::tests::order();
++        o.tl = vk::Semaphore::from_raw(0x70);
++        let mut st = State::new();
++        o.register_reader_locked(&st, 0xa).unwrap();
++        o.reader_submitted.store(100, Ordering::Release);
++        o.reader_reserved.store(101, Ordering::Release); // intentionally never submitted
++        st.graveyard.push(dead());
++        // Exact post-prepare/pre-send state: immutable wait vector saved the old reader.
++        o.queued.store(6, Ordering::Release); // batches 1..=6 were handed to the sparse queue
++        o.taken.store(7, Ordering::Release);
++        o.mark_dirty();
++        o.outbox.lock().unwrap().push_back(Batch { n: 7, groups: vec![], waits: vec![o.tl, vk::Semaphore::from_raw(0xa)],
++            wvals: vec![6, 100], after: 100, queued: 0, sent: 0 });
++        let d = o.begin_reader_locked(&mut st, 0xa, 100).unwrap();
++        assert_eq!(d.through, 7, "queued is only six: taken includes the unsent seventh capture");
++        assert_eq!(o.reader.load(Ordering::Acquire), 0, "later prepare cannot recapture old");
++        assert_eq!(o.outbox.lock().unwrap().front().unwrap().waits, [o.tl, vk::Semaphore::from_raw(0xa)]);
++        assert_eq!(o.register_reader_locked(&st, 0xb), Err(ReaderDetachError::Busy));
++        assert_eq!(o.finish_reader_locked(&mut st, d, 6), Err(ReaderDetachError::FrontierIncomplete));
++        assert_eq!(st.graveyard[0].reader_after, 101, "failure cannot settle reserved work");
++        // Pop is not completion either: the sender may have a call or GPU wait in flight.
++        o.outbox.lock().unwrap().pop_front();
++        assert_eq!(o.finish_reader_locked(&mut st, d, 6), Err(ReaderDetachError::FrontierIncomplete));
++        o.finish_reader_locked(&mut st, d, 7).unwrap();
++        assert_eq!((st.graveyard[0].after, st.graveyard[0].reader_after), (7, 0));
++        o.register_reader_locked(&st, 0xb).unwrap();
++        assert_eq!(o.reader_submitted.load(Ordering::Acquire), 0, "B must not wait for A's 100");
++        assert_eq!(o.reader_reserved.load(Ordering::Acquire), 0, "B must not inherit unsubmitted 101");
++    }
++
++    #[test]
++    fn incomplete_reader_and_failed_sparse_prefix_do_not_authorize_destruction() {
++        let o = crate::binds::tests::order();
++        let mut st = State::new();
++        o.register_reader_locked(&st, 0xa).unwrap();
++        o.reader_submitted.store(100, Ordering::Release);
++        assert_eq!(o.begin_reader_locked(&mut st, 0xa, 99), Err(ReaderDetachError::ReaderIncomplete));
++        assert_eq!(o.reader.load(Ordering::Acquire), 0xa);
++        assert!(st.reader_detach.is_none());
++        *o.failed.lock().unwrap() = Some((7, vk::Result::ERROR_OUT_OF_HOST_MEMORY));
++        assert_eq!(o.prefix_error(7), Err(ReaderDetachError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY)));
++        assert_eq!(o.prefix_error(6), Ok(()), "later failures do not name the old prefix");
++        assert_eq!(o.register_reader_locked(&st, 0xb), Err(ReaderDetachError::WrongReader));
++        // An unchecked null store followed by an empty graveyard is not a retirement receipt.
++        o.reader.store(0, Ordering::Release);
++        st.reader_legacy_clear = true;
++        assert_eq!(o.register_reader_locked(&st, 0xb), Err(ReaderDetachError::UncheckedLegacyDetach));
++    }
++
++    #[test]
++    fn device_loss_is_a_terminal_prefix_error() {
++        let o = crate::binds::tests::order();
++        let mut st = State::new();
++        o.register_reader_locked(&st, 0xa).unwrap();
++        o.reader_submitted.store(100, Ordering::Release);
++        o.reader_reserved.store(101, Ordering::Release);
++        o.taken.store(7, Ordering::Release);
++        st.graveyard.push(dead());
++        let drain = o.begin_reader_locked(&mut st, 0xa, 100).unwrap();
++
++        // Inject the original-call error at the real first-error ledger. Even normal frontier
++        // progress (e.g. after a fallback signal) cannot turn it into a destruction receipt.
++        *o.failed.lock().unwrap() = Some((7, vk::Result::ERROR_DEVICE_LOST));
++        o.queued.store(7, Ordering::Release);
++        let lost = Err(ReaderDetachError::Vulkan(vk::Result::ERROR_DEVICE_LOST));
++        assert_eq!(o.prefix_error(drain.through), lost);
++        assert_eq!(o.prefix_error(drain.through), lost, "retry cannot clear the failure");
++        assert_eq!(st.reader_detach, Some(drain));
++        assert_eq!(st.graveyard[0].reader_after, 101);
++        assert_eq!(o.reader_reserved.load(Ordering::Acquire), 101);
++        assert_eq!(o.register_reader_locked(&st, 0xb), Err(ReaderDetachError::Busy));
++    }
++}
+diff --git a/greenfield/umem/src/reader_hw.rs b/greenfield/umem/src/reader_hw.rs
+new file mode 100644
+index 0000000..c4b46f9
+--- /dev/null
++++ b/greenfield/umem/src/reader_hw.rs
+@@ -0,0 +1,239 @@
++//! Opt-in Navi22/RADV regression of the checked detach core, using actual Vulkan calls.
++
++use super::*;
++use crate::{reserve, Block, Config, Kind, KIB, MIB};
++use std::mem::ManuallyDrop;
++use std::sync::atomic::Ordering::Acquire;
++
++const TILE: u64 = 64 * KIB;
++const SLAB: u64 = 512 * KIB;
++const TEST_VA: u64 = 2 * MIB;
++const TEST_WINDOW: u64 = 128 * MIB;
++const WAIT_NS: u64 = 5_000_000_000;
++const KIND: Kind = Kind::GttCached;
++
++unsafe fn timeline(d: &ash::Device) -> vk::Semaphore {
++    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
++    d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).unwrap()
++}
++
++unsafe fn wait_value(d: &ash::Device, sem: vk::Semaphore, value: u64) {
++    d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[sem]).values(&[value]), WAIT_NS)
++        .unwrap_or_else(|e| panic!("waiting for {sem:?}={value}: {e}"));
++}
++
++unsafe fn record_fill(d: &ash::Device, pool: vk::CommandPool, dst: &Block, word: u32) -> vk::CommandBuffer {
++    let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
++        .command_pool(pool).command_buffer_count(1)).unwrap()[0];
++    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()
++        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
++    d.cmd_fill_buffer(cb, dst.buffer(), dst.extents[0].buffer_offset, TILE, word);
++    let to_host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++        .dst_access_mask(vk::AccessFlags::HOST_READ);
++    d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
++        vk::DependencyFlags::empty(), &[to_host], &[], &[]);
++    d.end_command_buffer(cb).unwrap();
++    cb
++}
++
++// Host-coherent GTT. Read back through Vulkan's host mapping after the HOST_READ barrier and
++// timeline wait, without relying on cache-domain behavior of the separate title DMA-BUF mapping.
++unsafe fn read_word(d: &ash::Device, block: &Block) -> u32 {
++    let ptr = d.map_memory(block.memory(), 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap();
++    let word = ptr.cast::<u8>().add(block.extents[0].memory_offset as usize).cast::<u32>().read_volatile();
++    d.unmap_memory(block.memory());
++    word
++}
++
++#[test]
++#[ignore = "requires Navi22/RADV, validation and an external watchdog; run alone"]
++fn detach_real_sparse_capture_and_reattach() {
++    // On assertion/driver failure, retain the device and raw children for process exit rather
++    // than unwinding into Memory::drop with unretired work, possibly behind the closed gate.
++    let owner = ManuallyDrop::new(Arc::new(Memory::new(Config {
++        chunk_size: SLAB, ..Config::default()
++    }).unwrap()));
++    let m = &*owner;
++    let o = m.order();
++    let d = m.device();
++    assert!(o.sender.get().is_none(), "the fixture never starts a bind sender");
++    assert!(!super::super::lazy_unbind_on(), "run with UMEM_STRICT=1");
++
++    unsafe {
++        let mut driver = vk::PhysicalDeviceDriverProperties::default();
++        let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
++        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver).push_next(&mut maintenance);
++        m.instance().get_physical_device_properties2(m.pdev, &mut props);
++        let props = props.properties;
++        assert_eq!((props.vendor_id, props.device_id, driver.driver_id), (0x1002, 0x73df, vk::DriverId::MESA_RADV));
++        assert!(TEST_WINDOW <= maintenance.max_buffer_size);
++        eprintln!("device={} driver={} maxBufferSize={} sparseAddressSpaceSize={}",
++            props.device_name_as_c_str().unwrap().to_string_lossy(), driver.driver_info_as_c_str().unwrap().to_string_lossy(),
++            maintenance.max_buffer_size, props.limits.sparse_address_space_size);
++
++        // A low reservation entirely within title window 0 and within this TEST-ONLY sparse
++        // buffer. Use NOREPLACE and keep the real 64 KiB sparse-resource/memory alignment.
++        let base = ((32 * MIB)..(TEST_WINDOW - TEST_VA)).step_by(TEST_VA as usize)
++            .find_map(|at| reserve(Some(at as usize), TEST_VA).ok()).expect("own a low test title VA");
++        assert_eq!(base as u64 % TILE, 0);
++        assert!(base as u64 + TEST_VA <= TEST_WINDOW);
++        let window = m.create_window(&mut m.lock_state(), 0, TEST_WINDOW).unwrap();
++        let req = d.get_buffer_memory_requirements(window.buffer);
++        assert_eq!(req.alignment, TILE);
++        assert!(req.size <= props.limits.sparse_address_space_size);
++        assert_ne!(req.memory_type_bits & (1u32 << m.types[KIND.index()].unwrap()), 0);
++        eprintln!("test window={TEST_WINDOW} bytes, title VA={base:#x}+{TEST_VA:#x}, sparse alignment={}", req.alignment);
++
++        let queue = d.get_device_queue(m.queue_family(), 0);
++        let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default()
++            .queue_family_index(m.queue_family()), None).unwrap();
++        let (a, b, gate) = (timeline(d), timeline(d), timeline(d));
++        assert_eq!(d.get_semaphore_counter_value(a).unwrap(), 0);
++        m.register_reader_timeline(a).unwrap();
++        let dedicated = m.commit(KIND, base, SLAB).unwrap();
++        let captured = m.commit(KIND, base + SLAB as usize, TILE).unwrap();
++        let final_range = m.commit(KIND, captured.addr + TILE as usize, TILE).unwrap();
++        let keep = m.commit(KIND, final_range.addr + TILE as usize, TILE).unwrap();
++        assert_eq!(captured.memory(), keep.memory());
++        assert_eq!(final_range.memory(), keep.memory(), "its unbind must not retire the shared chunk");
++        assert_ne!(dedicated.memory(), keep.memory());
++
++        m.reader_reserve(100);
++        let cb = record_fill(d, pool, &dedicated, 0xa1a2_a3a4);
++        m.queue_submit(queue, &[cb], Some((a, 100)), vk::Fence::null()).unwrap();
++        wait_value(d, a, 100);
++        assert_eq!(read_word(d, &dedicated), 0xa1a2_a3a4);
++        d.free_command_buffers(pool, &[cb]);
++        assert_eq!(o.reader_submitted.load(Acquire), 100);
++
++        m.reader_reserve(101);
++        let never_submitted = record_fill(d, pool, &dedicated, 0xdead_beef);
++        d.free_command_buffers(pool, &[never_submitted]);
++        // Old producers are permanently closed here. Submission 100 completed; 101 was discarded.
++
++        m.decommit(&dedicated).unwrap();
++        let buried_at = o.taken.load(Acquire);
++        assert_eq!(o.queued.load(Acquire), buried_at);
++        wait_value(d, o.tl, buried_at);
++        o.prefix_error(buried_at).unwrap();
++        let old_charge = m.chunk_accounting(KIND);
++        assert!(old_charge.retiring_bytes >= SLAB);
++
++        m.decommit(&captured).unwrap();
++        let capture_at = buried_at + 1;
++        {
++            let mut st = m.lock_state();
++            m.flush_binds(&mut st); // real prepare only; no sender can take the outbox
++            assert_eq!(st.graveyard.len(), 1);
++            assert_eq!((st.graveyard[0].after, st.graveyard[0].reader_after), (buried_at, 101));
++            let mut outbox = o.outbox.lock().unwrap();
++            assert_eq!(outbox.len(), 1);
++            let batch = outbox.front_mut().unwrap();
++            assert_eq!(batch.n, capture_at);
++            assert_eq!(batch.waits, [o.tl, a]);
++            assert_eq!(batch.wvals, [buried_at, 100]);
++            assert_eq!(batch.groups[0].0, window.buffer);
++            assert_eq!(batch.groups[0].1[0].resource_offset, captured.addr as u64);
++            assert_eq!(batch.groups[0].1[0].memory, vk::DeviceMemory::null());
++            // Add one real semaphore wait to the already-captured batch. No A=101 signal.
++            batch.waits.push(gate);
++            batch.wvals.push(1);
++        }
++        {
++            // Prevent the final decommit's opportunistic SendAfter from taking the capture.
++            let _sending = o.sending.lock().unwrap();
++            m.decommit(&final_range).unwrap();
++        }
++        assert_eq!(o.taken.load(Acquire), capture_at);
++        assert_eq!(o.queued.load(Acquire), buried_at);
++        assert_eq!(d.get_semaphore_counter_value(o.tl).unwrap(), buried_at);
++        assert_eq!(m.lock_state().pending.len(), 1);
++
++        eprintln!("A=100, discarded reservation=101; capture {capture_at} unsent, final unbind unnumbered");
++        let mut detach = m.begin_reader_detach_quiescent(a).unwrap();
++        assert_eq!(detach.frontier(), capture_at);
++        assert_eq!(detach.wait(0).err(), Some(ReaderDetachError::Vulkan(vk::Result::TIMEOUT)));
++        assert_eq!(o.queued.load(Acquire), capture_at, "the sparse call returned");
++        assert_eq!(d.get_semaphore_counter_value(o.tl).unwrap(), buried_at, "GPU gate still closed");
++        assert_eq!(m.register_reader_timeline(b), Err(ReaderDetachError::Busy));
++        {
++            let mut st = m.lock_state();
++            // Its unbind is already done: absent the freeze, a null capture reader would reap it.
++            m.reap(&mut st);
++            assert_eq!(st.graveyard.len(), 1);
++            assert_eq!(st.graveyard[0].reader_after, 101);
++        }
++        assert_eq!(m.chunk_accounting(KIND), old_charge);
++        eprintln!("capture queued but incomplete: TIMEOUT, B refused, old charge frozen");
++
++        d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1)).unwrap();
++        let receipt = detach.wait(WAIT_NS).unwrap();
++        assert_eq!(detach.wait(0).err(), Some(ReaderDetachError::AlreadyFinished));
++        assert_eq!(d.get_semaphore_counter_value(a).unwrap(), 100);
++        assert_eq!(d.get_semaphore_counter_value(o.tl).unwrap(), capture_at);
++        assert_eq!(o.queued.load(Acquire), capture_at);
++        // No other host/GPU producer or owner of either handle exists in this fixture.
++        receipt.destroy();
++        drop(detach);
++        d.destroy_semaphore(gate, None);
++
++        // Separate, fixture-only checked pending-bind barrier. An old-capture receipt neither
++        // numbers this unbind nor sends it. The later batch must not capture the destroyed A.
++        let final_at = capture_at + 1;
++        {
++            let mut st = m.lock_state();
++            assert_eq!(o.taken.load(Acquire), capture_at);
++            assert_eq!(st.graveyard.len(), 1);
++            assert_eq!((st.graveyard[0].after, st.graveyard[0].reader_after), (buried_at, 0));
++            assert_eq!(st.pending.len(), 1);
++            let (buffer, unbind) = &st.pending[0];
++            assert_eq!((*buffer, unbind.resource_offset, unbind.size, unbind.memory),
++                (window.buffer, final_range.addr as u64, TILE, vk::DeviceMemory::null()));
++            m.flush_binds(&mut st);
++            let outbox = o.outbox.lock().unwrap();
++            let batch = outbox.front().unwrap();
++            assert_eq!(batch.n, final_at);
++            assert_eq!(batch.waits, [o.tl]);
++            assert_eq!(batch.wvals, [capture_at]);
++        }
++        o.prefix_error(final_at).unwrap();
++        m.send_through(true, final_at);
++        o.prefix_error(final_at).unwrap();
++        wait_value(d, o.tl, final_at);
++        assert_eq!(m.chunk_accounting(KIND).retiring_bytes, 0);
++        eprintln!("destroyed A after capture {capture_at}; separately completed final unbind {final_at}");
++
++        assert_eq!(d.get_semaphore_counter_value(b).unwrap(), 0);
++        m.register_reader_timeline(b).unwrap();
++        assert_eq!((o.reader_submitted.load(Acquire), o.reader_reserved.load(Acquire)), (0, 0));
++        let new = m.commit(KIND, final_range.addr, TILE).unwrap();
++        m.reader_reserve(1);
++        let cb = record_fill(d, pool, &new, 0xb1b2_b3b4);
++        m.queue_submit(queue, &[cb], Some((b, 1)), vk::Fence::null()).unwrap();
++        wait_value(d, b, 1);
++        assert_eq!(read_word(d, &new), 0xb1b2_b3b4);
++        assert_eq!(d.get_semaphore_counter_value(b).unwrap(), 1);
++        assert_eq!(o.reader_submitted.load(Acquire), 1);
++        assert_eq!(d.get_semaphore_counter_value(o.tl).unwrap(), final_at + 1, "B depended on a new real bind");
++        d.free_command_buffers(pool, &[cb]);
++
++        m.decommit(&new).unwrap();
++        m.decommit(&keep).unwrap();
++        {
++            let mut st = m.lock_state();
++            m.flush_binds(&mut st);
++            let outbox = o.outbox.lock().unwrap();
++            let batch = outbox.front().unwrap();
++            assert_eq!(batch.waits, [o.tl, b]);
++            assert_eq!(batch.wvals, [final_at + 1, 1]);
++        }
++        // B's only submitted work completed; there are no other graphics/watcher borrowers.
++        let mut detach_b = m.begin_reader_detach_quiescent(b).unwrap();
++        detach_b.wait(WAIT_NS).unwrap().destroy();
++        drop(detach_b);
++        d.destroy_command_pool(pool, None);
++        eprintln!("B=1 completed real GPU work on the same Memory; both receipts consumed once");
++        drop(ManuallyDrop::into_inner(owner));
++        assert_eq!(libc::munmap(base as *mut _, TEST_VA as usize), 0);
++    }
++}
+diff --git a/greenfield/umem/tests/sparse_mode.rs b/greenfield/umem/tests/sparse_mode.rs
+index 2cd8e35..fd3eb62 100644
+--- a/greenfield/umem/tests/sparse_mode.rs
++++ b/greenfield/umem/tests/sparse_mode.rs
+@@ -205,7 +205,8 @@ fn an_unbind_waits_for_reads_in_flight() {
+         d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut t), None).unwrap()
+     };
+     let (reader, gate) = (tl(0), tl(0));
+-    h.mem.set_reader_timeline(reader);
++    // Fresh timeline on h.mem's device; this test is its only reader and destruction owner.
++    unsafe { h.mem.register_reader_timeline(reader) }.unwrap();
+     let a = h.mem.commit(Kind::GttCached, w, 64 * KIB).unwrap();
+     let dst = h.mem.commit(Kind::GttCached, w + MIB as usize, 64 * KIB).unwrap();
+     unsafe {
+@@ -242,8 +243,9 @@ fn an_unbind_waits_for_reads_in_flight() {
+         h.mem.decommit(&b).unwrap();
+         h.mem.decommit(&dst).unwrap();
+         d.free_command_buffers(h.pool, &cbs);
+-        h.mem.set_reader_timeline(vk::Semaphore::null());
+-        d.destroy_semaphore(reader, None);
++        // All reader work completed above; no recording/submission producer survives this test.
++        let mut detach = h.mem.begin_reader_detach_quiescent(reader).unwrap();
++        detach.wait(5_000_000_000).unwrap().destroy();
+         d.destroy_semaphore(gate, None);
+     }
+ }
+@@ -260,7 +262,8 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
+         let mut t = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+         d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut t), None).unwrap()
+     };
+-    h.mem.set_reader_timeline(reader);
++    // Fresh timeline on h.mem's device; this test is its only reader and destruction owner.
++    unsafe { h.mem.register_reader_timeline(reader) }.unwrap();
+     // Recorded work, not submitted yet, will signal 2.
+     h.mem.reader_reserve(2);
+     let big = h.mem.commit(Kind::GttCached, w, 32 * MIB).unwrap(); // above chunk_size: a chunk of its own
+@@ -282,8 +285,9 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
+     assert_eq!(h.mem.buried(), 0, "freed once the reader passed its reserved value");
+     assert_eq!(h.mem.chunk_accounting(Kind::GttCached).retiring_bytes, 0);
+     h.mem.decommit(&next).unwrap();
+-    h.mem.set_reader_timeline(vk::Semaphore::null());
+-    unsafe { d.destroy_semaphore(reader, None) };
++    // The only recorded-work fixture was explicitly settled at 2; no future reader producer.
++    let mut detach = unsafe { h.mem.begin_reader_detach_quiescent(reader) }.unwrap();
++    unsafe { detach.wait(5_000_000_000).unwrap().destroy() };
+ }
+ 
+ /// The mapping system calls run outside the state lock (src/mapping.rs): threads viewing, unviewing and releasing
