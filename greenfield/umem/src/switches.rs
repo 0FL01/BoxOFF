@@ -13,7 +13,7 @@
 //! 2. Define it as a `static` [`Switch`] next to the code that reads it (one place, AGENTS.md rule
 //!    3), with the owner, reason and removal condition (rule 2), and replace the env read by
 //!    `on()`/`get()`.
-//! 3. Add it to `ALL` of its crate (this file's for umem, `vkback::switches::ALL` for vkback).
+//! 3. Add it to `vkback::switches::ALL` for the live renderer.
 //! 4. Set its toggles.txt line's `runtime` column to `yes` (vkback tests/policy.rs checks both).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -75,9 +75,6 @@ impl Switch {
         Ok(old)
     }
 }
-
-/// umem's runtime switches (see the head of this file for adding one).
-pub static ALL: &[&Switch] = &[&crate::binds::MERGE, &crate::binds::COALESCE];
 
 /// One `NAME=VALUE` line applied to the first switch of `all` with that name. Ok: (name, old, new);
 /// Err: why the line was refused (unknown name, not runtime, unparsable value, no `=`).

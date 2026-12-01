@@ -517,17 +517,14 @@ pub struct VulkanBackend {
     /// The pipeline `build_pipeline` is building.
     building: u64,
     pub live: bool,
-    /// Live: textures filled from title memory, refreshed in turns at presents (the title streams
-    /// and decodes into them after creation): id, key, hash of the last contents.
+    /// Live: textures filled from title memory: id, key, hash of the last contents.
     tex_keys: BTreeMap<u64, (frame::texture::TexKey, u64)>,
     /// Live: the description of each GPU-filled texture, kept for its refills.
     fill_info: HashMap<u64, std::sync::Arc<frame::texture::TextureInfo>>,
-    refresh_at: u64,
     pub refreshed: (u64, u64),
     /// Live: the textures filled from title memory that the PE side's write reports mark dirty
-    /// (`texwatch`); only those are filled again (`VKB_TEX_POLL=1`: the old turns at presents).
+    /// (`texwatch`); only those are filled again.
     pub texw: texwatch::TexWatch,
-    tex_poll: bool,
     /// Live: image clears, uploads and GPU fills, recorded here instead of a submit and an idle
     /// wait each; submitted ahead of the next batch (`flush_setup`, `submit`).
     setup: Option<vk::CommandBuffer>,
@@ -629,14 +626,11 @@ pub struct VulkanBackend {
     /// Direct mode: a draw or dispatch was recorded after the open clamp prologue took its place
     /// (gpu-hints #5 count in `execute_indirect`).
     wrote_after_pro: bool,
-    /// Precise: narrow barrier source scopes to the stages that ran since the last barrier (VKB_NARROW=0 off).
-    narrow: bool,
     /// Stages and write accesses of work recorded since the last barrier.
     since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Ops recorded in the current epoch body.
     body_ops: u32,
-    /// Precise: keep one dynamic-rendering pass across consecutive draws to the same targets (VKB_MERGE_PASS=0 off).
-    merge_pass: bool,
+    /// Precise: keep one dynamic-rendering pass across consecutive draws to the same targets.
     pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
     bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     marks_on: bool,
@@ -648,11 +642,6 @@ pub struct VulkanBackend {
     /// the report can give the clamped argument sizes per pipeline.
     prof_indirect: Vec<(u64, u64, u32)>,
     prof_activity: Option<Result<gpuprof::DispatchActivity, String>>,
-    /// The per-format clear value conversion (clear.rs `color_value`) on; `VKB_CLEAR_CONVERT=0` turns it
-    /// off (A/B; s1 switched it within one run through a `<shot>.convert` trigger since removed).
-    /// Owner: correctness/sentinel agent. Removed once a run on main with it on has shown nothing
-    /// that needs the float bits back (the c5/c5b losses were a build confound, correctness.md).
-    pub clear_convert: bool,
     pub sync_stats: SyncStats,
 }
 
@@ -887,9 +876,7 @@ impl VulkanBackend {
                 live: false,
                 tex_keys: BTreeMap::new(),
                 fill_info: HashMap::new(),
-                refresh_at: 0,
                 texw: Default::default(),
-                tex_poll: crate::envc!("VKB_TEX_POLL").is_ok_and(|v| v == "1"),
                 setup: None,
                 setup_ops: 0,
                 setup_temps: vec![],
@@ -946,10 +933,8 @@ impl VulkanBackend {
                 epoch_clamps: vec![],
                 clamp_pro: None,
                 wrote_after_pro: false,
-                narrow: crate::envc!("VKB_NARROW").map_or(true, |v| v != "0"),
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                 body_ops: 0,
-                merge_pass: crate::envc!("VKB_MERGE_PASS").map_or(true, |v| v != "0"),
                 pass_open: None,
                 bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
                 marks_on: crate::envc!("VKB_MARKS").map_or(true, |v| v != "0"),
@@ -957,7 +942,6 @@ impl VulkanBackend {
                 prof_tags: gpuprof::ProfTags::default(),
                 prof_indirect: vec![],
                 prof_activity: None,
-                clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
             };
             be.mk_pool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MK_CAP), None).map_err(|e| format!("timestamp pool: {e}"))?;
@@ -1001,8 +985,7 @@ impl VulkanBackend {
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
         let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        let bar = crate::envc!("VKB_ROOT_VRAM").is_ok();
-        let scratch = if bar { self.d.buffer_bar(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER)? } else { self.d.buffer(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true)? };
+        let scratch = self.d.buffer(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true)?;
         self.scratch = Some(scratch);
         unsafe {
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -2656,7 +2639,7 @@ impl VulkanBackend {
         if self.watched(id) {
             self.watch_dump(id, words);
         }
-        let keep = self.precise && self.merge_pass && !self.qstats;
+        let keep = self.precise && !self.qstats;
         let merged = keep && self.same_pass() && !(self.rec.topology == 17 && !rect_gs);
         let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
         let (mut ncolors, mut depth_att, mut has_stencil, mut att_layers) = (0usize, None, false, u32::MAX);

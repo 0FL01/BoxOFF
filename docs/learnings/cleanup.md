@@ -57,8 +57,28 @@ runs later: write now").
   its own with a gate.
 - The PE translation, draw.rs and shader_cache go with the queued row "vkback computes its own slot reads".
 - victory-shader `emit::host` (D3D12 test harness) and `victory translate --pipelines`: translator area.
-- vkback flags still on the triage's REMOVE list (in lib.rs/live.rs/arena.rs and others: LINEAR_INPLACE,
-  MERGE_PASS, NARROW, CLEAR_CONVERT, MARKS, PRESENT_CALL, ROOT_VRAM, SYNC, TEX_POLL, TEX_LAZY, TITLE_KIND,
+- vkback flags still on the historical triage's REMOVE list (in lib.rs/live.rs/arena.rs and others: MARKS,
+  SYNC, TEX_LAZY, TITLE_KIND,
   GPUCMP, KEEP_DESTROYED, FAULT_SITES, ARENA_BLOCK_MB, STATS, HEAP_SLOTS, TRANSLATE_THREADS, PIPE_THREADS,
-  WINDOW, XOR_DETILE, UMEM_BIND_COALESCE), VKB_SHADER_OVERLAY (needs the maintainer's yes), VICTORY_POOL_NO_ASSERT
+  WINDOW), VKB_SHADER_OVERLAY (needs the maintainer's yes), VICTORY_POOL_NO_ASSERT
   (needs a decision: it hides a title assert), VICTORY_SHADER_LOOP_LIMIT (translator area).
+
+## Native consolidation (2026-12-01)
+
+This batch removes 10 registry rows (**143→133**), including nine of the 20 old A/B switches. These are source decisions for current native Boxon, not new performance measurements:
+
+| Removed setting | Behavior kept and why |
+| --- | --- |
+| `VKB_CLEAR_CONVERT` | Convert per view format. The old float-bit clear is wrong on integer attachments; the earlier loss was a build confound ([correctness](correctness.md)). |
+| `VKB_XOR_DETILE` | Existing supported `SW_64KB_R_X` equation with the same format/shape restrictions. Turning it off loses valid addressing; no new XOR modes are implied ([census](xor-swizzle.md)). |
+| `VKB_ROOT_VRAM` | Current host-visible indirect scratch. The alternate placement only moved 2 MiB in this code and the historical small A/B gave no demonstrated gain ([GPU time](gpu-time.md)). |
+| `VKB_TEX_POLL`, `VKB_REFRESH_MB` | Write-driven dirty/refused/timed-partial refresh, not an unrestricted scan or the obsolete scan budget. Synchronous I/O's final write notice remains in place. |
+| `VKB_MERGE_PASS`, `VKB_NARROW` | Existing precise attachment grouping and source scopes. Scope/attachment rules remain the native defaults; no FPS credit. The separate `VKB_SYNC=global` diagnostics remain. |
+| `VKB_PRESENT_CALL` | Existing barrier hint and actual Present resource fallback. The bypass did not fix the historical exposure failure ([exposure bisect](exposure-pair.md)); current native launcher does not use it. |
+| `UMEM_BIND_COALESCE`, `UMEM_BIND_MERGE` | Exact-pending-range replacement and valid non-overlapping adjacent compaction. Historical ABBA measured ~60% fewer flushes with replacement, not FPS gain; the driver component measured the cost of many unbinds ([streaming](streaming.md), [binds](umem-binds.md)). Keep both retirement guards. |
+
+**Retained:** `VKB_LINEAR_INPLACE` still distinguishes two meaningfully different transports. Direct aliasing has unresolved external-image/ownership rules; blanket copied-image fallback lacks closure for several GPU-to-title consumers. See [native memory transport](native-memory-transport.md). Removing it now would either lock in that unresolved path or silently change correctness. The sparse cost and mapping diagnostics, stats, and query tools remain.
+
+No removed key is read by the native launcher/config or in a shader-cache key. The local `.env.boxon*` files are original private legacy experiments, not sourced by native `tools/play.sh`; keep them byte-identical. Their old ambient/card-buffer/publish/typed-load/reflection/skin/mark keys have no tracked current consumer. Do not copy those profiles into new native configs. Historical commands below and in related learnings describe their named commits, not current knobs.
+
+Phoenix verification: 183 library tests, six policy checks and three GPU sparse tests (exact-range replacement, adjacent merging, sender flush ordering) passed. The hashed native bundle ran with original RT in `D7-native-cleanup` (`20261201-121316`, 260 s, expected exit 124). Two inspected game-window captures show the changed camera and intact scene. No device loss or pressure stop; mixer default unchanged. The single profiled frame and unrated frame-time window are smoke evidence, not a performance comparison.

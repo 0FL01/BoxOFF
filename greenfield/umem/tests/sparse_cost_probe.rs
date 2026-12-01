@@ -1,6 +1,6 @@
 //! Probe: what does RADV's vkQueueBindSparse cost per SparseMemoryBind, and per page?
 //! umem's flushes took ~40 us per bind in the streaming dip (streaming.md, hand-off 3); whether
-//! merging adjacent binds into one (`binds.rs`, UMEM_BIND_MERGE) saves that cost depends on it
+//! merging adjacent binds into one (`binds.rs`) saves that cost depends on it
 //! being per bind rather than per page. Runs 64 x 64 KiB binds against 1 x 4 MiB of the same
 //! memory, and the matching unbinds, on umem's sparse family (1). `cargo test --release -p umem
 //! --test sparse_cost_probe -- --ignored --nocapture`.

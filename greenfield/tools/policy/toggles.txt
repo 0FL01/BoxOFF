@@ -34,7 +34,6 @@ VKB_DXIL_PROBE         path   dxil-probe tool
 VKB_FILL               test   constant ramp into one R32_FLOAT texture
 VKB_ARENA_BLOCK_MB     debug  arena block size (device-loss stress: many fresh allocations, devlost-3)
 VKB_GPUCMP             debug  compare a view's bytes as the GPU reads them
-VKB_XOR_DETILE         ab     SW_64KB_R_X textures get addresses (frame tiling.rs); =0 every XOR mode unaddressable
 VKB_HEAP_SLOTS         tune
 VKB_LIGHTING           debug  native typed diffuse and sky witnesses, remove when RT replacement qualifies
 VKB_KEEP_DESTROYED     debug  keep destroyed objects (texture code)
@@ -46,9 +45,7 @@ VKB_LIVE_DIR           path
 VKB_LIVE_LOG           path
 VKB_LIVE_SHOT          debug  screenshots
 VKB_MARKS              ab     per-op GPU timestamps (cost 5-20 ms; off for GPU busy figures)
-VKB_MERGE_PASS         ab     merged render passes (replay: within noise)
 VKB_MSDEBUG            debug  mesh shader debug
-VKB_NARROW             ab     narrow barrier scopes (replay: within noise)
 VKB_NOP_TIMING         debug  vk-replay
 VKB_NO_PIPELINE_CACHE  debug
 VKB_NO_RTBUILD         ab     vk-replay only: drop the ray-tracing structure builder (recordings use the recording arena, where the builder does not work yet; remove when replays run the builder)
@@ -58,12 +55,9 @@ VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after 
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
 VKB_PREAPPLY           debug  vk-replay
-VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PROBE              debug  vk-replay
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
-VKB_REFRESH_MB         tune
 VKB_REFRESH_MS         tune
-VKB_ROOT_VRAM          ab     t254/scratch in BAR VRAM (replay: no difference, one run)
 VKB_RTCHECK            path   structure check: builder stages, header changes, bad instances per frame, to this file (rtcheck.rs, struct-writer)
 VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
 VKB_SHADER_OVERLAY     ab     "Compiling shaders N/M" line while draws wait for pipelines (default on; 0: no line, draws wait either way)
@@ -75,16 +69,12 @@ VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
 VKB_TEST_SHADER        debug  vk-replay
 VKB_TEXTURE_ROOM       ab     texture budget (texture code)
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
-UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending bind of the same range (umem binds.rs)
-UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
 UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 1000 ms; umem binds.rs, title-waits row 6s4)
 UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
 VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
-VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)
 VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
 VKB_TEX_LAZY           ab     vk-replay
-VKB_TEX_POLL           ab     texture polling (texture code)
 VKB_TITLE_KIND         ab     title memory kind in the replay (+11% in GTT, one run)
 VKB_TRACE              debug
 VKB_TRANSLATE_DIR      path
