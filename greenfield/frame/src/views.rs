@@ -34,13 +34,16 @@ pub enum View {
 }
 
 impl View {
-    /// The resource objects the view names.
-    pub fn resources(&self) -> Vec<u64> {
-        match self {
-            View::Shader { resource, .. } => vec![*resource],
-            View::Unordered { resource, counter, .. } => vec![*resource, *counter],
-            _ => vec![],
-        }
+    /// The resource objects the view names, in resource/counter order. The iterator owns its
+    /// at most two IDs; zero and duplicate IDs are preserved for the caller to interpret.
+    #[inline]
+    pub fn resources(&self) -> impl ExactSizeIterator<Item = u64> + use<> {
+        let (ids, count) = match self {
+            View::Shader { resource, .. } => ([*resource, 0], 1),
+            View::Unordered { resource, counter, .. } => ([*resource, *counter], 2),
+            _ => ([0; 2], 0),
+        };
+        ids.into_iter().take(count)
     }
     /// The memory address of a placed view.
     pub fn placed_address(&self) -> Option<u64> {
@@ -263,6 +266,32 @@ impl TargetRecord {
 mod tests {
     use super::*;
     use crate::decode::Call;
+
+    /// Resource enumeration must not invent IDs, drop a zero/counter, or deduplicate a UAV.
+    #[test]
+    fn resource_ids_preserve_kind_order_zero_and_duplicates() {
+        let cases: Vec<(View, &[u64])> = vec![
+            (View::Constant { address: 0x1000, size: 256 }, &[]),
+            (View::Shader { resource: 7, desc: None }, &[7]),
+            (View::Shader { resource: 0, desc: Some([0; 10]) }, &[0]),
+            (View::Unordered { resource: 11, counter: 13, desc: None }, &[11, 13]),
+            (View::Unordered { resource: 17, counter: 17, desc: Some([0; 10]) }, &[17, 17]),
+            (View::Unordered { resource: 0, counter: 19, desc: None }, &[0, 19]),
+            (View::Unordered { resource: 23, counter: 0, desc: None }, &[23, 0]),
+            (View::Unordered { resource: 0, counter: 0, desc: None }, &[0, 0]),
+            (View::Sampler([0; 13]), &[]),
+            (View::ConsoleSampler([0; 27]), &[]),
+            (View::Placed { unordered: false, resource: [0; 14], desc: [0; 16] }, &[]),
+            (View::Placed { unordered: true, resource: [0; 14], desc: [0; 16] }, &[]),
+        ];
+        for (view, expected) in cases {
+            let ids = view.resources();
+            // The old Vec owned its IDs independently of the view; keep that contract too.
+            drop(view);
+            assert_eq!(ids.len(), expected.len());
+            assert_eq!(ids.collect::<Vec<_>>(), expected);
+        }
+    }
 
     fn shader_view_bytes(resource: u64, desc: [u32; 10]) -> Vec<u8> {
         let mut b = vec![1];
