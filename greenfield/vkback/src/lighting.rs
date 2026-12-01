@@ -1,36 +1,35 @@
-//! Opt-in native diffuse witness. Original title passes still run; neither
-//! this witness nor `probe` enables a BVH/traversal skip. See the Lighting goal.
+//! Read-only probe of the stock RayMiss sky and diffuse Resolve operands.
 
-use super::{Translated, ViewKey, VulkanBackend, viewdesc, vk};
+use super::{ViewKey, VulkanBackend, vk};
 use crate::fx::HashMap;
 use ash::vk::Handle;
 use frame::backend::Stage;
 
+mod contract;
 mod sky;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Role { Resolve, Radiance, Air, Miss }
+const RAY_MISS: &str = "06bb6e728c7c99bf4c9fc1630e9b902b";
+const DIFFUSE_RESOLVE: &str = "34fb51b8a0312e82127cfd2c2d8ac550";
 
-impl Role {
-    fn of(hash: &str) -> Option<Self> {
-        // Full shader-store ids; the two Resolve variants have the same
-        // native resource-use coordinates. Unmatched title versions stay original.
-        Some(match hash {
-            "34fb51b8a0312e82127cfd2c2d8ac550" | "2bed88a03a2f5558d05dc33c6be42f98" => Self::Resolve,
-            "e6d8226a6870f57749602d8a28260d7b" => Self::Radiance,
-            "b7de1a805fbbac3c306d162e4c201e97" => Self::Air,
-            "06bb6e728c7c99bf4c9fc1630e9b902b" => Self::Miss,
-            _ => return None,
-        })
-    }
+#[derive(Clone, Copy, Debug)]
+struct Published { addr: u64, resource: u64, binding: u32, key: ViewKey }
 
-    fn output_dwords(self) -> u32 {
-        match self { Self::Resolve => 176, Self::Radiance => 16, Self::Air => 32, Self::Miss => 104 }
-    }
-}
+#[derive(Clone, Copy, Debug)]
+struct BufferView { table_addr: u64, addr: u64, len: u64, cbv: bool }
 
 #[derive(Clone, Copy)]
-struct Published { addr: u64, resource: u64, binding: u32, key: ViewKey }
+struct BufferInput {
+    slot: u32,
+    view: BufferView,
+    location: umem::GpuLocation,
+    backing: Option<u64>,
+}
+
+impl std::fmt::Debug for BufferInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "slot {} {:?} {:?} backing {:?}", self.slot, self.view, self.location, self.backing)
+    }
+}
 
 struct Pass {
     dev: ash::Device,
@@ -43,9 +42,11 @@ struct Pass {
 
 struct Binding {
     set: vk::DescriptorSet,
-    /// None is recorded but not yet part of the list submission that owns it.
+    /// Sky submission and image pin. None is recorded but not yet submitted.
     serial: Option<u64>,
-    images: [vk::Image; 2],
+    image: vk::Image,
+    sky_frame: Option<u64>,
+    resolve: Option<contract::Record>, // May still own the report tail after the sky image pin retires.
 }
 
 impl Drop for Pass {
@@ -63,25 +64,24 @@ impl Drop for Pass {
 
 pub(super) struct Lighting {
     published: HashMap<u32, Published>,
-    witness: bool,
-    pass: Option<Pass>,
-    sky: Option<sky::Mode>,
+    buffer_views: HashMap<u32, BufferView>,
+    sample: Option<sky::Sample>,
+    sky_unavailable: bool,
 }
 
 impl Lighting {
     pub(super) fn configured() -> Option<Self> {
-        // Diagnostic: remove when the actual RT replacement is qualified.
+        // Native lighting: remove after the Resolve receiving units and route are verified.
         let value = crate::envc!("VKB_LIGHTING").ok()?;
-        let witness = match value {
-            "probe" => false,
-            "witness" | "sky" => true,
+        match value {
+            "probe" => {},
             "off" | "0" => return None,
             _ => {
                 umem::loud::fail("unknown VKB_LIGHTING mode (title lighting kept)", || value.to_owned());
                 return None;
             }
-        };
-        Some(Self { published: Default::default(), witness, pass: None, sky: (value == "sky").then(sky::Mode::default) })
+        }
+        Some(Self { published: Default::default(), buffer_views: Default::default(), sample: None, sky_unavailable: false })
     }
 
     pub(super) fn publish(&mut self, slot: u32, addr: u64, resource: u64, binding: u32, key: ViewKey) {
@@ -90,25 +90,22 @@ impl Lighting {
 
     pub(super) fn forget(&mut self, slot: u32) {
         self.published.remove(&slot);
-        if let Some(sky) = &mut self.sky { sky.exposure_views.remove(&slot); }
+        self.buffer_views.remove(&slot);
     }
 
-    pub(super) fn exposure_view(&mut self, slot: u32, table_addr: u64, addr: u64) {
-        if let Some(sky) = &mut self.sky { sky.exposure_views.insert(slot, (table_addr, addr)); }
+    pub(super) fn lighting_buffer_view(&mut self, slot: u32, table_addr: u64, addr: u64, len: u64, cbv: bool) {
+        self.buffer_views.insert(slot, BufferView { table_addr, addr, len, cbv });
     }
 
     pub(super) fn submitted(&mut self, serial: u64) {
-        if let Some(p) = self.pass.as_mut() {
-            for b in &mut p.sets { b.serial.get_or_insert(serial); }
-        }
-        if let Some(sample) = self.sky.as_mut().and_then(|s| s.sample.as_mut()) {
-            for b in &mut sample.pass.sets { b.serial.get_or_insert(serial); }
+        if let Some(sample) = &mut self.sample {
+            sample.submitted(serial);
         }
     }
 
     pub(super) fn pins(&self, image: vk::Image, done: u64) -> bool {
-        self.pass.iter().chain(self.sky.iter().filter_map(|s| s.sample.as_ref().map(|s| &s.pass))).any(|p| p.sets.iter().any(|b| {
-            b.serial.is_none_or(|s| s > done) && b.images.contains(&image)
+        self.sample.as_ref().is_some_and(|s| s.pass.sets.iter().any(|b| {
+            b.image == image && b.serial.is_none_or(|s| s > done)
         }))
     }
 }
@@ -137,35 +134,54 @@ impl VulkanBackend {
         Some((slot, addr))
     }
 
-    fn lighting_view(&self, root: u32, offset: u32, binding: u32) -> Option<(u32, Published, [u32; 2])> {
-        let (slot, addr) = self.lighting_slot(root, offset)?;
-        let p = *self.lighting.as_ref()?.published.get(&slot)?;
-        let img = self.images.get(&p.resource)?;
-        if p.addr != addr || p.binding != binding || img.image != p.key.image
-            || self.shown.0.get(slot as usize).copied() != Some(p.key.image.as_raw())
-            || !self.views.contains_key(&p.key) || img.desc.samples != 1 || img.base != 0
-            // Dedicated or arena-backed optimal images only, not title-memory LINEAR aliases.
-            || (img.mem == vk::DeviceMemory::null() && !self.arena_of.contains_key(&img.image))
-            || p.key.mip != 0 || p.key.min_lod != 0
-        {
-            return None;
-        }
-        Some((slot, p, [u32::try_from(img.desc.width).ok()?, img.desc.height]))
+    fn lighting_buffer(&self, root: u32, dwords: u32, cbv: bool, end: u64) -> Option<BufferInput> {
+        let (slot, table_addr) = self.lighting_slot(root, dwords)?;
+        let view = *self.lighting.as_ref()?.buffer_views.get(&slot)?;
+        let limit = if cbv { self.d.limits.max_uniform_buffer_range } else { self.d.limits.max_storage_buffer_range };
+        if view.table_addr != table_addr || view.cbv != cbv || slot >= crate::RAW_TWIN
+            || end > view.len.min(u64::from(limit))
+        { return None; }
+        view.addr.checked_add(end)?;
+        crate::maporder::check(view.addr, end);
+        let tm = self.tm.as_ref()?;
+        // `locate` ends at this mapping, unlike `locate_span`. Check the
+        // bound prefix itself, before deriving a physical pointer into it.
+        let location = tm.locate(view.addr)?;
+        if location.remaining < end || location.buffer == vk::Buffer::null()
+            || location.device_address == 0 || location.device_address % 4 != 0
+        { return None; }
+        location.device_address.checked_add(end)?;
+        let backing = tm.backing(view.addr).map(|(addr, _)| addr);
+        Some(BufferInput { slot, view, location, backing })
     }
 
-    fn make_lighting_pass(&self, code: &[u8], types: &[vk::DescriptorType], push_size: u32) -> Result<Pass, String> {
+    /// The actual typed descriptor published for the requested shader coordinate.
+    fn lighting_binding(&self, root: u32, offset: u32, binding: u32) -> Option<(u32, Published, vk::ImageView)> {
+        let (slot, addr) = self.lighting_slot(root, offset)?;
+        let p = *self.lighting.as_ref()?.published.get(&slot)?;
+        let image = self.images.get(&p.resource)?.image;
+        if p.addr != addr || p.binding != binding || image != p.key.image
+            || self.shown.0.get(slot as usize).copied() != Some(image.as_raw())
+        { return None; }
+        Some((slot, p, *self.views.get(&p.key)?))
+    }
+
+    fn make_lighting_pass(&self, code: &[u8], sampled_image: bool, push_size: u32) -> Result<Pass, String> {
         const SETS: u32 = sky::SETS;
         let stage = vk::ShaderStageFlags::COMPUTE;
-        let bindings: Vec<_> = types.iter().enumerate().map(|(i, &ty)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(ty).descriptor_count(1).stage_flags(stage)).collect();
+        let ty = vk::DescriptorType::SAMPLED_IMAGE;
+        let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(ty).descriptor_count(1).stage_flags(stage)];
         let words: Vec<u32> = code
             .chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
         let mut p = Pass { dev: self.d.dev.clone(), pipeline: vk::Pipeline::null(), layout: vk::PipelineLayout::null(),
             set_layout: vk::DescriptorSetLayout::null(), pool: vk::DescriptorPool::null(), sets: vec![] };
         (|| -> ash::prelude::VkResult<()> { unsafe {
-            p.set_layout = p.dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
-            let layouts = [p.set_layout];
+            if sampled_image {
+                p.set_layout = p.dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
+            }
+            let layouts = if sampled_image { std::slice::from_ref(&p.set_layout) } else { &[] };
             let push = [vk::PushConstantRange::default().stage_flags(stage).size(push_size)];
-            p.layout = p.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None)?;
+            p.layout = p.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(layouts).push_constant_ranges(&push), None)?;
             let module = p.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main")).layout(p.layout);
             let made = p.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
@@ -174,123 +190,58 @@ impl VulkanBackend {
                 Ok(pipelines) => pipelines[0],
                 Err((partial, e)) => { for pipe in partial { p.dev.destroy_pipeline(pipe, None); } return Err(e); }
             };
-            let sizes: Vec<_> = types.iter().map(|&ty| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(SETS)).collect();
-            p.pool = p.dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes), None)?;
-            let layouts = [p.set_layout; SETS as usize];
-            p.sets = p.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p.pool).set_layouts(&layouts))?
-                .into_iter().map(|set| Binding { set, serial: Some(0), images: [vk::Image::null(); 2] }).collect();
+            if sampled_image {
+                let sizes = [vk::DescriptorPoolSize::default().ty(ty).descriptor_count(SETS)];
+                p.pool = p.dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes), None)?;
+                let layouts = [p.set_layout; SETS as usize];
+                p.sets = p.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p.pool).set_layouts(&layouts))?
+                    .into_iter().map(|set| Binding { set, serial: Some(0), image: vk::Image::null(), sky_frame: None, resolve: None }).collect();
+            }
             Ok(())
         } })().map_err(|e| e.to_string())?;
         Ok(p)
     }
 
-    pub(super) fn lighting_after_dispatch(&mut self, cb: vk::CommandBuffer, id: u64, direct: Option<(u32, u32, u32)>, counted: Option<[u32; 3]>, tr: &[Translated]) {
-        let Some(role) = self.pipelines.get(&id).and_then(|p| {
-            let [(stage, idx)] = p.shaders.as_slice() else { return None };
-            if stage != "compute" { return None; }
-            Role::of(&self.cfg.shaders.get(*idx as usize)?.1)
-        }) else { return };
-        let output = self.lighting_view(1, role.output_dwords(), 1);
-        let category = match role {
-            Role::Resolve => "lighting probe Resolve",
-            Role::Radiance => "lighting probe Radiance",
-            Role::Air => "lighting probe Air",
-            Role::Miss => "lighting probe Miss",
-        };
-        self.note(category, || format!("pipeline {id:#x}, groups {direct:?}, output {:?}", output.map(|(i, p, e)| (i, p.key, e))));
-        if role == Role::Miss {
-            if self.batch && self.direct && self.lighting.as_ref().is_some_and(|l| l.sky.is_some()) {
-                self.lighting_sky_sample(cb, id);
-            }
-            return;
-        }
-        if role != Role::Resolve { return; }
-        let Some((light, out, extent)) = output.filter(|(_, p, e)| {
-            p.key.fmt == vk::Format::R32_UINT && p.key.ty == vk::ImageViewType::TYPE_2D
-                && p.key.layer == 0 && p.key.layers == 1 && e.iter().all(|&x| x > 1)
-        }) else {
-            self.note("lighting Resolve output not admitted (title output kept)", || format!("pipeline {id:#x}"));
-            return;
-        };
-        // Both admitted variants fetch red from +688 for the pixel's reverse-Z
-        // background test. The donor's usual +464 can hold stencil here.
-        let depth = self.lighting_view(0, 688, 0).filter(|(_, p, e)| {
-            *e == extent && p.key.ty == vk::ImageViewType::TYPE_2D && p.key.layer == 0 && p.key.layers == 1
-                && p.key.comps & viewdesc::STENCIL_ASPECT == 0
-                && matches!(viewdesc::mapping(p.key.comps).r, vk::ComponentSwizzle::IDENTITY | vk::ComponentSwizzle::R)
-                && self.images[&p.resource].depth && p.key.image != out.key.image
-        });
-        let Some((depth, depth_view, _)) = depth else {
-            self.note("lighting Resolve depth not admitted (title output kept)", || format!("pipeline {id:#x}, {extent:?}"));
-            return;
-        };
-        let depth_offset = (depth_view.addr - self.rec.root_table(Stage::Compute, 0)) / 4;
-        self.note("lighting Resolve typed inputs", || format!("pipeline {id:#x}, root0+{depth_offset} {:?}, output {light} {extent:?}", depth_view.key.fmt));
-        let nonempty = direct.zip(tr.first().and_then(|t| t.threads)).is_some_and(|((x, y, z), g)| {
-            z == 1 && g[2] == 1 && x != 0 && y != 0 && x.saturating_mul(g[0]) >= extent[0] && y.saturating_mul(g[1]) >= extent[1]
-        });
-        if !nonempty || counted.is_some_and(|n| n[0] < extent[0] || n[1] < extent[1] || n[2] != 1)
-            || !self.batch || !self.direct || !self.lighting.as_ref().is_some_and(|l| l.witness) { return; }
-        let (sky, producer) = if let Some(mode) = self.lighting.as_ref().and_then(|l| l.sky.as_ref()) {
-            let Some(sample) = mode.sample.as_ref().filter(|s| s.last_frame.is_some_and(|f| f <= self.frame_no && self.frame_no - f <= 1)) else {
-                self.note("lighting sky not fresh (title output kept)", String::new);
-                return;
-            };
-            (sample.buffer.addr, sample.last_frame)
-        } else { (0, None) };
-        if self.lighting.as_ref().unwrap().pass.is_none() {
-            let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::STORAGE_IMAGE];
-            match self.make_lighting_pass(include_bytes!(concat!(env!("OUT_DIR"), "/lighting_resolve.spv")), &types, 24) {
-                Ok(pass) => self.lighting.as_mut().unwrap().pass = Some(pass),
-                Err(e) => {
-                    self.note("lighting witness pipeline unavailable (title output kept)", || e);
-                    self.lighting.as_mut().unwrap().witness = false;
-                    return;
-                }
-            }
-        }
-        let done = self.completed_serial();
-        let pass = self.lighting.as_mut().unwrap().pass.as_mut().unwrap();
-        let Some(binding) = pass.sets.iter_mut().find(|b| b.serial.is_some_and(|s| s <= done)) else {
-            self.note("lighting witness descriptor pool busy (title output kept)", String::new);
-            return;
-        };
-        let (pipeline, layout) = (pass.pipeline, pass.layout);
-        let set = binding.set;
-        binding.serial = None;
-        binding.images = [depth_view.key.image, out.key.image];
-        let image = |key| vk::DescriptorImageInfo::default().image_view(self.views[&key]).image_layout(vk::ImageLayout::GENERAL);
-        let sampled = [image(depth_view.key)];
-        let storage = [image(out.key)];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&sampled),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&storage),
-        ];
-        unsafe { self.d.dev.update_descriptor_sets(&writes, &[]); }
-        let token = producer.and_then(sky::token).unwrap_or(0);
-        let words = [sky as u32, (sky >> 32) as u32, extent[0], extent[1], if sky == 0 { 0.15f32 } else { 0.07f32 }.to_bits(), token];
-        let bytes = words.map(u32::to_le_bytes);
-        let bytes = bytes.as_flattened();
-        let sync = |be: &Self, src, dst, read, write| {
-            let b = [vk::MemoryBarrier2::default().src_stage_mask(src).dst_stage_mask(dst).src_access_mask(read).dst_access_mask(write)];
-            unsafe { be.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)); }
-        };
+    fn dispatch_lighting_sample(&mut self, cb: vk::CommandBuffer, op: &'static str,
+        (pipeline, layout): (vk::Pipeline, vk::PipelineLayout), set: Option<vk::DescriptorSet>,
+        push: &[u8], report: vk::BufferMemoryBarrier2<'_>,
+    ) {
         let all = vk::PipelineStageFlags2::ALL_COMMANDS;
         let cs = vk::PipelineStageFlags2::COMPUTE_SHADER;
-        let uses = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
-        sync(self, all, cs, uses, vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE);
-        self.mark(cb, "op: lighting Resolve witness");
+        let before = [vk::MemoryBarrier2::default().src_stage_mask(all).dst_stage_mask(cs)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+        // Keep later title writers after these extra reads. Publish only our own report range to the host.
+        let after = [vk::MemoryBarrier2::default().src_stage_mask(cs).dst_stage_mask(all)];
+        self.mark(cb, "sync: lighting probe inputs");
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before)); }
+        self.mark(cb, op);
         unsafe {
             self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.vk.bind_compute_set(cb, layout, set);
-            self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
-            self.vk.cmd_dispatch(cb, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+            if let Some(set) = set { self.vk.bind_compute_set(cb, layout, set); }
+            self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            self.vk.cmd_dispatch(cb, 1, 1, 1);
         }
+        self.mark(cb, "sync: lighting probe readback");
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default()
+            .memory_barriers(&after).buffer_memory_barriers(&[report])); }
         self.bound.1[1] = vk::Pipeline::null();
         self.bound.2[1] = vk::PipelineLayout::null();
-        self.mark(cb, "sync: lighting witness visibility");
-        sync(self, cs, all, vk::AccessFlags2::SHADER_STORAGE_WRITE, uses);
-        let frame = self.frame_no;
-        self.note("lighting Resolve witness recorded", || format!("pipeline {id:#x}, depth slot {depth} {:?}, output {light} {extent:?}, consumer frame {frame}, sky producer {producer:?}", depth_view.key.fmt));
+    }
+
+    pub(super) fn lighting_after_dispatch(&mut self, cb: vk::CommandBuffer, id: u64, direct: Option<(u32, u32, u32)>, indirect: bool) {
+        if !self.batch || !self.direct { return; }
+        let nonempty = direct.is_some_and(|(x, y, z)| x != 0 && y != 0 && z != 0);
+        let hash = self.pipelines.get(&id).and_then(|p| {
+            let [(stage, idx)] = p.shaders.as_slice() else { return None };
+            if stage != "compute" { return None; }
+            Some(self.cfg.shaders.get(*idx as usize)?.1.as_str())
+        });
+        match hash {
+            // The input-only sky helper is independent of the indirect ray count.
+            Some(RAY_MISS) if nonempty || (direct.is_none() && indirect) => self.lighting_sky_sample(cb, id),
+            Some(DIFFUSE_RESOLVE) if nonempty => self.lighting_resolve_contract(cb, id),
+            _ => {},
+        }
     }
 }

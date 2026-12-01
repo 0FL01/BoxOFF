@@ -1,29 +1,54 @@
-//! Opt-in sky input witness. Unlike screen-space radiance, its only image
-//! input is the title's sky map. The title's exposure factor can still vary
-//! in response to the rendered scene; this is not a feedback-stability proof.
+//! Reduce the opaque RayMiss sky view in its raw units and record its local factors.
 
-use super::{HashMap, Pass, Stage, VulkanBackend, vk};
+use super::{BufferInput, Pass, Stage, VulkanBackend, vk};
 use crate::dev::Buf;
 
 pub(super) const SETS: u32 = 64;
+pub(super) const TOKEN_BYTE: u64 = 32;
+pub(super) const REPORT_BYTES: u64 = TOKEN_BYTE + 4;
 const STRIDE: u64 = 64;
 
 pub(super) fn token(frame: u64) -> Option<u32> {
     u32::try_from(frame).ok()?.checked_add(1)
 }
 
-#[derive(Default)]
-pub(super) struct Mode {
-    pub(super) exposure_views: HashMap<u32, (u64, u64)>,
-    pub(super) sample: Option<Sample>,
-    unavailable: bool,
+#[derive(Clone, Copy)]
+pub(super) struct Producer {
+    pub(super) frame: u64,
+    pub(super) slot: usize,
+    pub(super) factor: BufferInput,
 }
 
 pub(super) struct Sample {
     pub(super) pass: Pass,
+    pub(super) resolve: Pass,
     pub(super) buffer: Buf,
-    pub(super) last_frame: Option<u64>,
-    recorded: [Option<u64>; SETS as usize],
+    last: Option<Producer>,
+    pub(super) resolved_producer: Option<u64>,
+}
+
+impl Sample {
+    pub(super) fn fresh(&self, frame: u64) -> Option<(&Self, Producer)> {
+        let producer = self.last?;
+        (producer.frame <= frame && frame - producer.frame <= 1).then_some((self, producer))
+    }
+
+    pub(super) fn submitted(&mut self, serial: u64) {
+        for b in &mut self.pass.sets {
+            b.serial.get_or_insert(serial);
+            if let Some(record) = &mut b.resolve { record.serial.get_or_insert(serial); }
+        }
+    }
+
+    pub(super) fn offset(slot: usize) -> u64 { slot as u64 * STRIDE }
+
+    pub(super) fn readback(&self, offset: u64, size: u64) -> vk::BufferMemoryBarrier2<'static> {
+        vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER).src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(self.buffer.buf).offset(offset).size(size)
+    }
 }
 
 impl Drop for Sample {
@@ -38,125 +63,99 @@ impl Drop for Sample {
 }
 
 impl VulkanBackend {
-    fn lighting_exposure_address(&self, mode: &Mode) -> Option<u64> {
-        // NVIDIA #4347's miss_unexpose reads the first float in this structured
-        // SRV. Resolve the real view range; read it on the GPU at queue position,
-        // never from title CPU memory while the renderer may still write it.
-        let (slot, table_addr) = self.lighting_slot(0, 176)?;
-        let &(published_at, addr) = mode.exposure_views.get(&slot)?;
-        if table_addr != published_at { return None; }
-        crate::maporder::check(addr, 16);
-        let loc = self.tm.as_ref()?.locate(addr)?;
-        (loc.remaining >= 16 && loc.device_address != 0 && loc.device_address % 4 == 0).then_some(loc.device_address)
-    }
-
     fn make_sky_sample(&self) -> Result<Sample, String> {
-        let pass = self.make_lighting_pass(
-            include_bytes!(concat!(env!("OUT_DIR"), "/lighting_sky.spv")),
-            &[vk::DescriptorType::SAMPLED_IMAGE],
-            28,
-        )?;
-        let buffer = self.d.buffer_readback((u64::from(SETS) + 1) * STRIDE, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let pass = self.make_lighting_pass(include_bytes!(concat!(env!("OUT_DIR"), "/lighting_sky.spv")), true, 20)?;
+        let resolve = self.make_lighting_pass(include_bytes!(concat!(env!("OUT_DIR"), "/lighting_contract.spv")), false, 36)?;
+        let buffer = self.d.buffer_readback(u64::from(SETS) * STRIDE, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         // Token 0 is invalid even if the first recorded producer never submits.
         unsafe { buffer.ptr.write_bytes(0, buffer.size as usize); }
-        Ok(Sample { pass, buffer, last_frame: None, recorded: [None; SETS as usize] })
+        Ok(Sample { pass, resolve, buffer, last: None, resolved_producer: None })
     }
 
     pub(in crate) fn collect_sky_samples(&mut self, done: u64) {
-        let Some(sample) = self.lighting.as_mut().and_then(|l| l.sky.as_mut()).and_then(|s| s.sample.as_mut()) else { return };
-        let mut reports = [None; SETS as usize];
-        for (i, report) in reports.iter_mut().enumerate() {
-            if !sample.pass.sets[i].serial.is_some_and(|s| s <= done) { continue; }
-            let Some(frame) = sample.recorded[i].take() else { continue };
-            let p = unsafe { sample.buffer.ptr.add(((i as u64 + 1) * STRIDE) as usize) };
+        for i in 0..SETS as usize {
+            let Some(sample) = self.lighting.as_mut().and_then(|l| l.sample.as_mut()) else { return };
+            let binding = &mut sample.pass.sets[i];
+            if !binding.serial.is_some_and(|s| s <= done) { continue; }
+            let Some(frame) = binding.sky_frame.take() else { continue };
+            let p = unsafe { sample.buffer.ptr.add(Sample::offset(i) as usize) };
             // Host-coherent memory, disjoint slices, completion plus a shader-to-host
             // dependency. A later successful serial may cross a failed submission;
             // an old token is not this frame's report even when its set can be reused.
-            let observed = unsafe { p.add(32).cast::<u32>().read_volatile() };
-            *report = Some((frame, (Some(observed) == token(frame)).then(|| unsafe { p.cast::<[f32; 8]>().read_volatile() })));
-        }
-        for (frame, value) in reports.into_iter().flatten() {
-            if let Some(value) = value {
+            let observed = unsafe { p.add(TOKEN_BYTE as usize).cast::<u32>().read_volatile() };
+            if Some(observed) == token(frame) {
+                let value = unsafe { p.cast::<[f32; 8]>().read_volatile() };
                 self.note("lighting sky GPU sample (raw RGB, count, factor words 0-3)", || format!("frame {frame}, {value:?}"));
             } else {
                 self.note("lighting sky sample not produced", || format!("frame {frame}"));
             }
         }
+        self.collect_resolve_contracts(done);
     }
 
     pub(super) fn lighting_sky_sample(&mut self, cb: vk::CommandBuffer, id: u64) {
-        let mode = self.lighting.as_ref().unwrap().sky.as_ref().unwrap();
+        let probe = self.lighting.as_ref().unwrap();
         // Only the donor's opaque layer, the exact known Miss shader, once per
         // renderer frame. The helper is independent of indirect ray count.
-        if mode.unavailable || self.rec.root_const0_if_written(Stage::Compute, 2) != Some(0)
-            || mode.sample.as_ref().is_some_and(|s| s.last_frame == Some(self.frame_no))
+        if probe.sky_unavailable || self.rec.root_const0_if_written(Stage::Compute, 2) != Some(0)
+            || probe.sample.as_ref().and_then(|s| s.last).is_some_and(|p| p.frame == self.frame_no)
         { return; }
         let Some(token) = token(self.frame_no) else { return };
-        let map = self.lighting_view(0, 536, 0);
-        let factor = self.lighting_exposure_address(mode);
-        self.note("lighting sky input views", || format!("pipeline {id:#x}, sky {:?}, factor {}", map.map(|(_, p, e)| (p.key, e)), if factor.is_some() { "located" } else { "unavailable" }));
-        let (Some((_, map, extent)), Some(factor)) = (map, factor) else { return };
+        let map = self.lighting_binding(0, 536, 0).and_then(|(_, map, view)| {
+            let img = &self.images[&map.resource];
+            if img.desc.samples != 1 || img.base != 0
+                // Dedicated or arena-backed optimal images only, not title-memory LINEAR aliases.
+                || (img.mem == vk::DeviceMemory::null() && !self.arena_of.contains_key(&img.image))
+                || map.key.mip != 0 || map.key.min_lod != 0
+            { return None; }
+            let extent = [u32::try_from(img.desc.width).ok()?, img.desc.height];
+            Some((map, view, extent))
+        });
+        // All four factor words from the first structured element are reported.
+        let factor = self.lighting_buffer(0, 176, false, 16);
+        self.note("lighting sky input views", || format!("pipeline {id:#x}, sky {:?}, factor {}", map.map(|(p, _, e)| (p.key, e)), if factor.is_some() { "located" } else { "unavailable" }));
+        let (Some((map, view, extent)), Some(factor)) = (map, factor) else { return };
         if map.key.fmt != vk::Format::R16G16B16A16_SFLOAT || map.key.ty != vk::ImageViewType::TYPE_2D_ARRAY
             || !extent.iter().all(|&x| (1..=64).contains(&x))
         { return; }
 
-        if self.lighting.as_ref().unwrap().sky.as_ref().unwrap().sample.is_none() {
+        if self.lighting.as_ref().unwrap().sample.is_none() {
             match self.make_sky_sample() {
-                Ok(sample) => self.lighting.as_mut().unwrap().sky.as_mut().unwrap().sample = Some(sample),
+                Ok(sample) => self.lighting.as_mut().unwrap().sample = Some(sample),
                 Err(e) => {
-                    self.note("lighting sky setup unavailable (title output kept)", || e);
-                    self.lighting.as_mut().unwrap().sky.as_mut().unwrap().unavailable = true;
+                    self.note("lighting probe setup unavailable", || e);
+                    self.lighting.as_mut().unwrap().sky_unavailable = true;
                     return;
                 }
             }
         }
         let done = self.completed_serial();
         self.collect_sky_samples(done);
-        let sample = self.lighting.as_mut().unwrap().sky.as_mut().unwrap().sample.as_mut().unwrap();
-        let Some((i, binding)) = sample.pass.sets.iter_mut().enumerate().find(|(_, b)| b.serial.is_some_and(|s| s <= done)) else {
+        let sample = self.lighting.as_mut().unwrap().sample.as_mut().unwrap();
+        let Some((i, binding)) = sample.pass.sets.iter_mut().enumerate().find(|(i, b)| {
+            b.serial.is_some_and(|s| s <= done) && b.resolve.is_none()
+        }) else {
             self.note("lighting sky descriptor pool busy (title output kept)", String::new);
             return;
         };
-        let offset = (i as u64 + 1) * STRIDE;
-        sample.recorded[i] = Some(self.frame_no);
-        sample.last_frame = Some(self.frame_no);
+        let offset = Sample::offset(i);
+        sample.last = Some(Producer { frame: self.frame_no, slot: i, factor });
         binding.serial = None;
-        binding.images = [map.key.image, vk::Image::null()];
-        let (pipeline, layout, set) = (sample.pass.pipeline, sample.pass.layout, binding.set);
-        let (buffer, current, diagnostic) = (sample.buffer.buf, sample.buffer.addr, sample.buffer.addr + offset);
+        binding.image = map.key.image;
+        binding.sky_frame = Some(self.frame_no);
+        let pass = (sample.pass.pipeline, sample.pass.layout);
+        let set = binding.set;
+        let diagnostic = sample.buffer.addr + offset;
+        let report = sample.readback(offset, REPORT_BYTES);
 
-        let image = [vk::DescriptorImageInfo::default().image_view(self.views[&map.key]).image_layout(vk::ImageLayout::GENERAL)];
+        let image = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
         let writes = [vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image)];
         unsafe { self.d.dev.update_descriptor_sets(&writes, &[]); }
-        let sample_stages = vk::PipelineStageFlags2::COMPUTE_SHADER;
-        let before = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(sample_stages)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
-        let report = [vk::BufferMemoryBarrier2::default()
-            .src_stage_mask(sample_stages).src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(buffer).offset(offset).size(36)];
         let halves = |addr: u64| [addr as u32, (addr >> 32) as u32];
-        let [a, b] = halves(factor);
-        let [c, d] = halves(current);
-        let [e, f] = halves(diagnostic);
-        let push = [a, b, c, d, e, f, token].map(u32::to_le_bytes);
-        self.mark(cb, "sync: lighting sky input visibility");
-        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before)); }
-        self.mark(cb, "op: lighting sky reduction");
-        unsafe {
-            self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.vk.bind_compute_set(cb, layout, set);
-            self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, push.as_flattened());
-            self.vk.cmd_dispatch(cb, 1, 1, 1);
-        }
-        self.mark(cb, "sync: lighting sky sample readback");
-        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&report)); }
-        self.bound.1[1] = vk::Pipeline::null();
-        self.bound.2[1] = vk::PipelineLayout::null();
+        let [a, b] = halves(factor.location.device_address);
+        let [c, d] = halves(diagnostic);
+        let push = [a, b, c, d, token].map(u32::to_le_bytes);
+        self.dispatch_lighting_sample(cb, "op: lighting sky reduction", pass, Some(set), push.as_flattened(), report);
         self.note("lighting sky reduction recorded", || format!("pipeline {id:#x}, {extent:?}"));
     }
 }

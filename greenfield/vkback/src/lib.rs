@@ -2896,8 +2896,7 @@ impl VulkanBackend {
         // Counted in threads: whole groups of them, and the program told how many of the last
         // one run (victory-gpu draw.rs `dispatch`, `dispatch_groups`).
         let mut direct = direct;
-        let counted = self.rec.counted_threads.take();
-        if let Some(threads) = counted {
+        if let Some(threads) = self.rec.counted_threads.take() {
             let Some(size) = tr.first().and_then(|t| t.threads) else {
                 self.fail("dispatch counted in threads without the program's group size (dropped)", || format!("{id:#x}"));
                 return;
@@ -2924,7 +2923,7 @@ impl VulkanBackend {
             }
         }
         if self.lighting.is_some() {
-            self.lighting_after_dispatch(cb, id, direct, counted, &tr);
+            self.lighting_after_dispatch(cb, id, direct, indirect.is_some());
         }
         self.dirty = true;
         self.dispatches += 1;

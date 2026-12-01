@@ -2,6 +2,8 @@
 
 Historical checkpoint, covering the f11f2f2 control and the L0–L4 implementation and evidence. The [active goal](../goals/2026-12-31-native-lighting-rt-free.md) supersedes next actions here. The original lighting request and P0–P4 source notes are retained below.
 
+The writable `witness`/`sky` modes and `VICTORY_BVH_MISS` below are historical experiments retained in `f54f8e26`. The current `VKB_LIGHTING=probe` is read-only with respect to the title. It does not substitute indirect light or remove any RT work.
+
 ## Objective and execution
 
 Keep correct, stable and convincing raster lighting on Navi22 without paying for the title's expensive software RT by default once the replacement is qualified. Preserve original RT as a comparison mode. Finish the current VKtory package and publish its verified binary first; [memory/CPU renderer evidence](../goals/2026-11-30-native-memory-residency.md) stays available. Descriptor heap redesign is deferred.

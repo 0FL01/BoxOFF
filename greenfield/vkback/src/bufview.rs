@@ -40,7 +40,7 @@ impl VulkanBackend {
             if located && srv && !raw && format == 0 && stride == 16 && len >= 16
                 && let Some(lighting) = &mut self.lighting
             {
-                lighting.exposure_view(index, slot_addr, at);
+                lighting.lighting_buffer_view(index, slot_addr, at, len, false);
             }
         }
     }

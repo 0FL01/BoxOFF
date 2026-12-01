@@ -1,0 +1,32 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Factor { uint r0; uint r1; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Word { uint value; };
+// Starts at byte 32 in the sky report: sky owns the first word.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Report {
+    uint sky_token;
+    uint r0;
+    uint r1;
+    uint main_selector;
+    uint secondary_selector;
+    uint observed_sky_token;
+    uint token;
+};
+layout(push_constant) uniform Params {
+    Factor factor;
+    Word main_selector;
+    Word secondary_selector;
+    Report report;
+    uint token;
+} p;
+
+void main() {
+    p.report.r0 = p.factor.r0;
+    p.report.r1 = p.factor.r1;
+    p.report.main_selector = p.main_selector.value;
+    p.report.secondary_selector = p.secondary_selector.value;
+    p.report.observed_sky_token = p.report.sky_token;
+    p.report.token = p.token;
+}

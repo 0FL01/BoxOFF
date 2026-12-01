@@ -401,6 +401,10 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   indirect dispatch of the selected screen-probe trace and its candidate screen-probe Miss consumer.
   The scratch args are read **after** the frame, not at consumption. The separate query and its
   barrier perturb timings, and even nonzero invocations do not prove valid or fresh probe output.
+- **Sky/Resolve operands:** `EXTRA_ENV=VKB_LIGHTING=probe` samples the opaque RayMiss sky and the
+  stock diffuse Resolve's local factors/selectors in GPU order. Collect completed `lighting Resolve
+  contract GPU sample` rows from `vk.log`. Probe only: it never changes a title lighting output;
+  reported bindings and branch selectors do not identify per-pixel writers or compositor inputs.
 
 ### Translation cost ranking (vk-xlcost + rank.py)
 - **Answers:** which compute shaders our translation makes far costlier than the console's own code, weighted by

@@ -2,14 +2,12 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_buffer_reference : require
 
-// First sky prototype: classify no direction until the title's map projection
-// is known. Sample all admitted texels, not the replacement's screen cache.
+// Reduce mip 0 of the first view slice without a directional projection.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2DArray sky_map;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Exposure { vec4 factors; };
-layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Sky { vec4 value; uint token; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Report { vec4 mean_count; vec4 factors; uint token; };
-layout(push_constant) uniform Params { Exposure exposure; Sky current; Report diagnostic; uint token; } p;
+layout(push_constant) uniform Params { Exposure exposure; Report diagnostic; uint token; } p;
 shared vec4 sums[64];
 
 void main() {
@@ -29,18 +27,8 @@ void main() {
         barrier();
     }
     if (lane == 0) {
-        vec4 factors = p.exposure.factors;
-        float factor = factors.x;
-        vec4 result = vec4(0.0, 0.0, 0.0, -1.0);
-        if (sums[0].w > 0.0 && factor > 1e-3 && factor < 1e9) {
-            vec3 incident = sums[0].rgb / sums[0].w / factor;
-            if (all(lessThanEqual(incident, vec3(65408)))) result = vec4(incident, factor);
-        }
-        p.current.value = result;
-        p.current.token = p.token;
-        // Completed timeline only, a separate per-set range from the live input.
         p.diagnostic.mean_count = vec4(sums[0].rgb / max(sums[0].w, 1.0), sums[0].w);
-        p.diagnostic.factors = factors;
+        p.diagnostic.factors = p.exposure.factors;
         p.diagnostic.token = p.token;
     }
 }

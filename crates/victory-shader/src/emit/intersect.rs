@@ -30,25 +30,6 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
-/// Scoped RT experiment: replace node tests in one exact container while
-/// preserving its miss/output stores. Remove once a measured RT-free mode
-/// replaces it. Unset is original; other shaders (including direct shadows)
-/// are not modified. The 16-byte key matches the native shader store.
-pub(in crate::emit) fn miss_selected(hash: &[u8; 32]) -> bool {
-    static ID: std::sync::OnceLock<Option<[u8; 16]>> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
-        let value = std::env::var("VICTORY_BVH_MISS").ok()?;
-        let mut id = [0; 16];
-        if value.len() != 32 || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        for (i, b) in id.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
-        }
-        Some(id)
-    }).is_some_and(|id| id == hash[..16])
-}
-
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -136,22 +117,6 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing structure that returns triangle ids");
         }
         let guard = self.guard(b, i)?;
-        if crate::emit::BVH_MISS.with(std::cell::Cell::get) {
-            // Same result as an empty box (4/5), untouched user node (6/7),
-            // or missed triangle (0..=3); no test-owned node load here.
-            // `write` keeps the old destination on lanes outside EXEC.
-            let ptr = inst.read(Reg::V(regs[0])).ok_or("an unread node pointer")?;
-            let ptr = self.i32_of(ptr)?;
-            let (k7, k4) = (self.s.m.i32(7), self.s.m.i32(4));
-            let kind = self.s.m.bin(self.cur, Bin::And, ptr, k7);
-            let triangle = self.s.m.cmp(self.cur, pred::IULT, kind, k4);
-            for (k, word) in bvh::MISS.map(f32::to_bits).into_iter().enumerate() {
-                let (miss, none) = (self.s.m.i32(word), self.s.m.i32(bvh::USER_NODE[k]));
-                let value = self.s.m.select(self.cur, triangle, miss, none);
-                self.write(inst, Reg::V(dst + k as u8), value, guard);
-            }
-            return Ok(());
-        }
         let mut x = Vec::with_capacity(regs.len());
         for &r in &regs {
             let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;

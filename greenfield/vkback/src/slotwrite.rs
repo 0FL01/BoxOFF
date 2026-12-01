@@ -222,7 +222,12 @@ impl VulkanBackend {
         }
         match view {
             View::Constant { address, size } => {
-                let _ = self.write_buffer(index, v.addr, 0, *address, u64::from(*size), 0, true, false, None, false);
+                let len = u64::from(*size);
+                if self.write_buffer(index, v.addr, 0, *address, len, 0, true, false, None, false)
+                    && let Some(lighting) = &mut self.lighting
+                {
+                    lighting.lighting_buffer_view(index, v.addr, *address, len, true);
+                }
                 return Exit::Written;
             }
             View::Shader { resource, desc: Some(d) } if d[1] == 1 => {
