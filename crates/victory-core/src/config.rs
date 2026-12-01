@@ -24,6 +24,8 @@ pub struct Config {
     pub test_titles: Vec<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
+    /// Keyboard/mouse settings, validated by GameInput.
+    pub controls: toml::Table,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +33,8 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    #[serde(default)]
+    controls: toml::Table,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -70,7 +74,9 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        let mut config = Self::resolve(parsed.paths, source, |k| std::env::var_os(k))?;
+        config.controls = parsed.controls;
+        Ok(config)
     }
 
     fn resolve(
@@ -97,6 +103,7 @@ impl Config {
             data_dir,
             test_titles,
             source,
+            controls: toml::Table::new(),
         })
     }
 

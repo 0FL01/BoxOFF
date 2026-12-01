@@ -31,7 +31,10 @@ Requirements:
 - [cargo-xwin](https://github.com/rust-cross/cargo-xwin) for the Windows (PE) side.
 - `glslc` (shaderc) for vkback's helper shaders.
 - git, cmake, ninja and a C++17 compiler for dxil-probe (built once).
-- Proton (Experimental or 10+).
+- A Proton build with Wine's `MemoryWineLoadUnixLibByName` (class 1002), such as
+  Proton Experimental 11.0 (`experimental-11.0-20261112`). Stock Proton 11.0-2e
+  lacks it: `0xc0000003` in the `umem` or `vkback` log means the Unix backend did not load.
+- An X11 display (XWayland is fine). vkback presents through Wine's X11 driver.
 - Your own copy of the title, and the BCPack format tables (below).
 
 ```sh
@@ -39,6 +42,11 @@ cp tools/vktory.example.conf vktory.conf   # then set your paths (vktory.conf is
 tools/build-dxil-probe.sh                  # once: dxil-spirv + dxil-probe into the data dir
 tools/build.sh                             # victory.exe, libvkback_unix.so, translate-dir, rect-gs, vk-store
 ```
+
+For a first native run, use a fresh prefix and caches. Set `VKB_SHADER_STORE` and `XDG_CACHE_HOME`
+to separate paths under `VKTORY_DATA`; the shader store and Vulkan pipeline cache do not follow
+`VKTORY_DATA` by default. `VICTORY_CONFIG` can point to a separate native config based on
+`victory.example.toml` (use a Wine path such as `Z:\home\you\...`).
 
 Native unit tests of the pure crates:
 
@@ -53,15 +61,28 @@ under Proton (see `tools/proton-run.sh` and [docs/tools.md](docs/tools.md)).
 **BCPack tables.** The title's DirectStorage textures are BCPack-compressed. The decoder needs the
 format's constant tables (entropy models, rank tables, BC7 control words, dictionaries). They cannot
 be derived and are not ours to ship, so they are not in this repository. Point
-`VICTORY_BCPACK_TABLES` at a tables file you have (the layout is documented at `Tables::parse` in
-`crates/victory-formats/src/bcpack.rs`). Without it, BCPack reads fail loudly.
+`VICTORY_BCPACK_TABLES` at a tables file you have using an absolute Wine path (the layout is
+documented at `Tables::parse` in `crates/victory-formats/src/bcpack.rs`). Without it, BCPack
+reads fail loudly.
 
 ## Running
 
 ```sh
+AUTOPRESS=0 tools/play.sh # first launch on a fresh profile: handle onboarding manually
 tools/play.sh            # store warm-up, then the title; press-A is automatic until the world shows
 RUN_SECS=300 tools/play.sh
+BOXON_MESA_ARM=patched AUTOPRESS=0 SKIP_HOLD=10 tools/play.sh # isolated RADV + skip the opening cutscene
 ```
+
+**Keyboard and mouse:** WASD to move, mouse to look, LMB/RMB to fire/aim, **F2** to toggle
+capture, and **F5** to change between on-foot and vehicle controls. **F6** cycles all contexts.
+Hold **Enter** (pad A) to skip a cutscene when the game offers it. `SKIP_HOLD=N` does this
+once after the opening world frames appear; use `SKIP_HOLD=0` for an unskipped run. See
+[bindings and configuration](docs/input.md#native-vulkan-controls) and [isolated RADV](tools/mesa/README.md#native-vulkan-vkback).
+
+If MangoHud is installed, `tools/play.sh` enables its Vulkan overlay and reads the existing
+`~/.config/MangoHud/MangoHud.conf` (or the equivalent under `XDG_CONFIG_HOME`) without modifying it.
+Use `MANGOHUD_CONFIGFILE` to choose a different file, or `MANGOHUD=0` for a clean capture.
 
 Each start gets a run folder under `VKTORY_RUNS` with `log.txt` (PE side) and `vk.log` (vkback). F9
 in the game window marks a moment: a line in `vk.log` and a screenshot in the run folder. Every

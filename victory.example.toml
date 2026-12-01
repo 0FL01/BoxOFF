@@ -17,3 +17,28 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+# Keyboard and mouse drive the persistent Xbox pad. Restart to apply changes.
+[controls]
+enabled = true
+mouse_sensitivity = 1.0
+mouse_y_scale = 1.0
+mouse_invert_y = false
+mouse_capture = true    # focus captures; F2 toggles, Esc/P and Alt-Tab release
+capture_key = 'F2'
+mouse_carry = false
+stick_deadzone = 0.13
+stick_curve = 1.6129032
+walk_speed = 0.5
+map_counts = 1600.0
+
+# F5 switches foot/vehicle; F6 cycles foot, vehicle, menu/phone, map.
+# Override a key with one output, a list, or '' / [] to unbind. F9 is reserved.
+[controls.on_foot]
+# Mouse4 = 'B'
+
+[controls.vehicle]
+# Num8 = 'LeftDown'
+
+[controls.menu]
+[controls.map]

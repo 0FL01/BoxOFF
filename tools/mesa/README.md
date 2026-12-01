@@ -33,7 +33,7 @@ game comparisons. A successful build is not a correctness or performance result;
 see the [baseline evidence](../../docs/goals/linux-rdna2-bringup/mesa-baseline.md)
 and [goal index](../../docs/goals/2026-11-29-linux-rdna2-bringup.md) for current status.
 
-## Coherence reproduction
+## Legacy D3D12 coherence reproduction
 
 Cross-build the existing shader test target (no game/runtime rebuild needed):
 
@@ -52,6 +52,21 @@ Stock26.3.1 is expected to fail the reproduced texel-buffer checks on NAVI22;
 do not suppress these failures or report the small existing d16 test as equivalent
 coverage. Current [measured results and limitations](../../docs/goals/linux-rdna2-bringup/mesa-baseline.md#p0-hardware-result)
 are separate from the historical Linux evidence log.
+## Native Vulkan (`vkback`)
 
+Use the same isolated ICDs, but do not source the legacy `.env.boxon-mesa`: it also
+selects the old Proton, prefix and D3D12 caches. The first native run used system
+RADV 26.2.6 as a control. `tools/play.sh` accepts `BOXON_MESA_ARM=patched` (the
+target machine's local default), `stock`, or `system`. It selects the manifest
+from the arm's `icd-path` and keeps `MESA_SHADER_CACHE_DIR` and `XDG_CACHE_HOME`
+separate; leave the option unset to keep your normal Vulkan loader setup. Use
+the same native build, Proton, profile and translated shader store for a comparison.
 
-Native Vulkan cutover: this independently validated legacy driver patch is retained as a source recipe, not automatically installed or selected for vkback. Requalify its effect against the current native shader path.
+Both isolated ICDs were verified on Navi22 with `vulkaninfo` and the native
+`libvkback_unix.so` device initialization (`OP_INIT`, including BDA capture/replay).
+This is not evidence of a native rendering improvement. The legacy result is for
+`VK_EXT_descriptor_heap`, where RADV lowers image references before
+`nir_lower_memory_model`. `vkback` uses `VK_EXT_descriptor_buffer`, whose regular
+descriptor lowering in this Mesa version runs after that pass. A native
+stock/patched test must exercise the relevant coherent texel accesses before
+calling the patch necessary or crediting it with an FPS change.

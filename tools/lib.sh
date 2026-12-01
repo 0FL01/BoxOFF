@@ -21,6 +21,31 @@ heavy() {
     fi
 }
 
+# Select RADV only for an opted-in game run; don't change the global loader or
+# require the local artifacts to build. Keep opaque Mesa and VkPipeline caches
+# in separate namespaces for the stock/patched comparison.
+select_radv() {
+    local arm=${BOXON_MESA_ARM:-} icd path_file cache_subdir=
+    case "$arm" in
+        '') return 0 ;;
+        system) icd=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json ;;
+        stock|patched)
+            path_file=${BOXON_MESA_WORK:-$VKTORY_ROOT/.artifacts/mesa}/26.3.1/$arm/icd-path
+            if [ ! -r "$path_file" ] || ! IFS= read -r icd < "$path_file"; then
+                echo "Missing RADV driver selection: $path_file (tools/mesa/build-radv.sh $arm)" >&2
+                return 2
+            fi
+            cache_subdir=/radv-26.3.1-$arm
+            ;;
+        *) echo 'BOXON_MESA_ARM must be patched, stock, or system' >&2; return 2 ;;
+    esac
+    need "$icd" "$arm RADV manifest"
+    unset VK_ICD_FILENAMES
+    export VK_DRIVER_FILES=$icd
+    export XDG_CACHE_HOME=$VKTORY_DATA/cache$cache_subdir
+    export MESA_SHADER_CACHE_DIR=$VKTORY_DATA/mesa-cache$cache_subdir
+}
+
 # need <path> <what>: fail loudly when a required file is missing.
 need() {
     [ -e "$1" ] || { echo "missing $2: $1" >&2; exit 1; }

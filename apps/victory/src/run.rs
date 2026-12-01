@@ -57,6 +57,8 @@ pub fn run(
     #[cfg(windows)]
     victory_loader::before_threads_end(victory_gpu::unixgate::close);
     let cfg = victory_core::Config::load()?;
+    victory_hle::modules::gameinput::configure(&cfg.controls)
+        .map_err(|e| anyhow::anyhow!("[controls]: {e}"))?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

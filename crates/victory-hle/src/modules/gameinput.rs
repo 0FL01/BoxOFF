@@ -1,8 +1,6 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! `gameinput.dll`: XInput and configurable keyboard/mouse controls. The
+//! keyboard is also a device of its own. A poll thread updates state and runs
+//! device callbacks; mouse motion is consumed on a current gamepad read.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +18,16 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+
+mod controls;
+#[cfg(windows)]
+mod desktop;
+pub use controls::configure;
+
+const CAPTURE_MARK_KEY: u8 = 0x78; // F9, greenfield/vkback/src/hotkey.rs
+
+#[cfg(windows)]
+pub(crate) use desktop::{captured as cursor_locked, release as release_cursor};
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -111,6 +119,11 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Resolved keyboard/mouse and physical pad state in one-pad mode.
+    /// `take` consumes queued relative motion and press latches.
+    fn virtual_pad(&mut self, _take: bool) -> Option<PadState> {
+        None
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
@@ -443,16 +456,41 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (hotkeys, events) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            let hotkeys = hotkeys_down(&keys);
+            let virtual_pad = self.one_pad.then(|| source.virtual_pad(false)).flatten();
+            // Publish while we own the source so a simultaneous title read
+            // cannot have its fresher mouse sample overwritten by this poll.
+            let events = self.state().poll(&self.devices, self.one_pad, pads, keys, virtual_pad);
+            (hotkeys, events)
         };
-        for vk in hotkeys_down(&keys) {
+        for vk in hotkeys {
             victory_gpu::hotkey(vk);
         }
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         self.deliver(events);
+    }
+
+    fn sample_virtual(&self) {
+        // Don't make an input read wait for host XInput polling or cursor confinement.
+        let Ok(mut source) = self.source.try_lock() else {
+            return;
+        };
+        if let Some(pad) = source.virtual_pad(true) {
+            let mut state = self.state();
+            if state.slots[FALLBACK].connected {
+                // Connection callbacks belong to the poll, not a title read.
+                state.update(
+                    &self.devices,
+                    FALLBACK,
+                    Some(Value::Pad(pad)),
+                    now(),
+                    &mut Vec::new(),
+                );
+            }
+        }
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -497,11 +535,13 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        virtual_pad: Option<PadState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = virtual_pad
+                .unwrap_or_else(|| pads.into_iter().flatten().fold(fallback(&keys), merged));
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -564,7 +604,7 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    Box::new(host::Host::configured())
 }
 
 #[cfg(not(windows))]
@@ -645,6 +685,12 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    if hub.one_pad
+        && kind & GAMEPAD_KIND != 0
+        && (device.is_null() || std::ptr::eq(device, &hub.devices[FALLBACK]))
+    {
+        hub.sample_virtual();
+    }
     let state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1193,10 +1239,24 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        pads: [Option<PadState>; PADS],
+        pc: Option<(controls::Controls, desktop::Desktop)>,
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        pub(super) fn configured() -> Self {
+            let settings = controls::settings();
+            let pc = (settings.enabled && one_pad()).then(|| {
+                let desktop = desktop::Desktop::new(settings.capture, settings.capture_key);
+                (controls::Controls::new(settings), desktop)
+            });
+            Self {
+                pc,
+                ..Self::default()
+            }
+        }
+
+        fn read_pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1214,7 +1274,7 @@ mod host {
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             #[cfg(feature = "diagnostics")]
-            if slot == 0 {
+            if slot == 0 && self.pc.is_none() {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
@@ -1223,21 +1283,50 @@ mod host {
             }
             Some(pad)
         }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let pad = self.read_pad(slot);
+            self.pads[slot] = pad;
+            pad
+        }
 
         fn keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
+            let held: Vec<u8> = if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                (0x08..=0xFE_u8)
+                    .filter(|vk| !(0x10..=0x12).contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some((pc, desktop)) = &mut self.pc {
+                let mut sample = desktop.poll(&held);
+                if sample.reset {
+                    pc.reset(&desktop.counts);
+                }
+                // Scripted keys drive the virtual pad but must not toggle OS
+                // cursor capture. F9 still reaches the existing vkback hotkey.
+                for &vk in &down {
+                    if vk != CAPTURE_MARK_KEY && vk != pc.s.capture_key && !sample.held.contains(&vk)
+                    {
+                        sample.held.push(vk);
+                    }
+                }
+                pc.feed(&sample.held, &desktop.counts);
+            }
+            for vk in held {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1249,6 +1338,19 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn virtual_pad(&mut self, take: bool) -> Option<PadState> {
+            let (pc, desktop) = self.pc.as_mut()?;
+            let physical = self.pads.into_iter().flatten().reduce(merged);
+            if take {
+                if desktop.focus_changed() {
+                    pc.reset(&desktop.counts);
+                }
+                Some(pc.take(now(), physical, &desktop.counts))
+            } else {
+                Some(pc.peek(physical))
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1426,6 +1528,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        virtual_pad: Option<PadState>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1436,6 +1539,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn virtual_pad(&mut self, _: bool) -> Option<PadState> {
+            self.0.lock().unwrap().virtual_pad
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
@@ -1459,6 +1565,24 @@ mod tests {
             virtual_key,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn one_pad_reads_resolved_controls_without_remapping_the_keyboard() {
+        let (hub, host) = fake_with(true);
+        let aim = PadState { buttons: RIGHT_SHOULDER, right_x: 0.5, ..Default::default() };
+        {
+            let mut host = host.lock().unwrap();
+            // Q is LB in the old mapping and RB in the PC mapping.
+            host.keys = vec![key(b'Q')];
+            host.virtual_pad = Some(PadState { right_x: 0.0, ..aim });
+        }
+        hub.poll();
+        host.lock().unwrap().virtual_pad = Some(aim);
+        // A current pad read consumes the fresher mouse sample before the next poll.
+        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(reading), aim);
+        reading_release(reading);
     }
 
     #[test]

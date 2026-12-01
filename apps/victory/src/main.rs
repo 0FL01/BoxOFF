@@ -199,6 +199,8 @@ fn main() -> Result<()> {
 
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
+    victory_hle::modules::gameinput::configure(&cfg.controls)
+        .map_err(|e| anyhow::anyhow!("[controls]: {e}"))?;
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),

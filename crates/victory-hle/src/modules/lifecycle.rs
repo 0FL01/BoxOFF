@@ -288,6 +288,17 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_ACTIVATEAPP && wparam == 0 {
+        super::gameinput::release_cursor();
+    }
+    if message == wm::WM_SETCURSOR
+        && lparam as u16 == wm::HTCLIENT as u16
+        && super::gameinput::cursor_locked()
+    {
+        // SAFETY: cursor update on the window thread, without changing its visibility counter.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

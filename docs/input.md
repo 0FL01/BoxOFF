@@ -1,6 +1,30 @@
 # Keyboard and mouse (Linux/Proton)
 
-**Historical D3D12-era Boxon documentation.** The current implementation is [native Vulkan](https://github.com/0FL01/Boxon/blob/main/docs/goals/2026-11-30-native-vulkan.md); the old source is preserved in [legacy-d3d12](https://github.com/0FL01/Boxon/tree/legacy-d3d12). Input code and old launch procedures are not automatically active in the new backend.
+## Native Vulkan controls
+
+The current [native Vulkan build](goals/2026-11-30-native-vulkan.md) uses the Raw Input
+transport and configurable mappings from legacy Boxon `73365cc`, adapted to its
+current GameInput ABI. No D3D12 runtime or title action hooks are used.
+
+- WASD moves; mouse moves the camera; LMB/RMB map to fire/aim. **F2** toggles cursor
+  capture; **Esc/P** and **Alt-Tab** release it, and a client-area click recaptures
+  without firing. **F5** toggles foot/vehicle. **F6** cycles foot, vehicle, menu/phone,
+  and map. **F9** remains the renderer capture mark.
+- The binding tables and tuning keys below apply. Edit `[controls]` in the file
+  selected by `VICTORY_CONFIG` (under Wine use a `Z:\…` path) and restart. With
+  `enabled = false` the old WASD/IJKL keyboard fallback is used, with no capture.
+  `VICTORY_ONE_PAD=0` preserves the native separate-controller mode and also opts out
+  of the virtual keyboard/mouse pad. The default pad merges XInput; the old HID
+  and recording/replay paths were not imported.
+- **Enter** maps to pad A by default; hold it at the cutscene skip prompt. For the
+  first cutscene, `SKIP_HOLD=10 AUTOPRESS=0 tools/play.sh` queues one 10-second hold
+  only after three consecutive world draw-count reports. `SKIP_HOLD=0` disables it.
+  The gate does not detect the prompt itself and is not proof a cold run observed
+  the hold, so use manual Enter if necessary.
+
+The sections following the binding/configuration reference preserve the historical
+D3D12 timing, replay, and validation evidence. The old source is in
+[legacy-d3d12](https://github.com/0FL01/Boxon/tree/legacy-d3d12).
 
 Boxon translates PC-style controls to the existing GameInput gamepad ABI. It
 does **not** inject native RAGE actions or require a physical controller.
@@ -112,18 +136,17 @@ numbers and binding F9 fail validation before the game is read or mapped.
   These are Win32 virtual keys, not layout-independent scan-code bindings.
 - Outputs: A/B/X/Y, LB/RB/LT/RT/LS/RS, Menu/View, DpadUp/Down/Left/Right,
   LeftUp/Down/Left/Right, RightUp/Down/Left/Right, Walk, ToggleVehicle, CycleMode.
-- **F9 stays reserved** for record bookmarks, as before. OS combinations such as
+- **F9 stays reserved** for vkback capture marks. OS combinations such as
   Alt-Tab and Alt-F4 are not intercepted.
-- `enabled = false` restores the unmodified legacy keyboard fallback and
-  physical-controller enumeration, including old scripted-key mappings.
+- `enabled = false` restores the keyboard-only fallback and the current native
+  XInput behavior, including the original scripted-key mappings.
 
-`cargo run -p victory -- config` validates controls without starting input or the
-game. The Windows `victory.exe config` validates the same file. Linux absolute
-paths in the file and `VICTORY_CONFIG` map to Wine's standard Z: drive; Windows
-drive/UNC/relative paths retain their existing meaning. Keep game/cache/save
-directories outside the source tree.
+`victory.exe config` under Proton validates controls without starting input or
+the game. In the native profile use Windows/Wine paths for this PE command and
+for paths read by the title; for example `Z:\home\you\boxon-native\victory.toml`.
+Keep game/cache/save directories outside the source tree.
 
-## Timing, controller coexistence and replay
+## Historical timing, controller coexistence and replay
 
 The 8 ms host poll feeds held state and latches buttons/triggers. Raw keyboard
 and mouse down edges additionally preserve complete taps between host polls.
