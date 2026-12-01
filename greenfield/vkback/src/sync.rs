@@ -64,6 +64,7 @@ impl VulkanBackend {
             }
         }
         if !self.pending.is_empty() {
+            let ptr = self.descriptor_stage().ptr;
             let total: u64 = self.pending.iter().map(|w| u64::from(w.len)).sum();
             if self.stage_head + total > STAGE_SIZE {
                 self.note("descriptor staging ring overflow (writes dropped)", || format!("{total} bytes"));
@@ -71,7 +72,7 @@ impl VulkanBackend {
             }
             for w in std::mem::take(&mut self.pending) {
                 let at = self.stage_head;
-                unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), self.stage.ptr.add(at as usize), w.len as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), ptr.add(at as usize), w.len as usize) };
                 self.stage_head += u64::from(w.len);
                 match self.epoch_copies.last_mut() {
                     Some((b, l)) if *b == w.buf && l.src_offset + l.size == at && l.dst_offset + l.size == w.off => l.size += u64::from(w.len),
@@ -185,7 +186,7 @@ impl VulkanBackend {
                         }
                     }
                     for (buf, regions) in by_buf {
-                        self.vk.cmd_copy_buffer(pro, self.stage.buf, buf, &regions);
+                        self.vk.cmd_copy_buffer(pro, self.descriptor_stage().buf, buf, &regions);
                         self.since.0 |= vk::PipelineStageFlags2::COPY;
                         self.since.1 |= vk::AccessFlags2::TRANSFER_WRITE;
                     }

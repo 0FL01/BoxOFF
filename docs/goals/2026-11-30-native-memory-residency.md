@@ -4,6 +4,11 @@ Status: **active**. Last updated: 2026-12-01.
 Authority: the user request reproduced below; root AGENTS.md; [memory problem](../memory-residency.md).
 This is the execution contract for memory R&D, not a claim that migration or 30 FPS is already qualified.
 
+**2026-12-01 priority update:** finish and promote the measured descriptor staging release,
+then prioritize CPU renderer and descriptor throughput. Batch the donor ports in order
+#13 → #14 → #15 → #34 and qualify the combined runtime against the staging baseline.
+Keep the memory correctness and transport findings below; they are deferred, not closed.
+
 ## Objective and execution directive
 
 Make native Vulkan memory ownership, lifetime, transport and placement correct and efficient on RX 6700 XT / 12 GiB, with measured real-workload results. Follow evidence rather than the archive's proposed implementation order. Profile → hypothesis → independent `general` → prototype → implement → build → game/picture/measure → review → commit/push → reprofile. Continue while promising falsifiable in-scope hypotheses remain; do not mark this complete on component tests or recommendations.
@@ -38,8 +43,7 @@ Make native Vulkan memory ownership, lifetime, transport and placement correct a
 - Shared BO transport remains a candidate baseline, not an unconditional final policy. Stable guest addresses, partial/same-value stores, aliases, I/O completion and old readers must remain correct.
 - Own code/tools/docs/technical metadata may be committed. No game/SDK assets, shaders, screenshots, captures, tables or saves in Git. Title dump read-only; screenshots game window only; private mixer-muted route preserved.
 - User authorizes autonomous bounded experiments, launches, code changes, commits and push to main. No extra approval gate is invented. No universal FPS or memory-reduction promise.
-- Updated user instruction (2026-11-30): **at most three active subagents concurrently** ("Снизить до трёх саб агентов активных, фиксируй это и продолжай"). Research vectors remain queued; launch further waves only when a slot is free.
-- Updated user instruction (2026-12-01): as active agents finish, start subsequent calls as **fresh sessions** (no reused session ID) after the model change. Hand off via saved reports and patches; the three-agent limit is unchanged.
+- Updated user instruction (2026-12-01): **at most two active `@general` subagents concurrently**, replacing the previous three-agent limit. Subsequent calls stay **fresh sessions** (no reused session ID); hand off via saved reports and patches. Delegate where it saves implementation or review time.
 
 ## Starting state and evidence
 
@@ -84,14 +88,23 @@ Further waves deepen measured leads and independently review implementations, co
 
 ## Current checkpoint
 
-1. Rebuild and verify `bin/current` against D5's immutable `E/bin-syncmesh` after landing both
-   D5 fixes. Original-versus-`9e729d0` quiet ABBA is complete; no repeatable gain established.
-2. D4 coarse RGP overflowed SQTT. Seek a bounded counter path independent of SQTT, or a verified
+1. Promote the 192 MiB staging release separately. D6 owner A/B, room picture and direct/sentinel/
+   staged init passed their bounded gates. Preserve the already-started callback-off series (`C2`);
+   do not rate FPS from D6 diagnostics. Build and verify the default bundle.
+2. Port VKtory #13 → #14 → #15 → #34 as a single qualified runtime, including proven dependencies.
+   Preserve Boxon direct/staged initialization and successful startup staging release. Compare one
+   real warm game workload for the package, plus visual checks and necessary memory-contract gates.
+   Measure renderer thread CPU time, work-normalized slot and op cost, list/descriptor helper,
+   synchronization, BAR writes, footprint and frame tails. See the latest request below.
+3. Use the measured profile to select the next CPU hotspot, and investigate one-array/mutable and
+   descriptor heap as an architectural alternative. Keep the donor's percentages separate from
+   Phoenix measurements and do not infer CPU time from elapsed busy spans alone.
+4. Deferred: D4 coarse RGP overflowed SQTT. Seek a bounded counter path independent of SQTT, or a verified
    locality/traffic A/B, before changing headroom or placement. D1 found no unadopted arena blocks;
    gpuprof alone cannot rank memory latency, and p99/convoy exposure remains open.
-3. Keep the private buffer-backed prototype and production Vulkan limit separate. A blind 128 GiB
+5. Deferred: keep the private buffer-backed prototype and production Vulkan limit separate. A blind 128 GiB
    RADV advertisement and a flat-only segmented application change both have concrete correctness gaps.
-4. The standalone reader receipt now passes on card. Close failed sparse publication and its
+6. Deferred: the standalone reader receipt now passes on card. Close failed sparse publication and its
    renderer error handling before integrating the receipt into native shutdown. Pending I/O,
    subrange lifetime and content generations remain open.
 
@@ -108,14 +121,29 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 
 ## Current state
 
-- Pushed hardware/game-qualified runtime: `9e729d0` (queue idle), after `d51ac71` (self reads),
+- Pushed hardware/game-qualified runtime: `49da04f` (synchronous read invalidation), after
+  `d09fb63` (mesh dependency), `9e729d0` (queue idle), `d51ac71` (self reads),
   `a924493` (lifecycle), `823650f` (tools) and `7d34f96` (sparse repair).
   Immutable A=`E/bin-sparse`, B=`E/bin-lifecycle`; tools have16 passing fixtures/review.
 - Lifecycle/RAII and nonblocking summary are committed. CPU22/22, GPU13/13,
   sparse14/1 ignored, vkback144/3 ignored, policy6/6; old broad-suite alignment/idle diagnostics remain explicit.
-- Production `~/.local/share/boxon-native/bin/current` rebuilt at `9e729d0`: all five binaries are
-  byte-identical to qualified `E/bin-idle` (see `qualification.json`). Native `.so` SHA-256
-  `549243388d3a27b48b9d7b5dbf84c6667a8dadf503cbbdaf66d729875b6b3516`. Original input WIP remains separate.
+- Production `~/.local/share/boxon-native/bin/current` rebuilt at `49da04f`: all five binaries are
+  byte-identical to qualified `E/bin-syncmesh` (see `qualification.json`). Native `.so` SHA-256
+  `46a6c3786775012a65a0021b1fcf4ca75d8316b4746c331c9d2bc68fd0af6e07`. Original input WIP remains separate.
+- C1 `20261201-022857`, 360 s / exit124, quiet world90–180: 1,825 frames, 49.3 ms mean (20.28 fps),
+  p50/p90/p95/p99/max 49.1/60.8/64.4/75.7/183.0 ms; 95.6% over33.3 ms, no fresh shader work.
+  1,767 presentation attempts; 90 valid telemetry samples, no stop; sampled device VRAM/GTT maxima
+  10.866/13.419 GiB, pinned client 9.816/12.361 GiB. Process swap zero in the window, host
+  memory.full 0.053%, late PSS 3.213 GiB (not peak). Remap reached→released p99 129.57 ms,
+  taken→done p99 25.75 ms; those spans overlap and do not by themselves identify a memory bottleneck.
+  `E/reports/C1-49da-reprofile.{md,json}`.
+- D1 had both the 192 MiB host staging owner and all three mapped BAR destinations in 94/94 reports.
+  D6A/B confirms the candidate removes that owner in the game and retains all three BAR destinations;
+  same-client combined median is 192.20 MiB lower in one diagnostic pair. Staged init keeps the
+  stage; successful sentinel init releases it. No startup peak or FPS saving claim. Differential VVL
+  removes four usage diagnostics on the direct path; fourteen unrelated descriptor diagnostics
+  remain. See [staging evidence](../learnings/native-descriptor-staging.md). Exact backing lacks a
+  retirement high-water; fill ring already waits at its current capacity.
 - Actual cap discriminator: original512MiB versus fixed64MiB VRAM-kind for a64MiB cap,8/8 rounds each;
   fixed remainder448MiB follows existing WC-GTT fallback. Room picture run `20261201-000759` passed.
 - Quiet A1: `E/quiet/A1-sparse`,300s, zero fresh work in world90..180;51.3ms mean, p95/99=74.6/88.4ms.
@@ -127,7 +155,7 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   extra B3/A3 repeat51.5/52.5ms, all four with zero fresh frames. Mean/p95 direction did not repeat;
   B p99 remained90.3–96.1ms versus A84.1–89.1ms: unresolved tail signal, no neutrality/gain claim.
 - Guard stops only the owned PID on8s below2GiB MemAvailable or above95% stock GTT use. PSS sampled
-  after world190, outside rated90..180. No capture/trace/build in quiet windows. Max3 active subagents.
+  after world190, outside rated90..180. No capture/trace/build in quiet windows. The active limit is two subagents.
 - Original-versus-production ABBA (`C0A1`, `C0B1`, `C0B2`, `C0A2`) mean 55.5/50.6/51.2/48.4 ms,
   p99 95.1/83.2/86.2/71.8 ms. B1 excludes one 51 ms fresh-pipeline frame; process swap/host PSI vary
   substantially. No repeatable performance or memory saving claim. Full tails/pressure/provenance:
@@ -196,7 +224,7 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 - Independently, the narrowly fixed device-create candidate clears the unused mesh primitive shading
   rate bit; both actual constructors pass with VVL loaded and no diagnostics, with no sparse windows
   created by the probe. Production 128 GiB buffer valid-usage failure is unchanged.
-- Root synchronous I/O v3 preserves the existing request-wide notification (including untouched tails),
+- Root synchronous I/O v3 emits a post-read request-wide notification (including untouched tails),
   without reading the guest's output count. The real Windows-host test and full 8-test file module
   passed in a private Proton prefix, umem CPU22/22, vkback146 passed/3 ignored, policy6/6. Combined
   immutable `E/bin-syncmesh` passed D5 game smoke (`20261201-022129`, exit124): verified loaded
@@ -216,14 +244,21 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   B=1 on the same device. No production watcher/WSI teardown or full-size window proof.
 - The first same-device LINEAR attempt fails on dual-export binding: LINEAR `R32_UINT` accepts
   `OPAQUE_FD`, but the allocation also requests `DMA_BUF`; VVL reports `09860` plus RADV's
-  unsupported-format warning before content assertions. An OPAQUE-only control would not qualify
-  production DMA-BUF transport. Raw logs: `E/linear-same-device-gtt-02.txt`.
+  unsupported-format warning before content assertions. The spec review argues the non-dedicated
+  bind's handle intersection is sufficient; that does not make the observed diagnostic a pass.
+  Independently, the sparse chapter withholds a general mixed sparse-buffer/image byte guarantee.
+  An OPAQUE-only control would not qualify production DMA-BUF transport, and would need the fixture's
+  device-to-host setup dependency corrected. `E/reports/linear-same-device-review.md`,
+  `E/linear-same-device-gtt-02.txt`.
 - Sparse send currently signals a failed batch's serial without executing its binds. This can
   expose invalid bytes or falsely retire whole chunks and is independent of window geometry.
   A checked failure-frontier candidate is isolated; successful publication must never mean
   “submitted a replacement signal”. The prototype is held: the renderer can still wait an
   unsubmitted serial and treat sparse OOM as device loss while earlier work may still run.
-  See `E/reports/sparse-failure-candidate.md`. Subrange reuse and post-error shutdown remain separate.
+  The separate process fail-stop candidate avoids that path but its review found a blocking stderr
+  write before termination and an unrelated watcher-error path with no guest fence outcome. Do not
+  merge it as written. See `E/reports/sparse-failure-candidate.md` and `E/reports/sparse-live-final-review.md`.
+  Subrange reuse and post-error shutdown remain separate.
 
 ## Decisions and checkpoint history
 
@@ -266,6 +301,10 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
   reader detach or complete shutdown safety. Pushed `9e729d0`; rebuilt current with five matching
   artifacts. Qualified `.so` SHA-256
   `549243388d3a27b48b9d7b5dbf84c6667a8dadf503cbbdaf66d729875b6b3516` (`E/bin-idle`).
+- 2026-12-01: D5-scoped `d09fb63` and `49da04f` pushed. The former qualifies the device-create bit
+  only; the latter qualifies synchronous host-read invalidation and error preservation, not pending
+  I/O. Original input WIP checked byte-for-byte before staging. Standard build produced five matching
+  `bin/current` artifacts; quiet C1 reprofile completed on that exact bundle.
 
 ## Completion
 
@@ -396,4 +435,67 @@ an FPS gain, a physical memory reduction, or full residency/ownership closure.
 Не заканчивай работу на рекомендациях, планировании или синтетических тестах. У тебя есть реальное железо, исследовательские материалы, сабагенты и полномочия для полноценной реализации.
 
 Приступай к RECON, профилированию и реализации цели.
+```
+
+## Latest user request: CPU renderer and descriptors (verbatim)
+
+```text
+Заканчивай текущую итерацию с освобождением 192 MiB descriptor staging, commit/push в main, закрепляй результат как новый baseline и смещай вектор R&D в сторону агрессивной оптимизации CPU renderer и descriptor subsystem.
+
+Изучи свежие изменения апстрима VKtory:
+
+https://github.com/vktory6/VKtory/compare/8a3cb80a510cbf5c05b75c741db83943dcff98b2...73ee0ab03fb2
+
+Особенно интересует следующий пакет изменений:
+
+- PR #13 — https://github.com/vktory6/VKtory/pull/13 — `bddf0c5a344d55a814a3acfccee95d41138d6930` — оптимизация slot reads, 16-entry page cache, packed SlotFlags, устранение лишних lookup/clone/write операций. У донора index slots −17.3%.
+- PR #14 — https://github.com/vktory6/VKtory/pull/14 — `e08a4818c600cc6d65f41d819e6c82f10d46f92c` — оптимизация ListRec, root state, draw/dispatch recording, устранение аллокаций и переиспользование буферов. У донора стоимость записи одной операции −19.5%.
+- PR #15 — https://github.com/vktory6/VKtory/pull/15 — `feb6d045cb0dcfa32d452eafbbd47c5cbc28f353` — dirty descriptor binding masks, устранение избыточных записей null descriptors в BAR. У донора descriptor helper −27% времени.
+- PR #34 — https://github.com/vktory6/VKtory/pull/34 — `5f394a08d50568fc80906c1781585a2bbd69fa19` — sizing descriptor layout по фактическим heap slots, устранение части превышений Vulkan descriptor limits, уменьшение избыточного descriptor footprint. Общий per-stage resource limit этим ещё не закрыт.
+
+**Меняем темп и методологию работы. Действуем дерзче.**
+
+Не нужно проводить полноценный отдельный R&D, четыре ABBA, десятки тестовых прогонов и несколько волн ревью на каждый из этих PR. Доноры уже проделали значительную часть этой работы.
+
+Переноси изменения скопом, в порядке #13 → #14 → #15 → #34, разрешай конфликты, адаптируй их к нашей архитектуре, учитывай промежуточные зависимости апстрима. Не ограничивайся механическим cherry-pick, если можно более эффективно интегрировать изменения.
+
+Особое внимание на пересечение dirty descriptor bindings с нашим новым descriptor staging lifecycle. Сохрани уже достигнутые результаты Boxon, но свободно перерабатывай реализацию.
+
+Сначала интегрируем весь пакет, собираем, запускаем игру, профилируем, смотрим на результат и уже по факту разбираемся с обнаруженными проблемами. Не пытайся заранее исследовать каждую теоретическую возможность регрессии.
+
+Сократи количество промежуточных проверок, убери дублирующие проверки и избыточные исследовательские циклы. Основной фидбек получай от реального игрового workload. Оставь необходимые проверки сборки, изображения, ключевых memory contracts и измерение результата.
+
+Нам нужно быстрее двигать production baseline, а не бесконечно квалифицировать каждый маленький чих в аллокаторе.
+
+Используй максимум **2 одновременно активных сабагента @general**. Это новый лимит, зафиксируй его в цели. Используй их там, где они действительно ускоряют реализацию и ревью, а не создают дополнительную бюрократию.
+
+После интеграции перепрофилируй CPU renderer, особенно:
+
+- Slot reads at Execute (~13.6 мс/кадр на Phoenix).
+- Slot reads in lists (~4.1 мс).
+- Draw/dispatch recording (~7.8 мс).
+- Run list и descriptor helper.
+- Heap synchronization, BAR writes, memory footprint.
+
+Смотри не только на FPS, поскольку GPU сейчас маскирует часть CPU-оптимизаций. Нас интересует сокращение чистого on-CPU времени renderer, стоимость обработки одного слота и одной draw/dispatch операции, а также потенциал FPS без GPU bottleneck.
+
+Текущий CPU renderer требует около 35–37 мс чистого процессорного времени на кадр. Нужно пробивать этот потолок, сначала выйти существенно ниже 33 мс, далее стремиться к 20–25 мс и ниже.
+
+Если после переноса апстрима увидишь дополнительные перспективные оптимизации этих горячих путей, сразу исследуй и реализуй их. Не останавливайся на механическом портировании донорских изменений.
+
+Также изучи направление самого апстрима: Descriptor heap as one array, VK_EXT_mutable_descriptor_type и VK_EXT_descriptor_heap. Возможно, именно здесь находится следующий архитектурный скачок в сокращении descriptor overhead, BAR traffic и потребления памяти. Рассматривай Mesa/RADV и dxil-spirv как доступные поверхности для оптимизации.
+
+Продолжаем работать длинными автономными циклами:
+
+Пакет изменений → сборка → игра → профилирование → анализ → исправления → ревью → commit/push → новый baseline → следующий пакет.
+
+Если эксперимент провалился, разбирайся по факту, локализуй причину и двигайся дальше. Не превращай каждую неудачу в отдельный многочасовой исследовательский проект.
+
+YOLO ACCESS GRANTED, запускай игру и проводи эксперименты в любой момент, не спрашивай разрешений.
+
+Перенеси этот промпт в живую цель, актуализируй приоритеты, предыдущие исследовательские векторы не выбрасывай, а отложи или продолжай по мере их актуальности.
+
+План — GPS, а не рельсы. Цель — глина. Мни её по результатам реальных измерений.
+
+Заканчивай текущий commit/push и приступай к массовому переносу изменений апстрима.
 ```

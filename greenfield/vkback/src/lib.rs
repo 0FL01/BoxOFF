@@ -19,6 +19,7 @@ pub mod collect;
 pub mod tape;
 mod cbpool;
 mod desccheck;
+mod descstage;
 pub mod dev;
 pub mod tmem;
 pub mod fmt;
@@ -284,7 +285,7 @@ pub struct VulkanBackend {
     dbuf0: Buf,
     dbuf1: Buf,
     /// Host-visible staging for GPU-ordered descriptor and stride-table writes.
-    stage: Buf,
+    stage: Option<Buf>,
     stage_head: u64,
     pending: Vec<PendingWrite>,
     /// A previous op wrote memory a later op may read.
@@ -717,8 +718,8 @@ impl VulkanBackend {
             let sampler_size = props.sampler_descriptor_size as u64;
             let boff: Vec<u64> = (0..7).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i)).collect();
             let size0 = dbx.get_descriptor_set_layout_size(l0);
-            let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
-            let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+            let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+            let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);
             let stage = d.buffer(STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -747,7 +748,7 @@ impl VulkanBackend {
                 boff,
                 dbuf0,
                 dbuf1,
-                stage,
+                stage: Some(stage),
                 stage_head: 0,
                 pending: vec![],
                 dirty: true,
@@ -998,11 +999,11 @@ impl VulkanBackend {
     /// t255, the zeroed buffer, and the views over title memory (`flatviews.rs`).
     fn setup_root_buffers(&mut self) -> Result<(), String> {
         self.null_fill()?;
-        let dz = self.d.buffer(16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let dz = self.d.buffer(16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, dz.buf, 0, vk::WHOLE_SIZE, 0) })?;
         self.zero_buf = Some(dz);
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
-        let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
         let bar = crate::envc!("VKB_ROOT_VRAM").is_ok();
         let scratch = if bar { self.d.buffer_bar(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER)? } else { self.d.buffer(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true)? };
@@ -1108,6 +1109,7 @@ impl VulkanBackend {
                 return;
             }
         }
+        assert!(self.stage.is_some(), "descriptor write has no mapped destination after direct handoff");
         let mut data = [0u8; DESC_MAX];
         data[..bytes.len()].copy_from_slice(bytes);
         self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
@@ -1134,13 +1136,14 @@ impl VulkanBackend {
             return self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, buf, base, total, 0) });
         }
         let chunk = (STAGE_SIZE / sz) * sz;
+        let stage = self.descriptor_stage();
         let mut done = 0;
         while done < total {
             let n = chunk.min(total - done);
             for i in 0..(n / sz) {
-                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.stage.ptr.add((i * sz) as usize), sz as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), stage.ptr.add((i * sz) as usize), sz as usize) };
             }
-            let (sb, db) = (self.stage.buf, self.dbuf0.buf);
+            let (sb, db) = (stage.buf, self.dbuf0.buf);
             self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: base + done, size: n }]) })?;
             done += n;
         }
@@ -1165,8 +1168,9 @@ impl VulkanBackend {
         for _ in 0..2048 {
             all.extend_from_slice(&blob);
         }
-        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), self.stage.ptr, all.len()) };
-        let (sb, db) = (self.stage.buf, self.dbuf1.buf);
+        let stage = self.descriptor_stage();
+        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), stage.ptr, all.len()) };
+        let (sb, db) = (stage.buf, self.dbuf1.buf);
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: all.len() as u64 }]) })?;
         Ok(())
     }
@@ -1408,10 +1412,11 @@ impl VulkanBackend {
             self.pending.clear();
             return;
         }
+        let (src, ptr) = { let stage = self.descriptor_stage(); (stage.buf, stage.ptr) };
         let mut by_buf: HashMap<vk::Buffer, Vec<vk::BufferCopy>> = HashMap::new();
         for w in std::mem::take(&mut self.pending) {
             let at = self.stage_head;
-            unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), self.stage.ptr.add(at as usize), w.len as usize) };
+            unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), ptr.add(at as usize), w.len as usize) };
             self.stage_head += u64::from(w.len);
             let v = by_buf.entry(w.buf).or_default();
             match v.last_mut() {
@@ -1427,7 +1432,7 @@ impl VulkanBackend {
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
             self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&pre));
             for (buf, regions) in by_buf {
-                self.vk.cmd_copy_buffer(cb, self.stage.buf, buf, &regions);
+                self.vk.cmd_copy_buffer(cb, src, buf, &regions);
             }
             let post = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -1690,91 +1695,6 @@ impl VulkanBackend {
             self.lost = true;
         }
         self.lost
-    }
-
-    /// Live: moves the descriptor buffers and the stride table to host-visible VRAM and writes
-    /// them from the CPU from now on (`direct`). Their contents so far are copied over. Off with
-    /// Not when precise sync is off (the staged path then serves) or BAR memory is not there.
-    /// Why direct writes are safe: learnings vkback-live-cpu.md (vkd3d-proton's heaps, D3D12's
-    /// rule that descriptors in use stay unchanged).
-    pub fn use_direct_descriptors(&mut self) {
-        if !self.precise || self.direct {
-            return;
-        }
-        let made = (|| -> Result<(Buf, Buf, Buf), String> {
-            let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
-            let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
-            let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let st = self.strides.as_ref().ok_or("no stride table")?;
-            Ok((self.d.buffer_bar(self.dbuf0.size, u0)?, self.d.buffer_bar(self.dbuf1.size, u1)?, self.d.buffer_bar(st.size, us)?))
-        })();
-        let (b0, b1, bs) = match made {
-            Ok(x) => x,
-            Err(e) => {
-                self.note("direct descriptors unavailable (staged writes stay)", || e);
-                return;
-            }
-        };
-        self.wait_gpu();
-        let st = self.strides.as_ref().unwrap().buf;
-        let pairs = [(self.dbuf0.buf, b0.buf, self.dbuf0.size), (self.dbuf1.buf, b1.buf, self.dbuf1.size), (st, bs.buf, bs.size)];
-        let r = self.d.one_shot(|cb| unsafe {
-            for (src, dst, size) in pairs {
-                self.vk.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
-            }
-        });
-        if let Err(e) = r {
-            self.note("direct descriptors unavailable (staged writes stay)", || e);
-            for b in [b0, b1, bs] {
-                self.d.free_buf(b);
-            }
-            return;
-        }
-        let canary = if desccheck::sentinel_on() {
-            self.sentinel_prepare().map_err(|e| self.note("dbuf0 sentinel not made", || e)).ok()
-        } else {
-            None
-        };
-        let old0 = std::mem::replace(&mut self.dbuf0, b0);
-        let old1 = std::mem::replace(&mut self.dbuf1, b1);
-        let olds = self.strides.replace(bs).unwrap();
-        desccheck::set_bases(self.dbuf0.addr, self.dbuf1.addr);
-        // Staged writes not flushed yet name the old buffers, which go now: they land in the new
-        // ones (host-visible), in queue order. Without this they were copied into freed buffers at
-        // the next op (a RADV segfault in vkCmdCopyBuffer, flatimpl 2026-11-29: the views over title
-        // memory are written at setup, before this switch) and were missing from the new heap.
-        for w in std::mem::take(&mut self.pending) {
-            let ptr = if w.buf == old0.buf {
-                self.dbuf0.ptr
-            } else if w.buf == old1.buf {
-                self.dbuf1.ptr
-            } else if w.buf == olds.buf {
-                self.strides.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr)
-            } else {
-                std::ptr::null_mut()
-            };
-            if ptr.is_null() {
-                self.fail("staged descriptor write to a buffer the direct switch does not know (dropped)", || format!("+{:#x} len {}", w.off, w.len));
-                continue;
-            }
-            // SAFETY: the new buffers are host-mapped and as large as the old ones; the GPU is idle
-            // (`wait_gpu` above) and no command names them yet.
-            unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), ptr.add(w.off as usize), w.len as usize) };
-        }
-        match canary {
-            Some(c) => {
-                self.sentinel = Some((old0, c));
-                self.d.free_buf(old1);
-                self.d.free_buf(olds);
-            }
-            None => {
-                for b in [old0, old1, olds] {
-                    self.d.free_buf(b);
-                }
-            }
-        }
-        self.direct = true;
-        self.desc_ctx_reset();
     }
 
     /// The CPU time profile (`pf`) so far by label: (seconds, count).
@@ -4159,8 +4079,11 @@ impl Drop for VulkanBackend {
         // The helper writes the descriptor buffers freed below.
         self.aside_join();
         unsafe {
-            let _ = self.wait_submitted_idle();
+            let idle = self.wait_submitted_idle();
             self.vk.shutdown();
+            if idle.is_ok() && let Some(stage) = self.stage.take() {
+                self.d.free_buf(stage);
+            }
             for (_, p) in self.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
                 self.d.dev.destroy_pipeline_layout(p.layout, None);
