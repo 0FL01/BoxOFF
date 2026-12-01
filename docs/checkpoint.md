@@ -1,6 +1,6 @@
 # Phoenix checkpoint — 2026-12-01
 
-**Paused.** No experiment or runtime promotion is queued. [Architecture](architecture.md) · [Build/run](native-run.md) · [Unranked follow-ups](ROADMAP.md) · [Evidence index](learnings/README.md).
+**Production checkpoint; R&D resumed.** The [active performance cycle](goals/2026-12-01-performance-vectors.md) tracks new experiments. No new runtime promotion has been qualified yet. [Architecture](architecture.md) · [Build/run](native-run.md) · [Unranked follow-ups](ROADMAP.md) · [Evidence index](learnings/README.md).
 
 ## Runtime and evidence boundaries
 

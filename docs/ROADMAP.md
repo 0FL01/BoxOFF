@@ -1,6 +1,6 @@
 # Open directions — not a work queue
 
-R&D is **paused** at the [Phoenix checkpoint](checkpoint.md). These are independent options for the maintainer, not a priority order. The old [VKtory roadmap at `8a3cb80`](https://github.com/vktory6/VKtory/blob/8a3cb80a510cbf5c05b75c741db83943dcff98b2/docs/ROADMAP.md) describes a different machine and is not Boxon's plan.
+R&D has resumed in the [performance goal](goals/2026-12-01-performance-vectors.md), starting from the [Phoenix checkpoint](checkpoint.md). The directions below remain independent options; measured experiments and their order live in that goal. The old [VKtory roadmap at `8a3cb80`](https://github.com/vktory6/VKtory/blob/8a3cb80a510cbf5c05b75c741db83943dcff98b2/docs/ROADMAP.md) describes a different machine and is not Boxon's plan.
 
 ## Lighting and RT chains
 

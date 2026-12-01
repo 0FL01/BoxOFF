@@ -2,7 +2,7 @@
 
 Run the commands from the repository root. The current target is RX 6700 XT / Navi22
 with RADV, using an X11 session or XWayland. See the [Phoenix checkpoint](checkpoint.md)
-for the qualified bundle and measured results. R&D is paused; the commands below are reference.
+for the qualified bundle and measured results. The [active performance cycle](goals/2026-12-01-performance-vectors.md) records current experiments; use the procedure below for comparable runs.
 
 ## Configure and build
 
