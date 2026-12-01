@@ -75,3 +75,26 @@ Independent review found no introduced blocker; 146 vkback tests passed with
 3 ignored and 6 policy tests passed. Private evidence: `E/bin-descstage-final`,
 `E/reports/descstage-direct-owner.json`, `E/descstage-init-{03,04}`, and
 `E/reports/descstage-final-review.md`. `E` is the goal's private evidence root.
+
+## Promoted baseline and completed quiet series
+
+`ca387be` was pushed to `main`; the promoted `bin/current` is byte-identical
+to the checked `E/bin-descstage-final` bundle. C2 was the quiet callback-off
+check against `49da04f`, without captures and with no fresh shader work in
+any of the four world90–180 windows. `rcpu` is the renderer thread's own CPU
+clock, not the elapsed `renderer busy` field.
+
+| C2 arm | Frames | Mean ms / FPS | p95 / p99 / max ms | Renderer on-CPU ms/frame |
+| --- | ---: | ---: | ---: | ---: |
+| A1 `49da04f` | 1781 | 50.5 / 19.79 | 68.9 / 81.1 / 101.2 | 35.96 |
+| B1 `ca387be` | 1771 | 50.8 / 19.68 | 66.6 / 80.0 / 96.7 | 37.25 |
+| B2 `ca387be` | 1782 | 50.5 / 19.81 | 67.6 / 78.6 / 92.7 | 36.16 |
+| A2 `49da04f` | 1807 | 49.8 / 20.08 | 66.0 / 78.2 / 91.2 | 35.27 |
+
+Neither FPS nor tails show a compelling win. B's on-CPU average is higher in
+both matched pairs (0.89–1.29 ms), but the memory-only port has no ongoing
+staging work on this path and the runs vary in scene work and host gauges.
+This is an observed difference, not a causal CPU cost or proof of neutrality.
+Keep the demonstrated allocation retirement; use `ca387be` as the control
+for CPU work. Per-arm samples and tails: `E/reports/quiet-descstage-abba.*`;
+trace CPU: `E/reports/C2-{first,second}-pair-cpu.json`.

@@ -14,8 +14,31 @@ pub struct Layout {
     pub pipe: vk::PipelineLayout,
 }
 
+// The compiled shader ABI clamps guest reads to RAW_TWIN - 1 and raw-twin/CBV
+// reads can reach (2 * RAW_TWIN) - 1. CPU heap admission cannot shrink these
+// arrays; changing their null indices requires new shader/cache keys.
+const TYPED: u32 = crate::RAW_TWIN;
+const TWIN: u32 = 2 * TYPED;
+pub(crate) const DESC_COUNTS: [u32; 7] = [TYPED, TYPED, TYPED, TYPED, TWIN, TWIN, TWIN];
+const MAX_HEAP_SLOTS: u32 = crate::RAW_TWIN - crate::flatviews::SLOTS - 1;
+
+/// The heap's view slots: `VKB_HEAP_SLOTS`, else the title's 1,245,184. The run, vk-replay and
+/// vk-xlcost all read it here, so a tool's layout is the run's.
+pub fn heap_slots() -> Result<u32, String> {
+    match std::env::var("VKB_HEAP_SLOTS") {
+        Err(std::env::VarError::NotPresent) => Ok(1_245_184),
+        Ok(v) => v.parse().map_err(|_| format!("VKB_HEAP_SLOTS={v:?} is not a number")),
+        Err(e) => Err(format!("VKB_HEAP_SLOTS: {e}")),
+    }
+}
+
 /// Makes the layout for a heap of `heap_slots` view slots.
 pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
+    if !(1..=MAX_HEAP_SLOTS).contains(&heap_slots) {
+        return Err(format!(
+            "VKB_HEAP_SLOTS {heap_slots} out of range 1..={MAX_HEAP_SLOTS} (reserve the flat views and null slot)"
+        ));
+    }
     let e = |x: vk::Result| format!("vulkan: {x}");
     let all = vk::ShaderStageFlags::ALL;
     let ty = [
@@ -27,11 +50,10 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
         vk::DescriptorType::STORAGE_BUFFER,
         vk::DescriptorType::UNIFORM_BUFFER,
     ];
-    let counts = crate::desc_counts(heap_slots);
     let b0: Vec<_> = ty
         .iter()
         .enumerate()
-        .map(|(i, t)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(*t).descriptor_count(counts[i]).stage_flags(all))
+        .map(|(i, t)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(*t).descriptor_count(DESC_COUNTS[i]).stage_flags(all))
         .collect();
     // SAFETY: plain object creation on a live device; the create infos outlive the calls.
     unsafe {

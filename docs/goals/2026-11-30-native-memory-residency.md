@@ -9,6 +9,10 @@ then prioritize CPU renderer and descriptor throughput. Batch the donor ports in
 #13 → #14 → #15 → #34 and qualify the combined runtime against the staging baseline.
 Keep the memory correctness and transport findings below; they are deferred, not closed.
 
+**Next priority after the VKtory checkpoint:** [Lighting / RT-free rendering](2026-12-31-native-lighting-rt-free.md).
+Finish, measure, push and promote the current renderer package first. Defer the single-array/
+mutable/descriptor-heap redesign and follow-on CPU tuning; do not discard their evidence.
+
 ## Objective and execution directive
 
 Make native Vulkan memory ownership, lifetime, transport and placement correct and efficient on RX 6700 XT / 12 GiB, with measured real-workload results. Follow evidence rather than the archive's proposed implementation order. Profile → hypothesis → independent `general` → prototype → implement → build → game/picture/measure → review → commit/push → reprofile. Continue while promising falsifiable in-scope hypotheses remain; do not mark this complete on component tests or recommendations.
@@ -35,10 +39,19 @@ Make native Vulkan memory ownership, lifetime, transport and placement correct a
 - R4 — Preserve architectural evolution, useful failures, limitations and an actionable continuation checkpoint.
   - Acceptance/evidence: this goal, referenced learnings and reproducible commands/metadata (no proprietary content).
   - Status: in_progress.
+- R5 — Reduce native renderer CPU and descriptor work; bring warm renderer on-CPU time
+  substantially below 33 ms per frame, then pursue the 20–25 ms range and below.
+  - Source: the CPU renderer priority update below. These are CPU cost goals, not FPS promises.
+  - Evidence: an equivalent warm game workload with renderer thread CPU clocks, work counts,
+    slot and draw/dispatch timing, helper CPU, heap synchronization, memory gauges and a picture.
+  - Status: in_progress, deferred after the [donor package](../learnings/native-renderer-donor-package.md).
+    Matched pair renderer CPU 36.67 → 33.01 ms/frame, descriptor helper 11.65 → 8.65 ms/frame.
+    Exact final executable observed 30.49 ms/frame CPU in a separate warm window;
+    broader scenes and the 20–25 ms goal remain open. No reproducible FPS gain established.
 
 ## Constraints and change envelope
 
-- Native Vulkan only: `greenfield/umem`, `greenfield/vkback`, Wine bridge and directly affected HLE/loader consumers. Linux/RADV/kernel are available surfaces when evidence warrants them; no kernel parameter tuning.
+- Native Vulkan only: `greenfield/umem`, `greenfield/vkback`, Wine bridge and directly affected HLE/loader consumers. Linux/RADV/kernel and victory-shader/dxil-spirv are available surfaces when evidence warrants them; no kernel parameter tuning.
 - Preserve original tracked/untracked/ignored WIP, caches, saves and title dump. Do not include unrelated WIP in memory commits. Six low-priority build jobs maximum; no competing builds/translations/captures in timing runs.
 - Shared BO transport remains a candidate baseline, not an unconditional final policy. Stable guest addresses, partial/same-value stores, aliases, I/O completion and old readers must remain correct.
 - Own code/tools/docs/technical metadata may be committed. No game/SDK assets, shaders, screenshots, captures, tables or saves in Git. Title dump read-only; screenshots game window only; private mixer-muted route preserved.
@@ -88,17 +101,17 @@ Further waves deepen measured leads and independently review implementations, co
 
 ## Current checkpoint
 
-1. Promote the 192 MiB staging release separately. D6 owner A/B, room picture and direct/sentinel/
-   staged init passed their bounded gates. Preserve the already-started callback-off series (`C2`);
-   do not rate FPS from D6 diagnostics. Build and verify the default bundle.
-2. Port VKtory #13 → #14 → #15 → #34 as a single qualified runtime, including proven dependencies.
-   Preserve Boxon direct/staged initialization and successful startup staging release. Compare one
-   real warm game workload for the package, plus visual checks and necessary memory-contract gates.
-   Measure renderer thread CPU time, work-normalized slot and op cost, list/descriptor helper,
-   synchronization, BAR writes, footprint and frame tails. See the latest request below.
-3. Use the measured profile to select the next CPU hotspot, and investigate one-array/mutable and
-   descriptor heap as an architectural alternative. Keep the donor's percentages separate from
-   Phoenix measurements and do not infer CPU time from elapsed busy spans alone.
+1. Staging release `ca387be` pushed and `bin/current` promoted with five matching prebuilt artifacts.
+   Completed quiet C2: no fresh shader work, 49.8–50.8 ms means across both builds, no FPS win.
+   [Full readout](../learnings/native-descriptor-staging.md#promoted-baseline-and-completed-quiet-series).
+2. VKtory renderer package qualified against `ca387be` with one warm game pair, pooled slot
+   and per-op costs, independent scheduler CPU readings, memory gauges and a final exact picture
+   run after the review fixes. Direct/staged initialization and the staging release are preserved.
+   #13–#15 and logical #34 ship; physical shrink would break the current shader index ABI.
+   See [donor package](../learnings/native-renderer-donor-package.md) for timings and limitations.
+3. Deferred by the latest request: single-array/mutable and descriptor heap research.
+   Preserve `E/reports/renderer-one-heap-next.md`; no mapped-heap runtime experiment in this cycle.
+   Hand the verified package baseline to the lighting goal before resuming further CPU tuning.
 4. Deferred: D4 coarse RGP overflowed SQTT. Seek a bounded counter path independent of SQTT, or a verified
    locality/traffic A/B, before changing headroom or placement. D1 found no unadopted arena blocks;
    gpuprof alone cannot rank memory latency, and p99/convoy exposure remains open.
@@ -121,15 +134,16 @@ Replan on validation/byte/lifetime failure, device loss, lost progression, mixer
 
 ## Current state
 
-- Pushed hardware/game-qualified runtime: `49da04f` (synchronous read invalidation), after
+- Game-qualified renderer baseline: the VKtory CPU package and its `renderer-B-final` evidence.
+  Previous pushed runtime: `ca387be` (descriptor staging), after `49da04f` (sync I/O),
   `d09fb63` (mesh dependency), `9e729d0` (queue idle), `d51ac71` (self reads),
   `a924493` (lifecycle), `823650f` (tools) and `7d34f96` (sparse repair).
   Immutable A=`E/bin-sparse`, B=`E/bin-lifecycle`; tools have16 passing fixtures/review.
 - Lifecycle/RAII and nonblocking summary are committed. CPU22/22, GPU13/13,
   sparse14/1 ignored, vkback144/3 ignored, policy6/6; old broad-suite alignment/idle diagnostics remain explicit.
-- Production `~/.local/share/boxon-native/bin/current` rebuilt at `49da04f`: all five binaries are
-  byte-identical to qualified `E/bin-syncmesh` (see `qualification.json`). Native `.so` SHA-256
-  `46a6c3786775012a65a0021b1fcf4ca75d8316b4746c331c9d2bc68fd0af6e07`. Original input WIP remains separate.
+- The production `~/.local/share/boxon-native/bin/current` qualification manifest names the
+  promoted hash and five verified binary hashes. `E/bin-descstage-final` remains the `ca387be`
+  control; `E/bin-syncmesh` the `49da04f` control (including C1). Original input WIP remains separate.
 - C1 `20261201-022857`, 360 s / exit124, quiet world90–180: 1,825 frames, 49.3 ms mean (20.28 fps),
   p50/p90/p95/p99/max 49.1/60.8/64.4/75.7/183.0 ms; 95.6% over33.3 ms, no fresh shader work.
   1,767 presentation attempts; 90 valid telemetry samples, no stop; sampled device VRAM/GTT maxima
