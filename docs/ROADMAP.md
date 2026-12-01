@@ -1,32 +1,42 @@
-# Open directions — not a work queue
+# Open directions after the Phoenix performance cycle
 
-R&D has resumed in the [performance goal](goals/2026-12-01-performance-vectors.md), starting from the [Phoenix checkpoint](checkpoint.md). The directions below remain independent options; measured experiments and their order live in that goal. The old [VKtory roadmap at `8a3cb80`](https://github.com/vktory6/VKtory/blob/8a3cb80a510cbf5c05b75c741db83943dcff98b2/docs/ROADMAP.md) describes a different machine and is not Boxon's plan.
+Start from the [qualified checkpoint](checkpoint.md), [measured results](learnings/phoenix-performance-2026-12-01.md) and [goal/journal](goals/2026-12-01-performance-vectors.md). The order below follows the latest evidence; it is a hypothesis map, not a promise of improvement. Do not restart rejected runtime branches without a new discriminator.
 
-## Lighting and RT chains
+## 1. Descriptor production and consumption
 
-- **Known:** native read-only helpers can identify the sky map and Resolve factors cheaply. Ordered bins prove one current trace counter → screen-probe Miss count connection; the payload/selector and packed compositor joins remain open.
-- **Rejected:** writable `+176` diffuse witness and selected node-miss are not correct substitutes; visible indirect light worsened, and fast marks didn't establish chain savings. Original RT is shipped. Exposure's historical raster invalidation bug is [separate](learnings/exposure-pair.md).
-- **Possible discriminator:** use the [archived diagnostic](learnings/native-rt-bins.md) to identify the actual selector-generation output and final Inject/Resolve reader, then validate one complete replacement chain in two lighting conditions before skipping more work. See the [paused lighting goal](goals/2026-12-31-native-lighting-rt-free.md).
+The renderer still spends about 31 ms on-CPU per frame, with roughly 237k slot reads and a separate descriptor helper. P2d distinguishes actual accepted jobs from write-path calls. Most index NotAView→Final calls have a nonzero dirty mask and enqueue a Null job; even zero-mask scopes can enqueue stride Bytes. Latest-by-handle coalescing, list dedupe and dirty-null suppression already exist.
 
-## GPU hardware attribution
+**Next bounded test:** choose one producer→NotAView clear→next-consumer/overwrite cohort. Record the full guest-slot/heap identity, mapping and view generation, dirty transition reason, queue/publication boundary and actual next consumer. First establish whether any clear is superseded before a possible observer. Only then test removing work for that cohort, including staged/direct publication, retries, aliases and old-reader lifetime. A backend index or unchanged record alone is not a sufficient cache key.
 
-- **Known:** the warm GPU window is near continuously active. `gpuprof` can bracket work; ACO ISA can show generated static occupancy/pressure. Neither measures on-chip stalls or route bytes. Stock Navi22 PMU/sysfs and public KHR query counters did not provide exact PCIe byte attribution.
-- **Rejected:** coarse native SQTT+SPM overflowed the initial 32 MiB/SE and tried to grow despite a best-effort guard; no usable capture. Legacy SQTT was lossy on both engines. No larger RGP retry is a prerequisite.
-- **Possible discriminator:** qualify the [private GCEA-only component seam](research/README.md) with one bounded, fenced checksum workload, same data in cached GTT vs local VRAM, and verified stop/drain. Route request units (`0x39`, `0x37`) are not physical wire bytes. For shader hypotheses, use exact pipeline SHA/ACO ISA and actual execution/timestamps before treating static instruction counts as wins.
+Do not resurrect the rejected NotAView cache or inline `Paged::holds` on a single fast pair. A different descriptor ABI/mapped heap is a larger option: first prove one legal native shader/descriptor fixture and retain the null/twin ABI before a live port. Reducing physical arrays and reducing per-frame processing are different changes.
 
-## Memory placement and coherence
+## 2. GPU work beyond the intersection instruction
 
-- **Known:** [owner inventory](goals/2026-11-30-native-memory-residency.md) found large title/arena allocations and smaller explicit renderer owners; the 192 MiB staging removal passed. Some entirely empty arena blocks exist, but partial slack is not reclaimable and per-type spares can erase the net benefit.
-- **Rejected/unqualified:** actual DMA-BUF PFNMAP mappings reject stock UFFD MISSING/WP; expanding a cap or moving every shared chunk to BAR is not a coherence strategy. CPU-native DRM-linear import passed a bounded fixture, but sparse-buffer/image mixed aliases and live ownership are not proved. No gameplay migration gain measured.
-- **Possible discriminator:** select one genuinely GPU-hot chunk or image class with known CPU/I/O/alias coverage; compare verified native local vs GTT allocation while retaining byte/queue contracts. Alternatively first qualify subrange owner/lifetime and actual empty bytes per type. See [memory architecture](memory-residency.md) and [transport results](learnings/native-memory-transport.md).
+The final correctly rendered diagnostic has about 34.22 ms dispatch and 13.27 ms draw in serialized marks. Exact decoding finds 64 BVH shaders in the corpus; 13 execute in the measured D0/D2 frames, occupying about 5.2–5.6 ms as complete shaders. The whole compute footprint is not software BVH time.
 
-## CPU and descriptors
+**Next bounded test:** select one substantial non-BVH kernel from the current profile, identify its real input/output owner and submitted dimensions, inspect the exact emitted ISA/dependencies, then formulate one semantic-preserving experiment. DefragHeap/ProcessFreeRequests, FinalGather and temporal resolve are observed leads, not diagnosed causes. Static waits, shader names and GPU busy percentage alone do not establish stall attribution or savings.
 
-- **Known:** packed state/page cache, list recording reuse and fewer dirty descriptor writes helped; ~235k slot reads and ~33 ms renderer CPU remain. Pending staged and direct BAR writes have different publication constraints. The donor's physical array shrink conflicts with Boxon's null/twin index ABI; remaining aggregate Vulkan limits are real.
-- **Possible discriminator:** validate the existing SPIR-V ABI on a tiny legal control vs a private mapped `VK_EXT_descriptor_heap` or mutable-descriptor arm. Then measure slot-processing elimination, real allocation footprint, helper time and CPU frame tails in game. Ash bindings and aggregate limits are open. See [port results](learnings/native-renderer-donor-package.md) and `E/reports/{descriptor-bound,renderer-one-heap-next}.md`.
+The whole-triangle-node load was rejected after repeated game measurements despite fewer static waits. Writable lighting `+176` and selected node-miss paths remain retired because they degraded output. Original RT/lighting remains production; the [old replacement goal](goals/2026-12-31-native-lighting-rt-free.md) is historical.
 
-## Other correctness limits
+### Hardware BVH: bounded capability, incomplete native integration
 
-- **Sparse address window and granule:** production's 128 GiB buffer exceeds the advertised ~4 GiB limit and independent 4 KiB maps can violate the observed 64 KiB bind requirement. Neither blanket rounding nor a driver property-only increase preserves actual access ranges. [Transport](learnings/native-memory-transport.md) and [paused patches](research/README.md) identify smaller discriminators for flat views, raw address seams and candidate driver behavior.
-- **Reader lifetime / failed publication / pending I/O:** device-idle synchronization and synchronous invalidation are shipped; prepared old reader borrows, Wine watcher lifecycle, failed-bind downstream admission and pending host writes remain separate. The isolated detach fixture passed but combined teardown was held. See [queue idle](learnings/native-queue-idle.md), [host reads](learnings/native-synchronous-reads.md) and [archived candidates](research/README.md).
-- **Coverage:** intro/room and WSI recreate are qualified smoke points, not comprehensive outdoors, night, water, long streaming, or graceful teardown. Use a matched scene and evidence that the game actually reached it. Donor reports are a source of hypotheses, not current Boxon reproduction results.
+The private Mesa/dxil-spirv bridge works on Navi22. Legal sparse LOW-alias, sequential nonzero remap and adjoining-edge coverage fixtures pass within their domains. HIGH holes, raw arithmetic differences and NaN node bounds are preserved negative/unknown cases.
+
+Before any game port, prove the real Memory-mode uniform host BDA/host-word ABI; separate guest-relative and complete host-node bounds; explicitly key `translation_fingerprint`; qualify the production window/granule contract; resolve only the required growth/return/NaN/rounding domains; retain builder-write visibility and both sparse-bind/reader retirement. `USER_MEMORY_BASE` is a heap index, not a BDA. The pinned driver's read-only LOW alias is not a universal bit-clearing rule.
+
+The context pack's `reports/p1b-next-gates.md` orders these cheap discriminators. The finite 256 KiB fixtures do not qualify the production 128 GiB window or concurrent remaps. No FPS gain has been established for this path, and its measured shader footprint limits the justification for a broad port.
+
+## 3. A demonstrably hot memory owner
+
+The same 256 MiB checksum workload takes 9.67704 ms in cached GTT versus 1.05396 ms in local VRAM, with correct bytes/guards. This demonstrates component locality cost. Current game observations do not identify which hot bytes traverse that route or establish PCIe as the sole frame limiter.
+
+**Next bounded test:** identify one eligible GPU-hot allocation/range or image class with complete CPU/GPU, image/buffer alias and I/O coverage. Compare actual local versus GTT placement while preserving current contents, old consumers, sparse lifetime and progress under pressure. Measure useful output, CPU tails, GPU work and physical pressure independently.
+
+Do not move every shared chunk to BAR, expand caps, or treat allocated arena slack as reclaimable memory. The donor per-domain pressure policy is not an observed remedy for this scene. See [memory architecture](memory-residency.md) and [transport evidence](learnings/native-memory-transport.md).
+
+## Correctness boundaries that still constrain these experiments
+
+- Production requests a 128 GiB sparse buffer despite an advertised roughly 4 GiB `maxBufferSize`; independent 4 KiB maps can violate the observed 64 KiB bind granule. Blanket rounding or changing only a reported limit is not a proof of correct ranges.
+- Prepared old reader borrows, subrange reuse, watcher lifecycle, failed publication and pending host I/O remain distinct from shipped queue-idle and synchronous-read fixes. See [queue idle](learnings/native-queue-idle.md), [host reads](learnings/native-synchronous-reads.md) and [archived candidates](research/README.md).
+- D4 stopped showing frames while renderer work continued; unchanged D5 and the qualified quiet run recover. The cause is unestablished. Require advancing native shown counters plus separate real pictures; renderer cadence alone does not qualify output.
+- Room/intro and two camera views are bounded smoke coverage. Outdoors, night, water, long streaming and graceful teardown are not comprehensively qualified. Donor numbers from another GPU/scene are hypotheses, not current Phoenix measurements.

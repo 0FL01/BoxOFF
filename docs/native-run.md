@@ -2,7 +2,7 @@
 
 Run the commands from the repository root. The current target is RX 6700 XT / Navi22
 with RADV, using an X11 session or XWayland. See the [Phoenix checkpoint](checkpoint.md)
-for the qualified bundle and measured results. The [active performance cycle](goals/2026-12-01-performance-vectors.md) records current experiments; use the procedure below for comparable runs.
+for the qualified bundle and measured results. The [performance cycle](goals/2026-12-01-performance-vectors.md) records experiments and their final disposition; use the procedure below for comparable runs.
 
 ## Configure and build
 
@@ -102,3 +102,9 @@ p50/p90/p95/p99/max and share over 33.3 ms, with the build, driver and scene. Th
 present cadence; its `qpresent` distribution gives display-side submission attempts. Use shown/total
 counts and picture evidence when claiming real rendered output. Keep startup, component and donor
 numbers separate from measured world FPS.
+
+### Qualification after a full build
+
+Keep all five packaged binaries on one source/compiler state; embedded PE and external translator versions must agree. Record separately preserved local input changes in the manifest. Use two game-only views in a diagnostic run and a capture-free, fully warm world90–180 run before promotion. Check that the native `shown` counter advances throughout the window: the 2026-12-01 D4 run continued renderer cadence while shown progress stopped. A shown counter is still submission-side evidence, not physical scanout. Keep that distinction when reporting FPS.
+
+Wait for the previous controller and its prefix cleanup to finish before starting another run against the same Proton prefix. Promote the exact qualified bundle under both GPU/build locks and retain a complete rollback bundle; a source commit alone does not identify installed files. The [latest cycle](learnings/phoenix-performance-2026-12-01.md) and private context pack record the atomic directory-exchange procedure and post-promotion measurement.

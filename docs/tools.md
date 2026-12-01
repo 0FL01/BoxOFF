@@ -167,3 +167,9 @@ the translated compute corpus with RADV. The explicit `--probe` avoids the donor
 [`rank.py`](../greenfield/tools/xlcost/rank.py) on the output directory with `ALL` set to the input
 container directory, `--names` and `--runs` set to your files and profile runs, to join host ISA
 counts with console and GPU timings. Static counts are leads, not measured frame gains.
+
+### Phoenix 2026-12-01 context-pack tools
+
+The [performance cycle](learnings/phoenix-performance-2026-12-01.md) has a separate reproducibility pack under `/home/stfu/.cache/opencode-tmp/opencode/boxon-long-horizon-20261201` on Phoenix. Its `tools/renderer_cpu_compare.py` cross-checks the existing recorder against pinned scheduler CPU; `tools/shown-window.py` audits fully enclosed shown-counter intervals; `tools/quiet_memory_compare.py` keeps process, client and device memory scopes distinct. Read the pack's `READ-ME-FIRST.md` and `FINAL-STATE.json` before using its exact-path wrappers.
+
+The private `P2d` count-only SO and `reports/private/p2d` replay tools classify Resolved/Exit/accepted-job routes. It is a diagnostic bundle, not a production switch; its counts do not measure physical stores or CPU cycles. Synthetic P1/P3 and private hardware-BVH fixtures are separately bounded and must not run alongside a quiet title interval. Keep private driver ABI limitations and the legal finite sparse-window gate explicit.

@@ -1,16 +1,30 @@
 # RAM/VRAM residency and coherence
 
-**Open architecture problem; R&D paused.** [Measured baseline](checkpoint.md) · [Memory checkpoint](goals/2026-11-30-native-memory-residency.md) · [Historical evidence](learnings/donor-history.md).
+**Open architecture problem.** [Current qualified checkpoint](checkpoint.md) · [Latest component/game evidence](learnings/phoenix-performance-2026-12-01.md) · [Earlier memory checkpoint](goals/2026-11-30-native-memory-residency.md).
 
-The console's shared physical bytes can appear at different CPU/GPU addresses. Navi22 instead has cached GTT, write-combined CPU mappings and VRAM with different latency, visibility and capacity. The native Vulkan implementation removes obligatory buffer shadows with DMA-BUF mappings plus sparse GPU VA. It does not make all GPU accesses local, or all image and buffer aliases coherent. A memory type or stable guest VA does not establish a resource's physical domain, current bytes or lifetime.
+The console's shared physical bytes can appear at different CPU/GPU addresses. Navi22 instead has cached GTT, write-combined CPU mappings and VRAM with different latency, visibility and capacity. Native Vulkan removes obligatory buffer shadows with DMA-BUF mappings plus sparse GPU VA. It does not make every access local or every image/buffer alias coherent. A memory type or stable guest VA does not establish physical domain, current bytes or lifetime.
 
-Distinguish four things when changing this path:
+## Four separate obligations
 
-1. **Identity and visibility:** guest allocation, map epoch, backing/range, byte generation and each representation. CPU partial/same-value stores, GPU writes and asynchronous I/O may all change what can be seen. Neither a CPU-only dirty watch nor mapping rights establish the most recent writer or all consumers.
-2. **Lifetime:** every live view, sparse bind and queued reader must retain the exact old range it mentions. Whole-BO retirement does not protect reused subranges. The bind and reader cutoff are separate; device idle is not a proof of drained unsent batches or released host borrows.
-3. **Admission and physical pressure:** the umem cap charges reserved/raw/active/retiring bytes through API destruction. Driver heap budget is advisory and does not include all other app/driver owners in that ledger. DRM-client residents, global usage and PSS are different observations, not additive. Partially free arena intervals aren't returned pages.
-4. **Access cost:** preserving shared bytes in GTT can incur remote reads; CPU reads through BAR can be slow. Move or replicate only a measured eligible cohort with complete alias/image/I/O closure and rollback/progress under pressure. Validate both the new producer→reader path and the old consumers, then measure frame tails and actual pressure.
+1. **Identity and visibility:** track guest allocation, map epoch, backing/range, byte generation and every representation. CPU partial/same-value stores, GPU writes and asynchronous I/O can change what a reader sees. A CPU-only dirty watch or mapping rights do not identify every writer/consumer.
+2. **Lifetime:** every live view, sparse bind and queued reader must retain the exact old range. Whole-BO retirement does not protect reused subranges. Bind completion and reader cutoff are separate; device idle does not prove unsent batches or host borrows are drained.
+3. **Admission and physical pressure:** charge reserved/raw/active/retiring bytes through actual API destruction. Driver budgets are advisory and omit some other owners from that application ledger. DRM-client residents, global usage and PSS overlap. Partial arena slack is not returned physical memory.
+4. **Access cost:** shared bytes in GTT can be remote to the GPU; CPU reads through BAR can be slow. Move or replicate only a measured eligible cohort with closed image/buffer/CPU/I/O aliases, a visibility protocol and rollback/progress under pressure. Validate old consumers as well as the new route.
 
-The hardware sample does not show enough to name PCIe latency as the cause of the ~48 ms GPU span. More bandwidth or larger VRAM caps alone are not a design. The [transport results](learnings/native-memory-transport.md) distinguish validated sparse buffers, restricted images and failed fault interception. [Lifetime](learnings/native-allocation-lifetime.md) and [staging](learnings/native-descriptor-staging.md) record the shipped accounting and actual owner removal.
+## What the latest experiments establish
 
-Historical D3D12 exploration at [`22aceb1`](https://github.com/0FL01/Boxon/commit/22aceb1683504e8025146736b169a24731b4653b) did not admit a title DEFAULT cohort (6.81 vs 7.02 FPS, different workloads). Its Navi22 CPU-read fixture measured plain memcpy at 0.011 GiB/s BAR vs 4.04 GiB/s cached GTT; this is not GPU DMA throughput. The [long legacy closeout](https://github.com/0FL01/Boxon/blob/fbf8a5e5/docs/goals/2026-11-30-gpu-memory-architecture.md) remains history, not a second plan.
+On identical 256 MiB checksum inputs, strictly selected cached/coherent non-device-local GTT takes median **9.67704 ms**, while device-local/non-host-visible VRAM takes **1.05396 ms**. Eight measured ABBA blocks provide 16 samples per arm; checksums and guards pass, with no validation warnings/errors. Effective input/kernel throughput is 25.83 versus 237.20 GiB/s.
+
+That roughly 9.18× component difference is a reason to locate hot backing. It is not physical PCIe byte attribution, a title migration result or a direct explanation of the game's roughly 20–22 renderer FPS. Current observations show VRAM pressure with GTT headroom in sampled controls; they do not demonstrate that stable frame time is caused by swapping. Larger caps alone are not a design.
+
+The private hardware-BVH sparse experiment found a concrete access-route difference: legal unbound HIGH sparse nodes did not behave like byte-identical mapped zeros. The pinned RADV implementation's existing **read-only LOW alias** passes holes and sequential nonzero remaps with fully fenced bind/read phases. The alias is an exact private driver contract and is not valid for arbitrary BDAs or writes. A 256 KiB legal fixture does not qualify production's 128 GiB window, independent 4 KiB maps against a 64 KiB granule, or concurrent reader retirement.
+
+These are separate findings. Passing the LOW alias fixture does not migrate title memory into VRAM or solve image coherence. The [latest results](learnings/phoenix-performance-2026-12-01.md) and [next discriminators](ROADMAP.md) keep those obligations separate.
+
+## Established work and remaining scope
+
+The [transport results](learnings/native-memory-transport.md) distinguish validated sparse buffers, restricted images and failed stock UFFD fault interception. [Lifetime accounting](learnings/native-allocation-lifetime.md) and [staging removal](learnings/native-descriptor-staging.md) record shipped improvements. Retiring one 192 MiB staging owner reduced real allocation ownership; it did not prove a frame-rate gain or remove the remaining BAR descriptor destinations.
+
+The next useful placement experiment is one actually hot owner with known aliases and consumers. Alternatively, first qualify subrange ownership and truly empty reclaimable blocks by memory type. Avoid broad migration before that evidence exists.
+
+Historical D3D12 work at [`22aceb1`](https://github.com/0FL01/BoxOFF/commit/22aceb1683504e8025146736b169a24731b4653b) did not admit a title DEFAULT cohort (6.81 versus 7.02 FPS on different workloads). Its plain CPU memcpy result, 0.011 GiB/s BAR versus 4.04 GiB/s cached GTT, is not GPU DMA throughput. The [legacy closeout](https://github.com/0FL01/BoxOFF/blob/fbf8a5e5/docs/goals/2026-11-30-gpu-memory-architecture.md) is history, not a second active plan.

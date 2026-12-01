@@ -2,8 +2,8 @@
 
 Native Vulkan only. Target: Linux/RADV, RX 6700 XT / Navi22, Ryzen 5700X, 32 GiB RAM. D3D12.X is the guest API; do not revive the old host D3D12 backend.
 
-- [Active performance cycle](docs/goals/2026-12-01-performance-vectors.md) — maintainer-authorized GPU/CPU experiments, evidence gates and journal.
-- [Checkpoint](docs/checkpoint.md) — qualified production binary and earlier comparable measurements.
+- [Performance cycle and handoff](docs/goals/2026-12-01-performance-vectors.md) — completed experiments, maintainer instruction, evidence gates and next hypotheses.
+- [Checkpoint](docs/checkpoint.md) — installed production source, exact qualification and current warm measurements.
 - [Native build/run](docs/native-run.md) · [architecture](docs/architecture.md) · [open directions](docs/ROADMAP.md).
 - [Engineering rules](docs/AGENTS.md) · [asset policy](docs/asset-policy.md) · [Phoenix vs donor evidence](docs/learnings/README.md).
 
