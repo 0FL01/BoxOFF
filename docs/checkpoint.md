@@ -1,6 +1,6 @@
 # Phoenix checkpoint — 2026-12-01
 
-**The performance cycle is complete. Production now runs source `633f8143`; its post-promotion warm window is 46.8 ms / 21.37 renderer FPS. No repeatable game-FPS gain is claimed for the two accepted changes.** Read the [consolidated findings](learnings/phoenix-performance-2026-12-01.md), [experiment journal](goals/2026-12-01-performance-vectors.md) and [next discriminators](ROADMAP.md). Older experiments remain evidence, not competing current plans.
+**Production still runs the exact qualified `633f8143` bundle; its post-promotion warm window was 46.8 ms / 21.37 renderer FPS. The Long Horizon follow-up is active; no new runtime has been promoted.** At follow-up start, local/remote `main` was already `c7eb135d47787c11e88bad98ab1f7a01af2d6799` (committed input and launcher), not the source of the installed binaries. Read the [consolidated findings](learnings/phoenix-performance-2026-12-01.md), [experiment journal](goals/2026-12-01-performance-vectors.md) and [next discriminators](ROADMAP.md).
 
 ## Installed runtime
 
@@ -25,12 +25,17 @@ Original title RT/exposure and the ordinary Series X profile remain the qualifie
 
 ## Latest warm measurements
 
-Phoenix: Fedora, Ryzen 5700X, RX 6700 XT 12 GB, existing isolated RADV/Proton environment. Original cutscene/input protocol; world 90–180 s after the real launcher marker; no capture, profiler or build inside the window. Both runs have zero fresh PE/native translations, pipelines and profiler events.
+Phoenix: Fedora, Ryzen 5700X, RX 6700 XT 12 GB, existing isolated RADV/Proton environment. Original cutscene/input protocol; world 90–180 s after the real launcher marker; no capture, profiler or build inside the window. The installed-bundle runs below have zero fresh PE/native translations, pipelines and profiler events.
 
 - **C14, exact bundle before promotion**, run `20261201-164837`: 1,982 frames, **45.4 ms / 22.02 renderer FPS**. p50 45.5, p90 54.7, p95 57.0, p99 63.2, max 81.5 ms; 94.0% over 33.3 ms. Renderer on-CPU 31.018 ms/frame; descriptor helper 8.531 ms per matched frame. Native shown advances 1,889 / 1,920 renderer presents in complete report intervals, with no stalled interval.
 - **C15, installed production**, run `20261201-170122`: 1,923 frames, **46.8 ms / 21.37 renderer FPS**. p50 46.5, p90 57.8, p95 61.9, p99 72.2, max 90.6 ms; 94.1% over 33.3 ms. Renderer on-CPU 31.128 ms/frame; helper 8.442 ms per matched frame. Native shown advances 1,808 / 1,860 presents (97.20%), with no stalled interval. Mean trace GPU span is 45.8 ms; 90 device samples average 97.97% GPU activity.
+- **L01, follow-up control on the same installed bytes**, run `20261201-225701`: 1,703 frames, **52.8 ms / 18.92 renderer FPS**. p95 71.6 / p99 83.8 ms. Renderer on-CPU 33.691 ms/frame; helper 9.037 ms per matched frame; GPU span 50.1 ms. `shown` advances 1,551 / 1,620 (95.74%) with no stalled interval; no fresh work. `VmSwap` was ~0.86 GiB vs ~0.03–0.06 GiB in C15, and memory-full PSI 0.682% vs 0.236%; the launcher is now the committed revision. These runs are not a controlled comparison of runtime changes and do not establish the cause of the slowdown.
 
-The binaries are identical in C14 and C15. Their difference is repeat variability, not a source-change improvement or regression. Native shown is a software counter, not measured physical scanout; it complements the separate images. CPU renderer, helper and GPU intervals overlap and must not be added as wall time.
+**P2e was not promoted.** Its two warm experimental runs were 48.2 and 47.8 ms; a fully warm repeat on the matching `c7eb135d` control was **47.3 ms / 21.14 renderer FPS**, p95/p99 61.7/72.7 ms, `shown` +1,754/+1,800. Those are fresh experimental controls, not measurements of the installed bundle. See the [goal journal](goals/2026-12-01-performance-vectors.md) for the comparison and pressure caveat.
+
+The scratch placement, Defrag diagnostic and finite pushed-BVH ABI results are component/profile evidence only; none changed production. At this checkpoint the installed `qualification.json` and all five binaries re-match their recorded hashes. The runtime sources on `main` are unchanged from `c7eb135d`; this documentation-only checkpoint does not qualify or install a binary.
+
+The binaries are identical in C14, C15 and L01. Use current matched controls for any claim. Native shown is a software counter, not measured physical scanout; it complements the separate images. CPU renderer, helper and GPU intervals overlap and must not be added as wall time.
 
 ## Current limits
 
@@ -44,7 +49,7 @@ The exact decoder census finds 64 BVH shaders in 19,110 captured containers, wit
 
 C15 records about 235,344 slot reads/frame with a 65.19% cache-hit fraction. The D5 flat self sample still exposes slot reads, page ownership checks, descriptor jobs and command decoding. The renderer's 31.1 ms CPU service already leaves little 30-FPS headroom if the GPU gets faster. The helper's CPU is separate and overlapping.
 
-P2d explains one major route: in 31 complete warm report windows / 1,860 presents, NotAView→Final contributes 20,933 calls, 19,030 accepted Null jobs and 24,729 accepted Bytes jobs per present. About 90.9% of those calls have a nonzero renderer dirty mask. They are not mostly already-clean null-mask repeats; even mask-zero calls can enqueue stride Bytes. Counts establish accepted jobs, not completed physical stores, necessity, or GPU observation. The next bounded question is a fully identified **dirty producer → clear → next consumer/overwrite** cohort; see the [roadmap](ROADMAP.md).
+P2d explains one major route: in 31 complete warm report windows / 1,860 presents, NotAView→Final contributes 20,933 calls, 19,030 accepted Null jobs and 24,729 accepted Bytes jobs per present. About 90.9% of those calls have a nonzero renderer dirty mask. They are not mostly already-clean null-mask repeats; even mask-zero calls can enqueue stride Bytes. P2e paired the settled stride writes without removing stores; the repeat did not show a gain. Any future physical-store elimination needs a proven **dirty producer → clear → next consumer/overwrite** cohort and observer coverage; see the [roadmap](ROADMAP.md).
 
 ### Memory architecture remains open; swap is not an established explanation for the FPS
 
@@ -64,5 +69,7 @@ The identical 256 MiB component workload is 9.18× slower in cached GTT than loc
 Research root: `/home/stfu/.cache/opencode-tmp/opencode/boxon-long-horizon-20261201`. Main evidence: `reports/production-final-qualification.json`, `production-promotion.json`, `C14-C15-cpu.json`, `C14-C15-memory.json`, `C15-memory-summary.json`, `C15-shown.json`, `D5-visual-review.json`, `D5-gpu.json`, `D5-perf-native.json`, `p2d-warm-review.md` and `p1b-next-gates.md`. Raw title traces/captures stay on Phoenix; the shared pack contains source fixtures, synthetic results, count streams, telemetry, hashes, analysis and reviews.
 
 The pack starts with `FINAL-STATE.json`, `CONTEXT-RU.md`, `PROMPT-RU.md` and `READ-ME-FIRST.md`; its manifest verifies included files. Older shipped memory fixes and renderer ports are indexed in [learnings](learnings/README.md), with their original measurement scopes. The previous checkpoint remains in Git history.
+
+Follow-up artifacts live separately under `followup/`: P2e's strict-repeat summary and independent review, scratch placement ABBA tables, bound Defrag identity and workload notes, pushed BVH ABI results and mapping representability counterexample. These did not replace the original pack or the installed qualification.
 
 The same repository ID is now canonically [0FL01/BoxOFF](https://github.com/0FL01/BoxOFF); the original Boxon URL redirects. Local path `/home/stfu/ai/trash-can/Boxon` is unchanged. No agent should infer the installed binary's source from a later documentation-only HEAD.

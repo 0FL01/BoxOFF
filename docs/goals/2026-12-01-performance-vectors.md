@@ -1,8 +1,30 @@
 # Phoenix performance vectors — 2026-12-01
 
-Status: experiment cycle completed; accepted source, qualified production and follow-up hypotheses are recorded below. Explicitly resumed by the maintainer after the e9ddffb0 closeout.
+Status: active — no runtime candidate from this Long Horizon round met the gameplay promotion gate. The first cycle's disposition and journal below are historical evidence, not the current plan.
 
-## Final disposition
+## Current checkpoint: Long Horizon follow-up
+
+Finish line: reproducible improvement in warm Phoenix gameplay FPS/frame time without changing the picture, original lighting or guest memory semantics. A runtime candidate requires targeted tests, one consistent five-file build, separate game-window visual verification, and repeated matched world90–180 arms with no fresh translations/pipelines/profilers and advancing native `shown`. Evaluate frame tails, renderer/helper CPU, GPU and memory in their own scopes. A failed gate keeps the patch out of main and production; keep its source-only evidence and move to the next discriminating hypothesis.
+
+- Start state: local and remote `main` `c7eb135d` (committed input/launcher), clean checkout; `bin/current` is still the exact `633f8143` plus private-input bundle, not a build of HEAD. Neither is to be rolled back. L01 reruns the installed bytes: 52.8 ms / 18.92 renderer FPS, p95/p99 71.6/83.8 ms, zero fresh work, `shown` +1551/+1620. C15 was 46.8 ms on those same bytes. Placement/pressure and launcher provenance differ; this is a control-envelope observation, not an input-commit or code regression.
+- **P2e closed without adoption:** the isolated direct-collector variant pairs two adjacent t255 metadata writes in one queue entry, keeping both stores and all Null jobs, masks, hooks, retries and publication order. The old ledger proves ~12,364 eligible pairs/present, not a time saving. 5 descriptor and 6 policy tests, two full five-file builds, independent review and the separate L02r visual passed. The first 52.0→48.2 ms pair had substantially higher swap/pressure in its control. L06 failed the strict warm gate (one PE translation). Fully warm L06r control beats both candidates; the second matched pair's overall renderer CPU is effectively equal. Keep the patch as private evidence, not runtime code.
+- **GPU second:** independent local attribution selects direct DefragHeap/ProcessFreeRequests. L07/L08 show two `(1,1,1)` dispatches on the same pipeline with different physical descriptor selectors; their long serialized spans are 2.505/1.884 ms. The L08 native exporter verifies the bound wave64 executable. A separate compile A/B for 17 LDS masks fuses one non-loop store pair and reschedules an independent comparison; keep it out of runtime. Published buffer/view generations, dependencies and actual request counts are the next discriminator. Separate offline census finds 716/716 BVH sites are Memory (638 narrow, 78 wide), with word2 all ones. The isolated 72-byte pushed-ABI fixture passes 320/320 lanes on pinned Navi22 with a legal 256 KiB window. A mixed 4 KiB counterexample rules out rounding all maps to 64 KiB. The production mapping/visibility, growth/bounds, fingerprint and old-reader gates remain unresolved; no title hardware path was substituted.
+- **P3:** one renderer-owned 2 MiB ExecuteIndirect scratch, ~5,009 clamp assignments/present in L01 and no CPU-game/image/file alias. Identical real clamp producer + indirect consumer measured paired medians −0.101 / −0.099 ms moving scratch from WC GTT to BAR VRAM (two independent series; BAR wins 8/8 blocks each). Legal poisoned triples, exact bytes and guards pass separately under validation. This is a locality/latency result only; no runtime move justified at this scale. Seek a hotter identified title owner; no cap or ring/barrier change.
+
+Follow-up artifacts (private, outside Git) are under the existing evidence root's `followup/` directory. One GPU/game owner; general workers investigate and review without competing builds or launches during quiet measurement. Keep older results and policy check boundaries below.
+
+| P2e quiet arm | Frame ms / renderer FPS | p95 / p99 ms | Renderer / helper CPU ms | GPU span ms | Native shown / presents |
+|---|---:|---:|---:|---:|---:|
+| L03 A (higher pressure) | 52.0 / 19.24 | 74.4 / 88.9 | 34.107 / 8.869 | 48.9 | 1596 / 1680 |
+| L04 B | 48.2 / 20.75 | 65.9 / 73.4 | 32.516 / 8.833 | 46.1 | 1735 / 1800 |
+| L05 B | 47.8 / 20.92 | 62.4 / 73.2 | 32.004 / 8.759 | 46.5 | 1810 / 1860 |
+| L06r A | 47.3 / 21.14 | 61.7 / 72.7 | 32.005 / 8.682 | 46.0 | 1754 / 1800 |
+
+All listed windows have zero fresh PE/native translation, pipeline creation or profiler frames. Slot reads are within ~0.4% per present. Between L05 and L06r, Execute-slot own elapsed is 10.565 versus 10.999 ms/present, but thread on-CPU and helper results do not corroborate a total reduction; scope differences and overlap matter. L03 had up to ~0.998 GiB process swap and 0.998% memory-full PSI, unlike L04 (~0.003 GiB / 0.042%); L05/L06r had at most ~0.006/0 GiB swap, 0.230/0.142% PSI and nearly equal sampled client residency. The data do not isolate pressure as the cause of the first pair, and do not establish either a repeatable speedup or a deterministic regression.
+
+**Next qualification input:** a Defrag ownership/content witness that covers one real published CBV or UAV, then a proven producer/visibility/consumer edge and a request count tied to that edge. L09 shows the second dispatch changes physical CBV selector in all three same-process samples and ranges 3.48–2,508.12 µs at unchanged geometry. Do not arm the previous selector and assume reuse, or assume an empty list from the short time; use bounded pre-observation publication history. If a valid witness is unavailable or shows workload rather than excess backend work, change the target kernel; do not promote the LDS change. P1b needs a legal production mapping representation and an eligible cohort of meaningful size, not another same-size LOW smoke. P3 needs a hotter proven owner; the current result is component-only.
+
+## First-cycle disposition (historical)
 
 Accepted source: P1 lane-loop correctness `4e479460` and P2a allocation-free resource iterator `633f8143`. The exact installed five-file bundle and final warm run are in [checkpoint](../checkpoint.md). No causal game-FPS gain is claimed for these changes. P2b negative cache, P2c holds split and P1c whole-node load were rejected for runtime adoption. The private hardware bridge remains a bounded component result; P2d is a completed diagnostic, not a production switch.
 
@@ -10,7 +32,7 @@ Read [the consolidated result](../learnings/phoenix-performance-2026-12-01.md) a
 
 GitHub now serves the same repository ID 1476851173 as `0FL01/BoxOFF`; the original `0FL01/Boxon` URL redirects there. Phoenix's checkout path and remote configuration remain unchanged.
 
-## Goal and baseline
+## First-cycle goal and baseline (historical)
 
 Improve actual warm game frame time on Phoenix (Ryzen 5700X, RX 6700 XT 12 GB, Fedora/RADV), while keeping defined rendering, memory visibility and lifetime contracts. Start at source e9ddffb0119ceea81a027794d7d3dee0f28b4c28 and the qualified fbf8a5e5 runtime bundle. The bundle includes separately preserved input/launcher WIP; Unix-only experiments keep its other four binaries byte-identical.
 
